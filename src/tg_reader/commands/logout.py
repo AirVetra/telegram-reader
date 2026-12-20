@@ -1,0 +1,148 @@
+"""`tg-reader logout` and `logout --all` (tech spec 2.5).
+
+Order: the session is ended on Telegram first, and the Keychain is changed only after
+that, so an offline or failed sign-out never leaves a live session without its stored
+copy. Plain logout keeps the app keys (it only empties the session); `--all` deletes
+the whole item.
+"""
+
+import asyncio
+import contextlib
+import enum
+from collections.abc import Callable
+
+import keyring.errors
+
+from tg_reader import errors, secrets_store
+from tg_reader.errors import (
+    KeychainSaveFailed,
+    Offline,
+    StoredSessionDamaged,
+    TgError,
+    message_for,
+)
+from tg_reader.secrets_store import Credentials
+from tg_reader.telegram.reader import TelegramPort, connect_client
+from tg_reader.waits import FloodWaiter, Sleep
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+
+type ClientFactory = Callable[[Credentials], TelegramPort]
+
+LOG_OUT_NOT_CONFIRMED = "LogOutNotConfirmed"
+
+
+class Result(enum.Enum):
+    SIGNED_OUT = enum.auto()
+    SIGNED_OUT_ALL = enum.auto()
+    SIGN_IN_INVALID = enum.auto()  # the session was already ended in Telegram
+    SESSION_DAMAGED = enum.auto()  # the stored session cannot be read: removed locally only
+    SESSION_DAMAGED_ALL = enum.auto()
+    LOG_OUT_NOT_CONFIRMED = enum.auto()
+    OFFLINE = enum.auto()
+    NOT_SIGNED_IN = enum.auto()
+    NOT_SIGNED_IN_KEYS_KEPT = enum.auto()
+    KEYS_REMOVED = enum.auto()
+    KEYCHAIN_FAILED_AFTER_SIGN_OUT = enum.auto()
+
+
+_TEXTS: dict[Result, str] = {
+    Result.SIGNED_OUT: errors.SIGNED_OUT,
+    Result.SIGNED_OUT_ALL: errors.SIGNED_OUT_ALL,
+    Result.SIGN_IN_INVALID: errors.SIGN_IN_INVALID,
+    Result.SESSION_DAMAGED: errors.SIGN_OUT_SESSION_DAMAGED,
+    Result.SESSION_DAMAGED_ALL: errors.SIGN_OUT_SESSION_DAMAGED_ALL,
+    Result.LOG_OUT_NOT_CONFIRMED: message_for(TgError(LOG_OUT_NOT_CONFIRMED)),
+    Result.OFFLINE: errors.OFFLINE_SIGN_OUT,
+    Result.NOT_SIGNED_IN: errors.NOT_SIGNED_IN_SIGN_OUT,
+    Result.NOT_SIGNED_IN_KEYS_KEPT: errors.NOT_SIGNED_IN_SIGN_OUT_KEYS_KEPT,
+    Result.KEYS_REMOVED: errors.KEYS_REMOVED,
+    Result.KEYCHAIN_FAILED_AFTER_SIGN_OUT: errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT,
+}
+_EXIT_OK_RESULTS = frozenset(
+    {
+        Result.SIGNED_OUT,
+        Result.SIGNED_OUT_ALL,
+        Result.NOT_SIGNED_IN,
+        Result.NOT_SIGNED_IN_KEYS_KEPT,
+        Result.KEYS_REMOVED,
+    }
+)
+# Results after which the session no longer exists, so the Keychain is changed.
+_SESSION_GONE = {Result.SIGNED_OUT, Result.SIGN_IN_INVALID}
+
+
+async def _end_session(creds: Credentials, factory: ClientFactory, waiter: FloodWaiter) -> Result:
+    """Talk to Telegram only. Returns SIGNED_OUT, SIGN_IN_INVALID or LOG_OUT_NOT_CONFIRMED."""
+    client = factory(creds)
+    try:
+        await client.connect()
+        if await waiter.call(client.get_me) is None:
+            return Result.SIGN_IN_INVALID
+        if await waiter.call(client.log_out):
+            return Result.SIGNED_OUT
+        return Result.LOG_OUT_NOT_CONFIRMED
+    finally:
+        with contextlib.suppress(TgError):  # must not hide the real outcome
+            await client.disconnect()
+
+
+def _update_keychain(remove_keys: bool) -> None:
+    if remove_keys:
+        secrets_store.delete()
+    else:
+        secrets_store.clear_session()
+
+
+def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) -> Result | TgError:
+    creds = secrets_store.load()
+    if creds is None:
+        return Result.NOT_SIGNED_IN
+    if creds.session is None:  # keys only: no network
+        if not remove_keys:
+            return Result.NOT_SIGNED_IN_KEYS_KEPT
+        try:
+            secrets_store.delete()
+        except keyring.errors.KeyringError as exc:
+            return KeychainSaveFailed(type(exc).__name__)
+        return Result.KEYS_REMOVED
+    try:
+        # Ctrl-C is not described by the spec for this command: KeyboardInterrupt
+        # propagates and cli.main exits 130 without a traceback; nothing is removed.
+        ended = asyncio.run(_end_session(creds, client_factory, FloodWaiter(sleep)))
+    except Offline:
+        return Result.OFFLINE
+    except StoredSessionDamaged:
+        # Nothing can be ended on Telegram with it, so it is removed from this Mac only.
+        try:
+            _update_keychain(remove_keys)
+        except (KeychainSaveFailed, keyring.errors.KeyringError) as exc:
+            return KeychainSaveFailed(type(exc).__name__)
+        return Result.SESSION_DAMAGED_ALL if remove_keys else Result.SESSION_DAMAGED
+    except TgError as exc:  # a long wait or another Telegram error ends here
+        return exc
+    if ended not in _SESSION_GONE:
+        return ended
+    try:
+        _update_keychain(remove_keys)
+    except (KeychainSaveFailed, keyring.errors.KeyringError):
+        return Result.KEYCHAIN_FAILED_AFTER_SIGN_OUT
+    if ended is Result.SIGNED_OUT and remove_keys:
+        return Result.SIGNED_OUT_ALL
+    return ended
+
+
+def run(
+    client_factory: ClientFactory = connect_client,
+    sleep: Sleep = asyncio.sleep,
+    *,
+    remove_keys: bool = False,
+) -> int:
+    # No terminal check here (tech spec 2.7): sign-out may run from anywhere.
+    outcome = _execute(remove_keys=remove_keys, client_factory=client_factory, sleep=sleep)
+    if isinstance(outcome, TgError):
+        print(message_for(outcome))
+        return EXIT_FAILED
+    print(_TEXTS[outcome])
+    return EXIT_OK if outcome in _EXIT_OK_RESULTS else EXIT_FAILED

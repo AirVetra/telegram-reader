@@ -1,0 +1,624 @@
+"""A fake Telegram client for tests: scripted results and errors, a call log."""
+
+import asyncio
+import dataclasses
+import datetime
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from tg_reader import secrets_store
+from tg_reader.access import FolderRule, Readable
+from tg_reader.errors import TgError
+from tg_reader.tags import tag_label
+from tg_reader.telegram.models import (
+    ActivityItem,
+    ActivityPage,
+    AfterChunk,
+    AttachmentFacts,
+    CallInfo,
+    ChatInfo,
+    ChatKind,
+    CommonChatsPage,
+    GlobalPage,
+    Me,
+    MentionsPage,
+    MessageInfo,
+    MessagePage,
+    NotifyDefaults,
+    OutboxRead,
+    PollFacts,
+    PollVote,
+    PollVotesPage,
+    PostsCursor,
+    PostsPage,
+    QrToken,
+    SavedTag,
+    SearchCursor,
+    TopicInfo,
+    TopicsCursor,
+    TopicSearchPage,
+    TopicsPage,
+    UnreadState,
+    topic_of,
+)
+
+# Test helper: this process must never reach the real macOS Keychain, also when a script
+# imports this module outside pytest (see `secrets_store.forbid_real_keychain`).
+secrets_store.forbid_real_keychain()
+
+FAKE_USER_ID = 123456789  # the signed-in user number of `FakeTelegram.me`
+
+
+@dataclass(frozen=True)
+class FakeFile:
+    """The file behind a message of `FakeTelegram` (spec 023): its bytes, how long the fetch
+    takes (seconds, really slept) and an error to raise instead of delivering it."""
+
+    content: bytes = b""
+    delay: float = 0.0
+    fail: TgError | None = None
+
+
+def _cursor_signature(cursor: PostsCursor | None) -> tuple[object, ...] | None:
+    """Compare cursors by value: Telethon input peers are not hashable, so a test keys its
+    pages with a hashable stand-in and the service sends a real peer."""
+    if cursor is None:
+        return None
+    peer = cursor.peer
+    return (
+        cursor.rate,
+        cursor.offset_id,
+        getattr(peer, "channel_id", peer),
+        getattr(peer, "access_hash", None),
+    )
+
+
+def unread_chat(
+    chat_id: int,
+    kind: ChatKind,
+    name: str,
+    *,
+    count: int = 0,
+    mentions: int = 0,
+    marked_unread: bool = False,
+    last: datetime.datetime | None = None,
+    mute: bool | None = None,
+    archived: bool = False,
+    username: str | None = None,
+    last_out: bool | None = None,
+    last_signup: bool = False,
+    deleted: bool = False,
+    last_id: int | None = None,
+    last_service: bool = False,
+    outbox_read_max: int | None = None,
+    last_call: CallInfo | None = None,
+) -> ChatInfo:
+    """A chat as the dialog pass builds it, with its unread state (spec 006)."""
+    state = UnreadState(
+        count,
+        mentions,
+        marked_unread,
+        last,
+        mute,
+        last_out,
+        last_signup,
+        last_id,
+        last_service,
+        outbox_read_max,
+        last_call=last_call,
+    )
+    return ChatInfo(chat_id, kind, name, username, archived, unread=state, deleted=deleted)
+
+
+@dataclass(frozen=True)
+class FakeTopic:
+    """One topic of a simulated forum group (spec 018)."""
+
+    name: str
+    locked: bool = False
+    last_date: datetime.datetime | None = None
+    deleted: bool = False
+
+
+class FakeTelegram:
+    """Implements `TelegramPort`. No network, no real account.
+
+    Script a result by setting an attribute; script an error by putting an
+    exception in `errors[method_name]` (raised once, then cleared).
+    """
+
+    def __init__(self) -> None:
+        self.me: Me | None = Me("Test", "User", "+10000001234", FAKE_USER_ID)
+        self.password_needed = False
+        self.code_hash = "hash-1"
+        self.session = "fake-session"
+        self.logout_result = True
+        self.dialogs: list[ChatInfo] = []
+        self.folders: list[FolderRule] = []
+        self.notify_defaults_value = NotifyDefaults(False, False, False)
+        self.public: dict[str, ChatInfo] = {}  # resolve_public results by @name (no "@")
+        self.senders: dict[str, ChatInfo] = {}  # resolve_sender results by @name (no "@")
+        self.messages: dict[int, list[MessageInfo]] = {}  # per chat id, newest first
+        # Channel number -> its discussion group's number (spec 017). A thread request in such
+        # a channel answers from the discussion group's messages (the comments), as Telegram
+        # does: another chat, which the service must never ask for.
+        self.discussions: dict[int, int] = {}
+        # Global-search pages by the cursor that asks for them (None = the first page).
+        # An unscripted cursor gets an empty, exhausted page.
+        self.global_pages: dict[SearchCursor | None, GlobalPage] = {}
+        self.on_global_page: Callable[[], None] | None = None  # e.g. advance a fake clock
+        self.on_scan: Callable[[], None] | None = None  # per message looked at by search_messages
+        # Hashtag-post pages by the cursor that asks for them (None = the first page).
+        self.posts_pages: dict[PostsCursor | None, PostsPage] = {}
+        self.on_posts_page: Callable[[], None] | None = None
+        # Chats shared with a sender: sender number -> chat numbers, in Telegram's order.
+        self.common_chats: dict[int, list[int]] = {}
+        self.session_count = 1
+        self.errors: dict[str, TgError] = {}
+        # Per-method sequence of outcomes, one per call: an error, or None to succeed.
+        self.sequences: dict[str, list[TgError | None]] = {}
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+        self.qr_url = "tg://login?token=SYNTHETIC"
+        self.qr_expires_in = 30.0
+        # One outcome per `qr_wait` call: `Me`, `None` (two-step password needed) or an
+        # error to raise (for example `QrExpired`). An empty list means "succeed with `me`".
+        self.qr_results: list[Me | TgError | None] = []
+        self.qr_start_count = 0
+        # Requests that would mark a chat read or change the account. The fake has no such
+        # method, so this stays empty; a test that adds one must log it here.
+        self.write_requests: list[tuple[str, tuple[object, ...]]] = []
+        self.peers_loaded: list[dict[int, object]] = []  # each `load_peers` argument
+        # Read time answers by chat number (spec 022); an unscripted chat gets OutboxRead(None).
+        self.outbox_reads: dict[int, OutboxRead | TgError] = {}
+        # Tags of Saved Messages in Telegram's order (spec 024). Script `TagsNeedPremium` with
+        # `errors["list_saved_tags"]`.
+        self.saved_tags: list[SavedTag] = []
+        # Tag keys per message id of Saved Messages, in message order (spec 024). Script
+        # `TagsNeedPremium` with `errors["search_tagged"]`.
+        self.message_tags: dict[int, tuple[str, ...]] = {}
+        # Spec 023: facts and file bytes by (chat number, message number). Facts not scripted
+        # are built from the message in `messages` (a file label gives a file with no name).
+        self.facts: dict[tuple[int, int], AttachmentFacts] = {}
+        self.files: dict[tuple[int, int], FakeFile] = {}
+        # Spec 018: the topic table per forum chat number -> topic number -> topic. The forum
+        # flag lives on `ChatInfo.forum`, the topic number on `MessageInfo.topic_id`.
+        self.topics: dict[int, dict[int, FakeTopic]] = {}
+        # Counting facts per chat number, newest first (spec 026): reactions, forwards,
+        # deleted reply targets (a `reply_to` with no item) and service events are all data.
+        self.activity: dict[int, list[ActivityItem]] = {}
+        # Polls by (chat number, message number); a message with no entry is not found (spec 026).
+        self.polls: dict[tuple[int, int], PollFacts] = {}
+        # "Messages that mention me" hits per chat number, newest first (spec 031): the fake's
+        # answer to one group's mention search; an unscripted chat has none. `min_date` is not
+        # applied here: the service filters the period itself, as it must when Telegram
+        # ignores `min_date`. Excluded topics are dropped like the reader does.
+        self.mentions_hits: dict[int, list[MessageInfo]] = {}
+        self.on_mentions_page: Callable[[], None] | None = None  # e.g. advance a fake clock
+        # Voters by (chat number, message number): (option key, voter) in Telegram's order.
+        # Script `BroadcastForbidden` or `PollVoteRequired` with `errors["poll_votes_page"]`.
+        # Each page call is recorded in `calls`; the fake has no method that votes.
+        self.poll_voters: dict[tuple[int, int], list[tuple[bytes, PollVote]]] = {}
+
+    def add_chat(self, chat: ChatInfo) -> None:
+        """A chat appears between two calls (a new dialog)."""
+        self.dialogs.append(chat)
+
+    def remove_chat(self, chat_id: int) -> None:
+        """A chat disappears between two calls (left, deleted)."""
+        self.dialogs = [c for c in self.dialogs if c.chat_id != chat_id]
+
+    def _record(self, name: str, *args: object) -> None:
+        self.calls.append((name, args))
+        error = self.errors.pop(name, None)
+        if error is None and self.sequences.get(name):
+            error = self.sequences[name].pop(0)
+        if error is not None:
+            raise error
+
+    async def connect(self) -> None:
+        self._record("connect")
+
+    async def get_me(self) -> Me | None:
+        self._record("get_me")
+        return self.me
+
+    async def send_code(self, phone: str) -> str:
+        self._record("send_code", phone)
+        return self.code_hash
+
+    async def sign_in_code(self, phone: str, code: str, code_hash: str) -> Me | None:
+        self._record("sign_in_code", phone, code, code_hash)
+        return None if self.password_needed else self.me
+
+    async def sign_in_password(self, password: str) -> Me:
+        self._record("sign_in_password", password)
+        assert self.me is not None
+        return self.me
+
+    async def qr_start(self) -> QrToken:
+        self._record("qr_start")
+        self.qr_start_count += 1
+        return QrToken(self.qr_url, self.qr_expires_in)
+
+    async def qr_wait(self, timeout: float) -> Me | None:  # noqa: ASYNC109 - mirrors Telethon wait()
+        self._record("qr_wait", timeout)
+        if not self.qr_results:
+            return self.me
+        outcome = self.qr_results.pop(0)
+        if isinstance(outcome, TgError):
+            raise outcome
+        return outcome
+
+    async def list_dialogs(self) -> list[ChatInfo]:
+        self._record("list_dialogs")
+        return list(self.dialogs)
+
+    async def list_folders(self) -> list[FolderRule]:
+        self._record("list_folders")
+        return list(self.folders)
+
+    async def notify_defaults(self) -> NotifyDefaults:
+        self._record("notify_defaults")
+        return self.notify_defaults_value
+
+    async def resolve_public(self, username: str) -> ChatInfo | None:
+        self._record("resolve_public", username)
+        return self.public.get(username)
+
+    async def resolve_sender(self, username: str) -> ChatInfo | None:
+        self._record("resolve_sender", username)
+        return self.senders.get(username)
+
+    async def read_messages(
+        self,
+        chat: Readable,
+        *,
+        limit: int,
+        before: int | None,
+        since: datetime.datetime | None,
+        topic: int | None = None,
+    ) -> MessagePage:
+        # The chat id is logged so tests can assert an excluded chat never reaches the reader.
+        # Old tests see the four old values; a call with a topic also records it (spec 018).
+        if topic is None:
+            self._record("read_messages", chat.chat.chat_id, limit, before, since)
+        else:
+            self._record("read_messages", chat.chat.chat_id, limit, before, since, topic)
+        found = [
+            m
+            for m in self.messages.get(chat.chat.chat_id, [])
+            if (before is None or m.id < before)
+            and (since is None or m.date >= since)
+            and (topic is None or topic_of(chat.chat, m) == topic)
+        ]
+        if topic is None and chat.skip_topics:
+            return _skipping_topics(chat, found, limit)
+        found = [m for m in found if chat.allows(m)]
+        return MessagePage(tuple(found[:limit]), len(found) > limit)
+
+    async def messages_up_to(
+        self, chat: Readable, *, message: int, limit: int
+    ) -> tuple[MessageInfo, ...]:
+        self._record("messages_up_to", chat.chat.chat_id, message, limit)
+        found = [m for m in self.messages.get(chat.chat.chat_id, []) if m.id <= message]
+        return tuple(found[:limit])
+
+    async def messages_after(
+        self, chat: Readable, *, after: int, limit: int, thread: int | None = None
+    ) -> AfterChunk:
+        self._record("messages_after", chat.chat.chat_id, after, limit, thread)
+        source = chat.chat.chat_id
+        if thread is not None:
+            source = self.discussions.get(source, source)
+        found = [
+            m
+            for m in reversed(self.messages.get(source, []))
+            if m.id > after and (thread is None or _in_thread(m, thread))
+        ][:limit]
+        return AfterChunk(tuple(found), len(found) < limit)
+
+    async def attachment_facts(self, chat: Readable, *, message: int) -> AttachmentFacts | None:
+        self._record("attachment_facts", chat.chat.chat_id, message)
+        key = (chat.chat.chat_id, message)
+        if key in self.facts:
+            return self.facts[key]
+        found = next((m for m in self.messages.get(key[0], []) if m.id == message), None)
+        if found is None:
+            return None
+        label = found.media_label or ""
+        # Spec 025: labels carry a length and a size, so match the word, not the whole label.
+        has_file = label.startswith(("[file", "[video]", "[video:", "[audio]", "[audio:"))
+        return AttachmentFacts(found, has_file, None, None, False, False)
+
+    async def fetch_file(self, chat: Readable, *, message: int, max_bytes: int) -> bytes | None:
+        self._record("fetch_file", chat.chat.chat_id, message, max_bytes)
+        file = self.files.get((chat.chat.chat_id, message))
+        if file is None:
+            raise TgError("FileNotFound")
+        if file.delay:
+            await asyncio.sleep(file.delay)
+        if file.fail is not None:
+            raise file.fail
+        return None if len(file.content) > max_bytes else file.content
+
+    async def first_in_period(self, chat: Readable, *, start: datetime.datetime) -> int | None:
+        self._record("first_in_period", chat.chat.chat_id, start)
+        dated = [m for m in self.messages.get(chat.chat.chat_id, []) if m.date >= start]
+        return min((m.id for m in dated), default=None)
+
+    async def search_messages(
+        self,
+        chat: Readable,
+        *,
+        words: str | None,
+        limit: int,
+        sender: int | None = None,
+        since: datetime.datetime | None = None,
+        before: datetime.datetime | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        scan_limit: int = 3000,
+    ) -> MessagePage:
+        # Old tests see the three old values; a call with a new limit also records the others.
+        if sender is None and since is None and before is None:
+            self._record("search_messages", chat.chat.chat_id, words, limit)
+        else:
+            self._record("search_messages", chat.chat.chat_id, words, limit, sender, since, before)
+        needles = (words or "").casefold().split()
+        found: list[MessageInfo] = []
+        scanned = 0
+        for m in self.messages.get(chat.chat.chat_id, []):
+            if not all(n in m.text.casefold() for n in needles):
+                continue  # Telegram's own search never returns it
+            if before is not None and m.date >= before:
+                continue
+            if since is not None and m.date < since:
+                break
+            scanned += 1
+            by_sender = sender is None or (
+                m.sender_source is not None and m.sender_source.chat_id == sender
+            )
+            if by_sender and chat.allows(m):  # the reader skips excluded topics (spec 018)
+                if len(found) == limit:
+                    return MessagePage(tuple(found), True)
+                found.append(m)
+            if self.on_scan is not None:
+                self.on_scan()
+            if (should_stop is not None and should_stop()) or scanned >= scan_limit:
+                return MessagePage(tuple(found), True, m.date)
+        return MessagePage(tuple(found), False)
+
+    async def search_global_page(
+        self,
+        words: str,
+        *,
+        chat_type: str | None,
+        min_date: datetime.datetime | None,
+        max_date: datetime.datetime | None,
+        cursor: SearchCursor | None,
+        limit: int,
+        folder_id: int | None = None,
+    ) -> GlobalPage:
+        self._record(
+            "search_global_page", words, chat_type, min_date, max_date, cursor, limit, folder_id
+        )
+        if self.on_global_page is not None:
+            self.on_global_page()
+        return self.global_pages.get(cursor, GlobalPage((), None, True))
+
+    async def common_chats_page(self, user: int, *, max_id: int, limit: int) -> CommonChatsPage:
+        self._record("common_chats_page", user, max_id, limit)
+        ids = self.common_chats.get(user, [])
+        end = max_id + limit  # max_id is opaque to the service: here, the index to start from
+        return CommonChatsPage(tuple(ids[max_id:end]), end if end < len(ids) else None)
+
+    async def search_posts_page(
+        self, hashtag: str, *, cursor: PostsCursor | None, limit: int
+    ) -> PostsPage:
+        self._record("search_posts_page", hashtag, cursor, limit)
+        if self.on_posts_page is not None:
+            self.on_posts_page()
+        want = _cursor_signature(cursor)
+        for key, page in self.posts_pages.items():
+            if _cursor_signature(key) == want:
+                return page
+        return PostsPage((), None, True)
+
+    async def outbox_read_date(self, chat_id: int, message_id: int) -> OutboxRead:
+        self._record("outbox_read_date", chat_id, message_id)
+        outcome = self.outbox_reads.get(chat_id, OutboxRead(None))
+        if isinstance(outcome, TgError):
+            raise outcome
+        return outcome
+
+    async def topic_titles(self, chat_id: int, numbers: tuple[int, ...]) -> dict[int, str]:
+        self._record("topic_titles", chat_id, numbers)
+        table = self.topics.get(chat_id, {})
+        return {n: table[n].name for n in numbers if n in table and not table[n].deleted}
+
+    async def forum_topics(self, chat_id: int, *, cursor: TopicsCursor | None) -> TopicsPage:
+        """Pages of 100 over the topic table, newest last message first (no date last, then by
+        number); deleted topics take a place in the page but are left out, like Telegram's
+        `forumTopicDeleted`. The cursor names the last live topic of the previous page."""
+        self._record("forum_topics", chat_id, cursor)
+        table = self.topics.get(chat_id, {})
+        order = sorted(
+            table,
+            key=lambda n: (
+                table[n].last_date is None,
+                -(d.timestamp()) if (d := table[n].last_date) is not None else 0.0,
+                n,
+            ),
+        )
+        start = 0 if cursor is None else order.index(cursor.offset_topic) + 1
+        raw = order[start : start + 100]
+        live = [n for n in raw if not table[n].deleted]
+        topics = tuple(
+            TopicInfo(n, table[n].name, table[n].locked, table[n].last_date) for n in live
+        )
+        total = sum(1 for t in table.values() if not t.deleted)
+        following = None
+        if len(raw) == 100 and start + len(raw) < len(order) and live:
+            last = table[live[-1]]
+            following = TopicsCursor(last.last_date, 0, live[-1])
+        return TopicsPage(topics, total, following)
+
+    async def search_topic_page(
+        self,
+        chat: Readable,
+        *,
+        topic: int,
+        words: str | None,
+        sender: int | None,
+        offset_id: int,
+        max_date: datetime.datetime | None,
+    ) -> TopicSearchPage:
+        """Pages of 100 matches of one topic, newest first, as Telegram's search with
+        `top_msg_id` answers (spec 018): every word, the sender, older than `offset_id`, not
+        after `max_date`."""
+        self._record(
+            "search_topic_page", chat.chat.chat_id, topic, words, sender, offset_id, max_date
+        )
+        needles = (words or "").casefold().split()
+        found = [
+            m
+            for m in self.messages.get(chat.chat.chat_id, [])
+            if topic_of(chat.chat, m) == topic
+            and all(n in m.text.casefold() for n in needles)
+            and (
+                sender is None
+                or (m.sender_source is not None and m.sender_source.chat_id == sender)
+            )
+            and (offset_id == 0 or m.id < offset_id)
+            and (max_date is None or m.date <= max_date)
+        ]
+        page = found[:100]
+        return TopicSearchPage(tuple(page), page[-1].id if len(found) > 100 else None)
+
+    async def mentions_page(
+        self,
+        chat: Readable,
+        *,
+        min_date: datetime.datetime | None,
+        offset_id: int,
+        limit: int,
+        owner_id: int,
+        owner_username: str | None,
+    ) -> MentionsPage:
+        """Pages of `mentions_hits` of one chat, newest first, older than `offset_id`
+        (spec 031)."""
+        self._record("mentions_page", chat.chat.chat_id, min_date, offset_id, limit)
+        if self.on_mentions_page is not None:
+            self.on_mentions_page()
+        found = [
+            m
+            for m in self.mentions_hits.get(chat.chat.chat_id, [])
+            if (offset_id == 0 or m.id < offset_id) and chat.allows(m)
+        ]
+        page = found[:limit]
+        return MentionsPage(tuple(page), page[-1].id if len(found) > limit else None)
+
+    def export_peers(self) -> dict[int, object]:
+        return {c.chat_id: f"peer-{c.chat_id}" for c in self.dialogs}
+
+    def load_peers(self, peers: dict[int, object]) -> None:
+        self.peers_loaded.append(dict(peers))
+
+    async def count_sessions(self, api_id: int) -> int:
+        self._record("count_sessions", api_id)
+        return self.session_count
+
+    def export_session(self) -> str:
+        self.calls.append(("export_session", ()))
+        return self.session
+
+    async def log_out(self) -> bool:
+        self._record("log_out")
+        return self.logout_result
+
+    async def disconnect(self) -> None:
+        self._record("disconnect")
+
+    async def list_saved_tags(self) -> tuple[SavedTag, ...]:
+        self._record("list_saved_tags")
+        return tuple(self.saved_tags)
+
+    async def search_tagged(
+        self,
+        chat: Readable,
+        tag: SavedTag,
+        known: tuple[SavedTag, ...],
+        *,
+        words: str | None,
+        limit: int,
+        before: datetime.datetime | None,
+    ) -> MessagePage:
+        self._record("search_tagged", chat.chat.chat_id, tag.key, words, limit, before)
+        needles = (words or "").casefold().split()
+        found: list[MessageInfo] = []
+        for m in self.messages.get(chat.chat.chat_id, []):
+            keys = self.message_tags.get(m.id, ())
+            if tag.key not in keys or not all(n in m.text.casefold() for n in needles):
+                continue
+            if before is not None and m.date >= before:
+                continue
+            if len(found) == limit:
+                return MessagePage(tuple(found), True)
+            labels = tuple(tag_label(t) for t in known if t.key in keys)
+            found.append(dataclasses.replace(m, tags=labels))
+        return MessagePage(tuple(found), False)
+
+    async def activity_page(
+        self, chat: Readable, *, before: int | None, newest: datetime.datetime | None, limit: int
+    ) -> ActivityPage:
+        self._record("activity_page", chat.chat.chat_id, before, newest, limit)
+        found = [
+            i
+            for i in self.activity.get(chat.chat.chat_id, [])
+            if (before is None or i.id < before) and (newest is None or i.date <= newest)
+        ]
+        # As the reader: a page is `limit` messages looked at, then excluded topics are dropped.
+        shown = [i for i in found[:limit] if (i.topic_id or 1) not in chat.skip_topics]
+        return ActivityPage(tuple(shown), len(found) <= limit)
+
+    async def poll_facts(self, chat: Readable, *, message: int) -> PollFacts | None:
+        self._record("poll_facts", chat.chat.chat_id, message)
+        facts = self.polls.get((chat.chat.chat_id, message))
+        if facts is not None and (facts.topic_id or 1) in chat.skip_topics:
+            return None  # as the reader: a poll in an excluded topic does not exist
+        return facts
+
+    async def poll_votes_page(
+        self, chat: Readable, *, message: int, option: bytes | None, offset: str | None, limit: int
+    ) -> PollVotesPage:
+        self._record("poll_votes_page", chat.chat.chat_id, message, option, offset, limit)
+        rows = [
+            v
+            for key, v in self.poll_voters.get((chat.chat.chat_id, message), [])
+            if option is None or key == option
+        ]
+        start = int(offset) if offset else 0
+        end = start + limit
+        return PollVotesPage(tuple(rows[start:end]), str(end) if end < len(rows) else None)
+
+
+READ_SCAN_CAP = 3000  # the reader's cap for a read that skips excluded topics (spec 018)
+
+
+def _skipping_topics(chat: Readable, newest_first: list[MessageInfo], limit: int) -> MessagePage:
+    """A read that skips excluded topics, as the reader does: at most 3,000 messages looked
+    at; when the cap stops it, `scanned_to` names the oldest one looked at."""
+    found: list[MessageInfo] = []
+    for scanned, m in enumerate(newest_first, start=1):
+        if chat.allows(m):
+            if len(found) == limit:
+                return MessagePage(tuple(found), True)
+            found.append(m)
+        if scanned >= READ_SCAN_CAP:
+            return MessagePage(tuple(found), True, scanned_to=m.id)
+    return MessagePage(tuple(found), False)
+
+
+def _in_thread(m: MessageInfo, thread: int) -> bool:
+    """As Telegram files it: a message with a thread top belongs to that top's thread only;
+    a direct reply to the first message has no top and belongs by its parent."""
+    return (m.reply_top if m.reply_top is not None else m.reply_to) == thread

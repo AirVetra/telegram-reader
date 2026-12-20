@@ -1,0 +1,101 @@
+import os
+from collections.abc import Iterator
+from pathlib import Path
+
+import keyring
+import keyring.backend
+import keyring.backends.macOS
+import keyring.errors
+import pytest
+
+from tg_reader import access, call_log, secrets_store
+
+
+class MemoryKeyring(keyring.backend.KeyringBackend):
+    """In-memory keyring for tests. Never touches the real Keychain."""
+
+    priority = 1  # type: ignore[assignment]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.items: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.items.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.items[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        if (service, username) not in self.items:
+            raise keyring.errors.PasswordDeleteError("not found")
+        del self.items[(service, username)]
+
+
+# The in-memory backend that is active outside any test function (collection, threads that
+# outlive a test). Set in `pytest_configure`; a test checks it.
+SESSION_BACKEND = MemoryKeyring()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Before any test module is imported: this process and its child processes are test
+    processes (the real macOS Keychain is refused for every read and write), and the default
+    backend is in memory, not the Keychain."""
+    os.environ[secrets_store.TEST_MODE_ENV] = "1"
+    secrets_store.forbid_real_keychain()
+    keyring.set_keyring(SESSION_BACKEND)
+
+
+@pytest.fixture(autouse=True)
+def memory_keyring(monkeypatch: pytest.MonkeyPatch) -> Iterator[MemoryKeyring]:
+    previous = keyring.get_keyring()
+    backend = MemoryKeyring()
+    keyring.set_keyring(backend)
+    monkeypatch.setattr(
+        secrets_store, "ALLOWED_BACKENDS", (*secrets_store.ALLOWED_BACKENDS, MemoryKeyring)
+    )
+    # Guards: no test may run against the real macOS Keychain, and the test mode is on.
+    assert not isinstance(keyring.get_keyring(), keyring.backends.macOS.Keyring)
+    assert secrets_store.in_test_process()
+    try:
+        yield backend
+    finally:
+        keyring.set_keyring(previous)
+
+
+@pytest.fixture(autouse=True)
+def no_real_exclusion_list(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """No test reads a real excluded-chats.txt or the lists named by the environment: the
+    default path is an empty file in the test's temporary folder, next to an empty
+    `opened-chats.txt` (a missing file fails closed; an empty exclusion list
+    excludes nothing, an empty opened list is mode A). A test that writes its own list to that
+    same path replaces it."""
+    monkeypatch.delenv("TG_READER_LISTS_FOLDER", raising=False)
+    if request.module.__name__ == "test_access":  # it tests `default_path` itself
+        return
+    empty_list = tmp_path / "excluded-chats.txt"
+    empty_list.touch()
+    (tmp_path / "opened-chats.txt").touch()  # required too, empty = mode A
+    monkeypatch.setattr(access, "default_path", lambda: empty_list)
+    # opened_path/record_path derive from the exclusion path, so patching default_path puts them
+    # in the same temporary folder too. The guard below fails loudly if that ever stops being true.
+    for derived in (access.opened_path, access.record_path):
+        path = derived(access.default_path())
+        assert path is not None and path.parent == tmp_path
+
+
+@pytest.fixture(autouse=True)
+def no_real_call_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """No test writes to the real ~/Library/Logs/tg-reader: the default folder is a temp one.
+
+    It sits next to the test's own `tmp_path`, not inside it, so tests that list `tmp_path` to
+    prove no file was written (spec 003) are not disturbed by the call log.
+    """
+    folder = tmp_path_factory.mktemp("call-log") / "tg-reader"
+    monkeypatch.setattr(call_log, "default_folder", lambda: folder)
+    # The guard fails loudly if the patch ever stops reaching the module attribute.
+    assert call_log.default_folder().parent.parent == tmp_path_factory.getbasetemp()

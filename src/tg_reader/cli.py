@@ -1,0 +1,95 @@
+"""Command line entry point: `tg-reader login | logout | dialogs | status | serve`."""
+
+import argparse
+import sys
+from collections.abc import Callable
+
+from tg_reader.commands import calls, dialogs, login, logout, serve, status
+
+EXIT_OK = 0
+EXIT_FAILED = 1  # the command could not do its job (for example: not signed in)
+EXIT_USAGE = 2  # bad usage, or a command that needs a terminal was not run in one
+EXIT_INTERRUPTED = 130
+
+type Handler = Callable[[], int]
+
+
+def _login() -> int:
+    return login.run()
+
+
+def _login_code() -> int:
+    return login.run(use_code=True)
+
+
+def _logout() -> int:
+    return logout.run()
+
+
+def _logout_all() -> int:
+    return logout.run(remove_keys=True)
+
+
+def _dialogs() -> int:
+    return dialogs.run()
+
+
+def _status() -> int:
+    return status.run()
+
+
+def _serve() -> int:
+    return serve.run()
+
+
+HANDLERS: dict[str, Handler] = {
+    "login": _login,
+    "login --code": _login_code,
+    "logout": _logout,
+    "logout --all": _logout_all,
+    "dialogs": _dialogs,
+    "status": _status,
+    "serve": _serve,
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tg-reader", description="Read-only Telegram reader.")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="command")
+    login_parser = sub.add_parser("login", help="sign in to your Telegram account")
+    login_parser.add_argument(
+        "--code",
+        action="store_true",
+        help="sign in with a phone number and login code instead of a QR code",
+    )
+    logout_parser = sub.add_parser("logout", help="sign out and remove the stored session")
+    logout_parser.add_argument(
+        "--all",
+        action="store_true",
+        help="also remove the stored app keys (API ID and API hash)",
+    )
+    sub.add_parser("dialogs", help="list your chats with their chat numbers")
+    sub.add_parser("status", help="show whether you are signed in and the app keys are stored")
+    sub.add_parser("calls", help="show what Claude asked in the last days (your own terminal only)")
+    sub.add_parser("serve", help="run the MCP server for Claude Code (stdio)")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    words = sys.argv[1:] if argv is None else argv
+    if words[:1] == ["calls"]:
+        # Before argparse: `calls -x` or `calls --help` from a program must get only the refusal.
+        try:
+            return calls.run(words[1:])
+        except KeyboardInterrupt:
+            return EXIT_INTERRUPTED
+    args = build_parser().parse_args(argv)
+    try:
+        key = args.command
+        if args.command == "login" and args.code:
+            key = "login --code"
+        elif args.command == "logout" and args.all:
+            key = "logout --all"
+        return HANDLERS[key]()
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED  # the Ctrl-C message comes in slice 2

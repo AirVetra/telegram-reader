@@ -1,0 +1,359 @@
+"""`tg-reader login`: first sign-in by QR code (default) or by phone and code (`--code`).
+
+Tech spec 2.4, steps 1-6 and 2a.
+
+Prompts run in a daemon worker thread while the asyncio loop keeps running, so
+Telethon's connection stays alive while the owner types. App keys, code and
+password stay in memory; only the final Keychain write stores anything.
+"""
+
+import asyncio
+import contextlib
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import partial
+
+import keyring.errors
+
+from tg_reader import errors, secrets_store
+from tg_reader.commands.stored_keys import remove_rejected_stored_keys
+from tg_reader.errors import (
+    ApiKeysRejected,
+    CodeExpired,
+    CodeWrong,
+    KeychainSaveFailed,
+    NotInTerminal,
+    PasswordWrong,
+    QrExpired,
+    QrTimeout,
+    StoredSessionDamaged,
+    TgError,
+    message_for,
+)
+from tg_reader.masking import mask_phone
+from tg_reader.qr_display import render
+from tg_reader.secrets_store import Credentials
+from tg_reader.telegram.models import Me
+from tg_reader.telegram.reader import TelegramPort, connect_client
+from tg_reader.terminal import Terminal
+from tg_reader.waits import FloodWaiter, Sleep
+
+type Clock = Callable[[], float]
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_NOT_IN_TERMINAL = 2
+EXIT_INTERRUPTED = 130
+
+LOG_OUT_TIMEOUT = 5.0  # seconds; the cleanup log_out must never hang the cancel
+
+type ClientFactory = Callable[[Credentials], TelegramPort]
+
+
+QR_TOTAL_SECONDS = 120.0  # how long the QR sign-in waits in total (functional spec 2.1.1)
+MAX_ATTEMPTS = 3  # code attempts, and password attempts (spec 2.2)
+
+
+class _Cancelled(Exception):
+    """Ctrl-C reached a prompt in the worker thread."""
+
+
+class _Stopped(Exception):
+    """The flow ended on purpose; its message was already printed. `run` exits 1."""
+
+
+@dataclass
+class _State:
+    """`kept` is True when a Keychain item exists that Ctrl-C must not call "not stored"."""
+
+    kept: bool = False
+    waiter: FloodWaiter = field(default_factory=FloodWaiter)  # one wait budget per run
+    clock: Clock = time.monotonic
+    use_code: bool = False
+    qr_factory: ClientFactory = connect_client
+
+
+async def _in_worker[T](fn: Callable[[str], T], prompt: str) -> T:
+    """Run a blocking prompt in a daemon thread; the event loop stays free."""
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[T] = loop.create_future()
+
+    def work() -> None:
+        exc: BaseException | None = None
+        result: T | None = None
+        try:
+            result = fn(prompt)
+        except KeyboardInterrupt:  # Ctrl-C in the prompt; SIGINT itself goes to the main thread
+            exc = _Cancelled()
+        except BaseException as err:  # noqa: BLE001 - handed to the awaiting coroutine
+            exc = err
+        # The loop is closed if the command was cancelled while this prompt was open.
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_set, future, result, exc)
+
+    threading.Thread(target=work, daemon=True).start()
+    return await future
+
+
+def _set[T](future: asyncio.Future[T], result: T | None, exc: BaseException | None) -> None:
+    if future.done():  # the command was cancelled while the prompt was open
+        return
+    if exc is not None:
+        future.set_exception(exc)
+    else:
+        future.set_result(result)  # type: ignore[arg-type]
+
+
+async def _check_stored(creds: Credentials, factory: ClientFactory, waiter: FloodWaiter) -> bool:
+    """Ask Telegram whether a stored session still works. True if it does (already signed in).
+
+    Offline raises `Offline` from connect/get_me; the item is kept and `run` stops.
+    Rejected stored keys raise `ApiKeysRejected`; `_flow` handles that.
+    """
+    client = factory(creds)
+    try:
+        await client.connect()
+        me = await waiter.call(client.get_me)
+    finally:
+        await client.disconnect()
+    if me is not None:
+        print(errors.already_signed_in(me.full_name))
+        return True
+    return False
+
+
+async def _flow(term: Terminal, factory: ClientFactory, state: _State) -> None:
+    stored = secrets_store.load()
+    if stored is None:
+        await _sign_in(term, factory, state, None)
+        return
+    state.kept = True  # an item exists, with or without a session
+    keys = stored
+    if stored.session is not None:
+        damaged = False
+        try:
+            if await _check_stored(stored, factory, state.waiter):
+                return
+        except ApiKeysRejected:
+            remove_rejected_stored_keys()
+            raise _Stopped from None
+        except StoredSessionDamaged:  # not signed in: the stored session cannot be read
+            damaged = True
+        # The session was ended elsewhere or is damaged: keep the keys, drop only the session.
+        try:
+            kept = secrets_store.clear_session()
+        except (KeychainSaveFailed, keyring.errors.KeyringError):
+            print(errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT)
+            raise _Stopped from None
+        print(errors.STORED_SIGN_IN_DAMAGED if damaged else errors.SIGN_IN_INVALID)
+        keys = kept or stored.without_session()
+    await _sign_in(term, factory, state, keys)
+
+
+async def _sign_in(
+    term: Terminal, factory: ClientFactory, state: _State, keys: Credentials | None
+) -> None:
+    """Sign in with `keys` from the Keychain (no prompts), or ask for them when None."""
+    if keys is None:
+        while True:
+            raw_id = (await _in_worker(term.ask, errors.PROMPT_API_ID)).strip()
+            if raw_id.isdecimal() and int(raw_id) > 0:
+                api_id = int(raw_id)
+                break
+        api_hash = (await _in_worker(term.ask_hidden, errors.PROMPT_API_HASH)).strip()
+    else:
+        api_id, api_hash = keys.api_id, keys.api_hash
+        print(errors.USING_STORED_KEYS)
+    try:
+        await _sign_in_with(term, factory, state, api_id, api_hash)
+    except ApiKeysRejected:
+        if keys is None:
+            raise  # typed keys: `run` prints the old text, nothing was stored
+        remove_rejected_stored_keys()
+        raise _Stopped from None
+
+
+async def _sign_in_with(
+    term: Terminal, factory: ClientFactory, state: _State, api_id: int, api_hash: str
+) -> None:
+    if not state.use_code:
+        await _qr_sign_in(term, state, api_id, api_hash)
+        return
+    while True:
+        phone = (await _in_worker(term.ask, errors.PROMPT_PHONE)).strip()
+        if phone.startswith("+"):
+            break
+        print(errors.PHONE_NEEDS_PLUS)
+
+    waiter = state.waiter
+    client = factory(Credentials(api_id=api_id, api_hash=api_hash, session=""))
+    may_have_session = False  # a session may exist on Telegram's side but is not stored
+    try:
+        await client.connect()
+        may_have_session = True
+        code_hash = await waiter.call(partial(client.send_code, phone))
+        print(errors.CODE_NOTICE)
+        me = await _ask_code(term, client, waiter, phone, code_hash)
+        if me is None:  # a two-step password is needed
+            me = await _ask_password(term, client, waiter)
+        secrets_store.save(
+            Credentials(api_id=api_id, api_hash=api_hash, session=client.export_session())
+        )
+        state.kept = True
+        may_have_session = False
+        print(errors.signed_in(me.full_name, mask_phone(me.phone)))
+    except (asyncio.CancelledError, _Cancelled, _Stopped, TgError):
+        # Tech spec 2.4 step 7: any failure ends an unstored session on Telegram's side.
+        if may_have_session:
+            await _best_effort_log_out(client)
+        raise
+    finally:
+        # Ignored on purpose: a failed disconnect must not hide the real result or message.
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+
+async def _qr_sign_in(term: Terminal, state: _State, api_id: int, api_hash: str) -> None:
+    """QR sign-in (tech spec 2.4 step 2a): no phone, no code."""
+    waiter = state.waiter
+    client = state.qr_factory(Credentials(api_id=api_id, api_hash=api_hash, session=""))
+    may_have_session = False
+    try:
+        await client.connect()
+        may_have_session = True
+        me = await _scan_qr(client, state)
+        if me is None:  # a two-step password is needed
+            me = await _ask_password(term, client, waiter)
+        secrets_store.save(
+            Credentials(api_id=api_id, api_hash=api_hash, session=client.export_session())
+        )
+        state.kept = True
+        may_have_session = False
+        print(errors.signed_in(me.full_name, mask_phone(me.phone)))
+    except (asyncio.CancelledError, _Cancelled, _Stopped, TgError):
+        if may_have_session:
+            await _best_effort_log_out(client)
+        raise
+    finally:
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+
+async def _scan_qr(client: TelegramPort, state: _State) -> Me | None:
+    """Show the QR code and wait for the scan, renewing it, for 120 s in total.
+
+    `None` means the scan worked and a two-step password is needed. The `tg://login` URL
+    is never printed, only the drawn code. A renewed code replaces the old one in place.
+    """
+    deadline = state.clock() + QR_TOTAL_SECONDS
+    drawn_lines = 0
+    while state.clock() < deadline:
+        token = await state.waiter.call(client.qr_start)
+        art = render(token.url)
+        if drawn_lines:
+            print(f"\x1b[{drawn_lines}A\x1b[J", end="")  # erase the expired code
+        else:
+            print(errors.QR_INSTRUCTION)
+        print(art, flush=True)
+        drawn_lines = art.count("\n") + 1
+        wait = min(token.expires_in_seconds, deadline - state.clock())
+        try:
+            return await state.waiter.call(partial(client.qr_wait, wait))
+        except QrExpired:
+            continue
+    raise QrTimeout("QrTimeout")
+
+
+async def _ask_code(
+    term: Terminal, client: TelegramPort, waiter: FloodWaiter, phone: str, code_hash: str
+) -> Me | None:
+    """Code loop: 3 attempts; an expired code may be replaced, which resets the count."""
+    attempts_left = MAX_ATTEMPTS
+    while True:
+        code = (await _in_worker(term.ask, errors.PROMPT_CODE)).strip()
+        try:
+            return await waiter.call(partial(client.sign_in_code, phone, code, code_hash))
+        except CodeWrong:
+            attempts_left -= 1
+            if attempts_left == 0:
+                print(errors.CODE_TOO_MANY)
+                raise _Stopped from None
+            print(errors.code_wrong(attempts_left))
+        except CodeExpired:
+            if not await _in_worker(term.confirm, errors.CODE_EXPIRED_ASK + " "):
+                print(errors.SIGN_IN_STOPPED)
+                raise _Stopped from None
+            code_hash = await waiter.call(partial(client.send_code, phone))
+            print(errors.CODE_NOTICE)
+            attempts_left = MAX_ATTEMPTS
+
+
+async def _ask_password(term: Terminal, client: TelegramPort, waiter: FloodWaiter) -> Me:
+    """Password loop: 3 attempts."""
+    attempts_left = MAX_ATTEMPTS
+    while True:
+        password = await _in_worker(term.ask_hidden, errors.PROMPT_PASSWORD)
+        try:
+            return await waiter.call(partial(client.sign_in_password, password))
+        except PasswordWrong:
+            attempts_left -= 1
+            if attempts_left == 0:
+                print(errors.TOO_MANY_WRONG_PASSWORDS)
+                raise _Stopped from None
+            print(errors.password_wrong(attempts_left))
+
+
+async def _best_effort_log_out(client: TelegramPort) -> None:
+    """End an unstored session; any failure or timeout is ignored.
+
+    Ignored on purpose (tech spec 2.4 step 7, best effort): an error here must not
+    hide the sign-in message the owner needs to see.
+    """
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(client.log_out(), LOG_OUT_TIMEOUT)
+
+
+def run(
+    terminal: Terminal | None = None,
+    client_factory: ClientFactory = connect_client,
+    sleep: Sleep = asyncio.sleep,
+    *,
+    use_code: bool = False,
+    clock: Clock = time.monotonic,
+    qr_client_factory: ClientFactory | None = None,
+) -> int:
+    term = terminal or Terminal()
+    try:
+        term.require_tty()
+    except NotInTerminal as exc:
+        print(message_for(exc))
+        return EXIT_NOT_IN_TERMINAL
+    # Only the QR sign-in client receives updates (QRLogin.wait needs the login-token update).
+    # A custom factory (tests) serves both ways.
+    if qr_client_factory is None:
+        qr_client_factory = (
+            partial(connect_client, receive_updates=True)
+            if client_factory is connect_client
+            else client_factory
+        )
+    state = _State(
+        waiter=FloodWaiter(sleep), clock=clock, use_code=use_code, qr_factory=qr_client_factory
+    )
+    try:
+        asyncio.run(_flow(term, client_factory, state))
+    except (KeyboardInterrupt, _Cancelled):
+        # SIGINT cancels the task (asyncio.run then raises KeyboardInterrupt); a Ctrl-C
+        # inside a prompt arrives as _Cancelled. With a Keychain item present the text
+        # "Nothing was stored" would be untrue, so let main() just exit 130.
+        if state.kept:
+            raise KeyboardInterrupt from None
+        print(errors.SIGN_IN_CANCELLED)
+        return EXIT_INTERRUPTED
+    except _Stopped:
+        return EXIT_FAILED  # the message was printed where the flow stopped
+    except TgError as exc:  # texts come from the table; a long wait ends here
+        print(message_for(exc))
+        return EXIT_FAILED
+    return EXIT_OK

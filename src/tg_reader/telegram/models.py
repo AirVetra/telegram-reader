@@ -1,0 +1,466 @@
+"""Plain data types the rest of the tool uses instead of Telethon objects."""
+
+import datetime
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+
+class ChatKind(StrEnum):
+    """Values are the type words the chat list prints (functional spec 2.6)."""
+
+    SAVED_MESSAGES = "saved messages"
+    BOT = "bot"
+    PERSON = "person"
+    GROUP = "group"
+    SUPERGROUP = "supergroup"
+    CHANNEL = "channel"
+
+
+@dataclass(frozen=True)
+class Me:
+    first_name: str
+    last_name: str | None
+    phone: str
+    user_id: int = 0  # Telegram user number; 0 means "not known"
+    premium: bool = False  # Telegram Premium; only an explicit True counts (spec 030)
+    username: str | None = None  # the owner's own @name, without "@" (spec 031)
+
+    @property
+    def full_name(self) -> str:
+        return " ".join(part for part in (self.first_name, self.last_name) if part)
+
+
+@dataclass(frozen=True)
+class QrToken:
+    """A QR sign-in token. The URL is a short-lived login credential: never shown in repr."""
+
+    url: str = field(repr=False)
+    expires_in_seconds: float
+
+
+class CallResult(StrEnum):
+    """Values are the words of a call label (spec 025, functional 2.1)."""
+
+    MISSED = "missed"
+    DECLINED = "declined"
+    NOT_ANSWERED = "not answered"
+    ANSWERED = "answered"
+
+
+@dataclass(frozen=True, slots=True)
+class CallInfo:
+    """What a call message says. `result` is `None` when Telegram gives no ending, or one
+    that is not in the table of functional 2.1."""
+
+    video: bool
+    outgoing: bool
+    result: CallResult | None
+    duration: int | None
+
+
+class EventKind(StrEnum):
+    """One member per label shape of the service events of functional 2.3 (spec 025)."""
+
+    SELF_JOIN = "joined"
+    JOIN_BY_LINK = "joined by an invite link"
+    JOIN_BY_REQUEST = "joined after an admin accepted the request"
+    ADD = "added"
+    LEAVE = "left"
+    REMOVE = "removed"
+    GROUP_CREATED = "group created"
+    CHANNEL_CREATED = "channel created"
+    TITLE_CHANGED = "title changed"
+    PHOTO_CHANGED = "photo changed"
+    PHOTO_REMOVED = "photo removed"
+    PIN = "pinned a message"
+    VIDEO_CHAT_STARTED = "video chat started"
+    VIDEO_CHAT_ENDED = "video chat ended"
+    UPGRADED_TO_SUPERGROUP = "upgraded to a supergroup"
+    CREATED_FROM_GROUP = "created from a group"
+    JOINED_TELEGRAM = "joined Telegram"
+
+
+@dataclass(frozen=True, slots=True)
+class Person:
+    """A person named in an event. `name` is `None` when Telegram gave none ("someone");
+    `source` is the number and kind only (as `MessageInfo.sender_source`), `None` once hidden."""
+
+    name: str | None
+    source: "ChatInfo | None"
+
+
+@dataclass(frozen=True, slots=True)
+class EventInfo:
+    """A service event as plain values (spec 025). No Telethon object; names only in `Person`."""
+
+    kind: EventKind
+    people: tuple[Person, ...] = ()  # at most five
+    others: int = 0  # people beyond the five
+    title: str | None = None
+    duration: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PollOption:
+    """One option of a poll (spec 025). `votes` is `None` when Telegram gave no count."""
+
+    text: str
+    votes: int | None
+    chosen: bool  # the owner voted for it
+    correct: bool  # a quiz's right answer, when Telegram says which
+
+
+@dataclass(frozen=True, slots=True)
+class PollInfo:
+    """A poll as plain values (spec 025). No field for a voter, a name or an explanation, so
+    none can reach the answer."""
+
+    quiz: bool
+    closed: bool
+    multiple: bool
+    hide_results: bool
+    voters: int | None
+    options: tuple[PollOption, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class UnreadState:
+    """What the dialog pass says about unread messages of one chat (spec 006)."""
+
+    count: int
+    mentions: int
+    marked_unread: bool  # the owner marked the chat unread by hand
+    last_date: datetime.datetime | None  # date of the last message, aware UTC
+    mute: bool | None  # the chat's own setting; None = follows the default of its type
+    last_out: bool | None = None  # True: the owner wrote the last message; None: none or unknown
+    last_signup: bool = False  # the last message is a "joined Telegram" notice
+    last_id: int | None = None  # number of the last message; None: none or unknown
+    last_service: bool = False  # the last message is a service message (call, join, ...)
+    outbox_read_max: int | None = None  # highest own message the peer has read; None: unknown
+    last_call: CallInfo | None = None  # the last message is a call: what it says (spec 025)
+
+
+@dataclass(frozen=True, slots=True)
+class NotifyDefaults:
+    """Telegram's notification defaults for the three types of chat (True = muted).
+
+    A default with both `mute_until` and `silent` unset maps to False (not muted).
+    """
+
+    users: bool
+    groups: bool
+    channels: bool
+
+
+@dataclass(frozen=True)
+class ChatInfo:
+    chat_id: int
+    kind: ChatKind
+    name: str
+    username: str | None
+    archived: bool
+    contact: bool | None = None  # person only: in the owner's contacts; None = unknown
+    joined: bool = True  # False: a public chat found by @name that the owner has not joined
+    marks: tuple[str, ...] = ()  # Telegram's flags, in order: "verified", "scam", "fake"
+    kind_known: bool = (
+        True  # False: kind guessed from a bare peer number (a channel may be a supergroup)
+    )
+    unread: UnreadState | None = None  # None: not built by the dialog pass
+    deleted: bool = False  # person only: the account is deleted
+    # The chat forbids saving and forwarding (`noforwards` of a group or channel; spec 023).
+    protected: bool = False
+    forum: bool = False  # supergroup only: topics are turned on (spec 018)
+
+
+@dataclass(frozen=True)
+class MessageInfo:
+    """One message, already reduced to plain values. Media is a label only (never fetched)."""
+
+    id: int
+    date: datetime.datetime  # timezone-aware, UTC as Telegram gives it
+    sender_name: str
+    sender_username: str | None
+    text: str  # msg.message (the caption for media), never the markdown re-render
+    media_label: str | None = None
+    reply_to: int | None = None  # None for a plain forum-topic message
+    forward: str | None = None  # "forwarded from <name>" / "... a hidden sender" / "... (unknown)"
+    link: str | None = None
+    # The chat a forward came from (number and kind only); read by the post search alone.
+    forward_source: "ChatInfo | None" = None
+    # The chat or person who wrote it (number and kind only); read by the name-hiding step.
+    sender_source: "ChatInfo | None" = None
+    # The first message of the reply thread (`reply_to_top_id`); not printed (spec 017).
+    reply_top: int | None = None
+    # The tag labels of the message (spec 024); filled only by the tag search.
+    tags: tuple[str, ...] = ()
+    # The raw forum topic number from the reply header (spec 018); `None` when there is none.
+    # Never printed: `topic_of` applies the General rule.
+    topic_id: int | None = None
+    # The topic label of a forum group's message; set by the service only (spec 018).
+    topic: "TopicLabel | None" = None
+    # The service event the message is, when it is one of the listed kinds (spec 025).
+    event: "EventInfo | None" = None
+    # The poll the message carries, as plain values (spec 025).
+    poll: "PollInfo | None" = None
+    # A service message (any action: pin, join, title, call); never printed (spec 031).
+    service: bool = False
+    # The message names the owner (a name link or the owner's @name); set only by the mention
+    # search, never printed: it decides "mention" or "reply" (spec 031).
+    names_owner: bool = False
+
+
+@dataclass(frozen=True)
+class AttachmentFacts:
+    """What is known about one message before any file is fetched (spec 023)."""
+
+    message: MessageInfo
+    has_file: bool  # a file, a video file or an audio file (not a sticker, GIF, voice, photo)
+    file_name: str | None  # as Telegram states it; only for a message that has a file
+    size: int | None  # bytes as Telegram states them; None when not stated
+    protected: bool  # the message itself forbids saving (`noforwards`)
+    timer: bool  # the media disappears after it is opened (`ttl_seconds`)
+
+
+@dataclass(frozen=True)
+class MessagePage:
+    messages: tuple[MessageInfo, ...]
+    more: bool  # an older message exists beyond `messages` (and within the period)
+    # Set only when a search stopped for its time budget or scan cap: the date of the oldest
+    # message looked at (aware, UTC). The next part starts before it.
+    scanned_until: datetime.datetime | None = None
+    # Spec 018: set only when a read of a forum group with excluded topics stopped at its cap
+    # of 3,000 messages looked at: the number of the oldest message looked at.
+    scanned_to: int | None = None
+
+
+@dataclass(frozen=True)
+class AfterChunk:
+    """Messages numbered above a given one, oldest first (spec 017).
+
+    `end` is true when fewer messages were kept than asked for: the newest message was reached.
+    """
+
+    messages: tuple[MessageInfo, ...]
+    end: bool
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One global-search result: the chat it came from (marked chat number) and the message."""
+
+    chat_id: int
+    date: datetime.datetime
+    message: MessageInfo
+
+
+@dataclass(frozen=True)
+class SearchCursor:
+    """Where the next global-search page starts. Opaque to the service: pass it back as given."""
+
+    rate: int
+    peer: Any  # the last hit's input peer, or an empty peer
+    offset_id: int
+
+
+@dataclass(frozen=True)
+class GlobalPage:
+    hits: tuple[Hit, ...]
+    next_cursor: SearchCursor | None
+    exhausted: bool  # Telegram has no more pages (a non-slice response)
+
+
+@dataclass(frozen=True)
+class CommonChatsPage:
+    """One page of the groups shared with a person (spec 014): marked chat numbers only.
+
+    `next_max_id` is opaque to the service: pass it back as `max_id`; `None` means no more.
+    """
+
+    chat_ids: tuple[int, ...]
+    next_max_id: int | None
+
+
+@dataclass(frozen=True)
+class PostsCursor:
+    """The start of a Telegram page of hashtag posts. Opaque to the service."""
+
+    rate: int
+    peer: Any = field(repr=False)  # InputPeerChannel of the last hit, or InputPeerEmpty
+    offset_id: int
+
+
+@dataclass(frozen=True)
+class PostHit:
+    """One public post: the channel it came from (built from the hit's own Channel entity)."""
+
+    chat: ChatInfo  # joined=False until the service sets it
+    date: datetime.datetime
+    message: MessageInfo
+
+
+@dataclass(frozen=True)
+class PostsPage:
+    hits: tuple[PostHit, ...]
+    next_cursor: PostsCursor | None
+    exhausted: bool  # Telegram has no more pages (a non-slice response)
+
+
+@dataclass(frozen=True, slots=True)
+class TopicLabel:
+    """The topic a message belongs to (spec 018). `name` is `None` when it cannot be learned."""
+
+    number: int
+    name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TopicInfo:
+    """One live forum topic (spec 018). `last_date` is the date of its last message."""
+
+    number: int
+    name: str
+    locked: bool
+    last_date: datetime.datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class TopicsCursor:
+    """Where the next page of forum topics starts. Opaque to the service."""
+
+    offset_date: datetime.datetime | None
+    offset_id: int
+    offset_topic: int
+
+
+@dataclass(frozen=True, slots=True)
+class TopicsPage:
+    topics: tuple[TopicInfo, ...]
+    total: int
+    next: TopicsCursor | None  # None: no more pages
+
+
+@dataclass(frozen=True, slots=True)
+class TopicSearchPage:
+    messages: tuple[MessageInfo, ...]
+    next_offset_id: int | None  # None: no more pages
+
+
+@dataclass(frozen=True, slots=True)
+class MentionsPage:
+    """One page of one group's "messages that mention me" search (spec 031)."""
+
+    messages: tuple[MessageInfo, ...]
+    next_offset_id: int | None  # None: no more pages
+
+
+def topic_of(chat: ChatInfo, message: MessageInfo) -> int | None:
+    """The topic of a message: its topic number, or 1 (General) in a forum group; `None` in
+    any other chat. The one place the General rule lives (spec 018).
+    """
+    if not chat.forum:
+        return None
+    return message.topic_id or 1
+
+
+def message_link(chat: ChatInfo, message_id: int) -> str | None:
+    """A t.me link for a message of a channel or supergroup; `None` for any other chat."""
+    if chat.kind not in (ChatKind.CHANNEL, ChatKind.SUPERGROUP):
+        return None
+    if chat.username:
+        return f"https://t.me/{chat.username}/{message_id}"
+    channel_id = -chat.chat_id - 10**12  # marked channel number -100<id> -> <id>
+    return f"https://t.me/c/{channel_id}/{message_id}"
+
+
+@dataclass(frozen=True)
+class SavedTag:
+    """One tag of Saved Messages as Telegram lists it (spec 024). `key` is `e:<emoticon>` for an
+    emoji and `c:<document id>` for a custom emoji, so no Telethon object leaves the reader."""
+
+    key: str
+    emoji: str | None
+    title: str | None
+    count: int
+
+
+# The two texts that replace a hidden name (functional spec 005). They live here, not in the
+# reader or the service, so that both use one copy.
+HIDDEN_FORWARD = "forwarded from a hidden sender"
+HIDDEN_SENDER = "a hidden sender"
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxRead:
+    """The answer of one read time request (spec 022, tech spec 2.2). `date`: aware UTC, or
+    `None` when Telegram gave no time. `owner_blocked`: the owner's own privacy setting blocks
+    read times, so no further request helps in this call."""
+
+    date: datetime.datetime | None
+    owner_blocked: bool = False
+
+
+@dataclass(frozen=True)
+class ActivityItem:
+    """One message reduced to what counting needs (spec 026, tech spec 2.2). It carries no
+    text and no label. `date`: aware UTC. `service`: a join, a pin notice or another event.
+    `reply_to`: a message of this same chat, else `None`. `reactions`: ordinary reactions only."""
+
+    id: int
+    date: datetime.datetime
+    service: bool = False
+    sender_source: ChatInfo | None = None
+    sender_name: str = ""
+    sender_username: str | None = None
+    reply_to: int | None = None
+    forwarded: bool = False
+    reactions: int = 0
+    topic_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ActivityPage:
+    items: tuple[ActivityItem, ...]  # newest first
+    end: bool  # the history has no older message than the last item
+
+
+@dataclass(frozen=True)
+class PollOptionFacts:
+    """One option of a poll: Telegram's key for it, its text and its vote count."""
+
+    key: bytes
+    text: str
+    votes: int
+
+
+@dataclass(frozen=True)
+class PollFacts:
+    """What the refusal table of `poll_voters` needs (spec 026, tech spec 2.2). `owner_voted`
+    is `None` when Telegram sent a `min` result, which holds no "chosen"."""
+
+    is_poll: bool
+    from_channel: bool = False
+    public: bool = False
+    total: int = 0
+    options: tuple[PollOptionFacts, ...] = ()
+    question: str = ""
+    owner_voted: bool | None = None
+    topic_id: int | None = None
+
+
+@dataclass(frozen=True)
+class PollVote:
+    """One voter entry: number and kind for the hidden test (as `ActivityItem.sender_source`),
+    then the name and @name."""
+
+    source: ChatInfo
+    name: str
+    username: str | None = None
+
+
+@dataclass(frozen=True)
+class PollVotesPage:
+    """One page of voters as Telegram gave it; `next_offset` is `None` on the last page."""
+
+    votes: tuple[PollVote, ...]
+    next_offset: str | None = None

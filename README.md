@@ -1,0 +1,169 @@
+# telegram-reader
+
+`telegram-reader` is a private, read-only Telegram MCP server for using your own
+Telegram account with Claude Code, the Claude desktop app, and Cowork tasks that
+run on your Mac. It reads chat metadata and messages through Telegram's API; it
+never sends, edits, deletes, forwards, or marks messages as read.
+
+## Privacy
+
+You control an exclusion list. Excluded chats and people are omitted from results,
+including forwarded sender names. The server keeps credentials in the operating
+system keychain and never writes message text or attachment content to disk.
+The call log and the list files hold chat numbers, on your Mac only. Each
+request is read-only; unread state is not changed.
+
+This project is intended for one local user and one Telegram account. Treat your
+API credentials, sign-in session, and Telegram data as private.
+
+The included `.claude/settings.json` adds Claude Code deny rules for the exclusion
+list and local call log. Keep those rules enabled when using Claude Code so an
+assistant cannot edit, delete, or read those private files. The Claude desktop
+app and Cowork do not read these project rules, so keep the list files in a
+dedicated folder outside every project (see "Connect the reader to the Claude
+desktop app").
+
+## Install and sign in
+
+The reader runs on macOS only today: the sign-in is stored in the macOS
+Keychain. Install [uv](https://docs.astral.sh/uv/) and Python 3.13 or newer (the
+repository pins 3.15 for uv, and uv can install it for you), then run:
+
+```sh
+uv sync
+```
+
+Create an `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org),
+and keep both values private.
+
+Create the two list files before the first `serve`, `status` or `dialogs`. An
+empty exclusion list excludes nothing and an empty opened list is the default
+mode; a missing file closes every chat on purpose:
+
+```sh
+touch excluded-chats.txt opened-chats.txt
+```
+
+Sign in interactively:
+
+```sh
+uv run tg-reader login
+```
+
+The default flow uses a QR code. Use `uv run tg-reader login --code` if needed.
+The sign-in command must be run by you in your own terminal.
+
+## Connect the reader to Claude Code
+
+```sh
+claude mcp add --scope user telegram-reader -- uv run --directory /path/to/telegram-reader tg-reader serve
+```
+
+## Connect the reader to the Claude desktop app
+
+The Claude desktop app can start the same reader by itself, with the same tools
+and the same sign-in. Do this once.
+
+1. Keep the three list files (`excluded-chats.txt`, `opened-chats.txt`,
+   `known-chats.json` once it exists) in a dedicated folder outside every project, so no
+   connected folder can reach them. In your own terminal:
+
+   ```sh
+   mkdir -p "$HOME/Library/Application Support/Telegram Reader/lists"
+   chmod 700 "$HOME/Library/Application Support/Telegram Reader/lists"
+   mv excluded-chats.txt opened-chats.txt "$HOME/Library/Application Support/Telegram Reader/lists/"
+   if [ -f known-chats.json ]; then mv known-chats.json "$HOME/Library/Application Support/Telegram Reader/lists/"; fi
+   ```
+
+   That folder is the lists folder. Never connect it to Cowork.
+
+2. Add this entry to the app's local servers file,
+   `~/Library/Application Support/Claude/claude_desktop_config.json` (Settings,
+   Developer, Edit Config opens it). Use absolute paths everywhere, because the
+   app does not start the server in this folder:
+
+   ```json
+   {
+     "mcpServers": {
+       "telegram-reader": {
+         "command": "<absolute path to the uv program>",
+         "args": [
+           "run",
+           "--directory",
+           "<absolute path to this repository>",
+           "tg-reader",
+           "serve"
+         ],
+         "env": {
+           "TG_READER_LISTS_FOLDER": "<absolute path to the lists folder>"
+         }
+       }
+     }
+   }
+   ```
+
+   `which uv` prints the path of `uv`. Set `TG_READER_LISTS_FOLDER` to the same
+   folder for Claude Code too:
+
+   ```sh
+   claude mcp add --scope user telegram-reader -e TG_READER_LISTS_FOLDER=<lists folder> -- uv run --directory <repository> tg-reader serve
+   ```
+
+3. Fully quit the app (not only close its window) and open it again. The reader
+   should show as connected.
+
+The app uses the same sign-in as Claude Code. Never run `tg-reader login` again
+for the app: there is no second login.
+
+### Cowork
+
+A Cowork task that runs on your computer can use the reader: it starts the same
+server from the app's entry and gets the same tools and answers. A task that
+runs in the cloud cannot, because the reader is a local program with no network
+address and a cloud task cannot start a program on your Mac. Never connect the
+lists folder to Cowork.
+
+## Tools
+
+The server exposes these read-only tools:
+
+- `find_chats`, `read_messages`, `read_around`, `read_replies`
+- `search_chat`, `search_all_chats`, `search_public_posts`
+- `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
+- `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
+- `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
+
+The command line also provides `status`, `dialogs`, `calls`, and `logout`.
+
+## Limits
+
+Results are paged and bounded so one response stays manageable. Most list and
+search tools return 20 results by default and cap requests at 50 or 100, depending
+on the tool. `unanswered_mentions` returns 20 mentions by default and at most
+50, checks at most 30 groups per call, and stops after 15 seconds; groups not
+reached are counted in the last line of the answer. Messages are shortened when
+needed and responses are capped at about 40,000 characters. Public-post search
+is limited to hashtag searches and never joins a channel. Attachments are
+limited to supported PDF, DOCX, and text files; they are read in memory and are
+not retained.
+
+## Tests and development
+
+The test suite uses a scripted Telegram client and an in-memory keyring. It never
+contacts Telegram or the real system keychain:
+
+```sh
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring uv run pytest -q
+```
+
+Lint, formatting, and type checks:
+
+```sh
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring uv run ruff check -q .
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring uv run ruff format --check .
+PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring uv run mypy src
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

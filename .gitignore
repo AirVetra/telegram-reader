@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+dist/
+*.egg-info/
+
+allowed-chats.txt
+excluded-chats.txt
+opened-chats.txt
+known-chats.json
+known-chats.json.tmp.*

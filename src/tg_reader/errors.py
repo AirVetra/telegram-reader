@@ -1,0 +1,1005 @@
+"""Error types and the single table of user-facing texts.
+
+Every text is copied word for word from the functional spec (spec 001).
+Commands never print raw exceptions; they print `message_for(error)`.
+"""
+
+import datetime
+import re
+from collections.abc import Iterable
+
+# --- Prompts (sign-in) -----------------------------------------------------
+
+PROMPT_API_ID = "API ID: "
+PROMPT_API_HASH = "API hash: "
+PROMPT_PHONE = "Phone number (international format, starting with +): "
+PROMPT_CODE = "Login code: "
+PROMPT_PASSWORD = "Two-step password: "  # noqa: S105 - a prompt label
+
+# --- Plain texts -----------------------------------------------------------
+
+CODE_NOTICE = (
+    "Telegram sent a login code. It usually arrives in the Telegram app on your other "
+    "devices, otherwise by SMS. Never share this code or paste it anywhere else."
+)
+CODE_TOO_MANY = (
+    "Too many wrong codes. Sign-in stopped. Run the sign-in command again to get a new code."
+)
+CODE_EXPIRED_ASK = "That code has expired. Send a new code? (y/n)"
+SIGN_IN_STOPPED = "Sign-in stopped. Run the sign-in command again when you are ready."
+TOO_MANY_WRONG_PASSWORDS = (
+    "Too many wrong passwords. Sign-in stopped. Run the sign-in command again."
+)
+PHONE_NEEDS_PLUS = "Enter the number in international format, starting with +."
+PHONE_REJECTED = (
+    "Telegram did not accept this phone number. Check it and run the sign-in command again."
+)
+PHONE_UNREGISTERED = (
+    "This phone number has no Telegram account. Check it and run the sign-in command again."
+)
+SIGN_IN_LIMITED = "Telegram is limiting sign-in attempts. Try again later."
+SIGN_IN_CANCELLED = "Sign-in cancelled. Nothing was stored."
+API_KEYS_REJECTED = (
+    "Telegram did not accept the API ID or API hash. Check them at my.telegram.org "
+    "and run the sign-in command again."
+)
+OFFLINE = "Could not reach Telegram. Check your internet connection and try again."
+OFFLINE_SIGN_OUT = (
+    "Could not reach Telegram. Nothing was removed. Try again when online, "
+    "or end the session in Telegram under Settings → Devices."
+)
+QR_INSTRUCTION = (
+    "Scan this QR code with the Telegram app on your phone: Settings → Devices → "
+    "Link Desktop Device. Never show this QR code to anyone else."
+)
+QR_TIMEOUT = "The QR code was not scanned in time. Sign-in stopped. Run the sign-in command again."
+KEYCHAIN_SAVE_FAILED = "Could not save the sign-in to the Keychain. Nothing was kept."
+USING_STORED_KEYS = "Using the app keys stored in the Keychain."
+API_KEYS_STORED_REJECTED = (
+    "Telegram did not accept the stored API ID or API hash. They were removed from this Mac. "
+    "Check them at my.telegram.org and run the sign-in command again."
+)
+SIGNED_OUT = (
+    "Signed out. The session has ended on Telegram and was removed from this Mac. "
+    "The app keys are kept for the next sign-in; to remove them, run tg-reader logout --all."
+)
+SIGNED_OUT_ALL = (
+    "Signed out. The session has ended on Telegram, and the sign-in and the app keys "
+    "were removed from this Mac."
+)
+NOT_SIGNED_IN_SIGN_OUT = "Not signed in. Nothing to sign out."
+NOT_SIGNED_IN_SIGN_OUT_KEYS_KEPT = (
+    "Not signed in. Nothing to sign out. "
+    "The app keys are kept; to remove them, run tg-reader logout --all."
+)
+KEYS_REMOVED = "Not signed in. The app keys were removed from this Mac."
+KEYCHAIN_FAILED_AFTER_SIGN_OUT = (
+    "Signed out on Telegram, but the Keychain could not be updated. Run the sign-out command again."
+)
+NOT_SIGNED_IN = "Not signed in. Run the sign-in command first."
+SIGN_IN_INVALID = (
+    "Your sign-in is no longer valid (it was ended in Telegram). "
+    "Run the sign-in command to sign in again."
+)
+STORED_SIGN_IN_DAMAGED = (
+    "The sign-in stored on this Mac is damaged and cannot be used. "
+    "Run the sign-in command to sign in again."
+)
+SIGN_OUT_SESSION_DAMAGED = (
+    "The sign-in stored on this Mac was damaged, so it could not be used to sign out on "
+    "Telegram. It was removed from this Mac; the app keys are kept. If this Mac still shows "
+    "in Telegram → Settings → Devices, end it there."
+)
+SIGN_OUT_SESSION_DAMAGED_ALL = (
+    "The sign-in stored on this Mac was damaged, so it could not be used to sign out on "
+    "Telegram. It was removed from this Mac with the app keys. If this Mac still shows "
+    "in Telegram → Settings → Devices, end it there."
+)
+STATUS_SIGNED_IN_YES = "Signed in: yes"
+STATUS_SIGNED_IN_NO = "Signed in: no"
+STATUS_KEYS_YES = "App keys stored: yes"
+STATUS_KEYS_NO = "App keys stored: no"
+NOT_IN_TERMINAL = "This command must be run by you in a terminal window."
+
+CHAT_EXCLUDED = "This chat is excluded by the owner, so it cannot be read."
+CHAT_NOT_OPEN = "This chat is not open yet. The owner has not opened it."
+EXCLUSION_NO_CHAT_NUMBER = "no chat number"
+EXCLUSION_ZERO = "0 is not a chat number"
+EXCLUSION_NO_FOLDER_NAME = 'no folder name after "folder:"'
+EXCLUSION_UNREADABLE = "the file could not be read"
+EXCLUSION_NOT_UTF8 = "the file is not UTF-8 text"
+OPENED_NO_ENTRY = "not a chat number, a folder line or a mode line"
+OPENED_UNKNOWN_MODE = 'the mode is not "open" or "review"'
+OPENED_MODE_NOT_AVAILABLE = "this mode is not available yet"
+OPENED_TWO_MODES = "more than one mode line"
+STATUS_PREMIUM_YES = "Telegram Premium: yes"
+STATUS_PREMIUM_NO = "Telegram Premium: no"
+STATUS_MODE_OPEN = "Access mode: open"
+STATUS_MODE_REVIEW = "Access mode: review"
+STATUS_CALL_LOG_OK = "Call log: ok"
+STATUS_CALL_LOG_NOT_WRITABLE = "Call log: not writable"
+CALLS_NOT_OWNER = "The call log can be read only in the owner's own terminal."
+CALLS_BAD_DAYS = "Ask for between 1 and 90 days."
+CALLS_UNREADABLE = "The call log cannot be read."
+CALLS_PER_ACTION = "Calls per action:"
+FOLDERS_UNREADABLE = (
+    "Could not check your Telegram folders, so nothing can be read right now. Try again later."
+)
+
+# --- Texts for the MCP server (tech spec 2.8) -------------------------------
+
+MCP_NOT_SIGNED_IN = (
+    "Telegram Reader is not signed in. "
+    "Ask the owner to run the sign-in command in their own terminal."
+)
+MCP_SIGN_IN_INVALID = (
+    "The Telegram sign-in is no longer valid (it was ended in Telegram). "
+    "Ask the owner to run the sign-in command in their own terminal."
+)
+MCP_STORED_SIGN_IN_DAMAGED = (
+    "The Telegram sign-in stored on this Mac is damaged and cannot be used. "
+    "Ask the owner to run the sign-in command in their own terminal."
+)
+MCP_OFFLINE = "Could not reach Telegram. Check the internet connection and try again."
+
+# --- Texts with parameters -------------------------------------------------
+
+
+def calls_none(days: int) -> str:
+    return f"No calls in the last {days} {'day' if days == 1 else 'days'}."
+
+
+def calls_total(total: int) -> str:
+    return f"Total: {total}"
+
+
+def calls_not_understood(count: int) -> str:
+    return f"Lines not understood: {count}."
+
+
+def opened_problem(line: int, reason: str) -> str:
+    return f"The list of opened chats has a mistake in line {line}: {reason}."
+
+
+def status_review_day(day: str) -> str:
+    return f"Review day: {day}"
+
+
+def record_problem(reason: str) -> str:
+    return (
+        f"The record of known chats (known-chats.json) cannot be used: {reason}. "
+        "No chat can be read until the owner fixes it. "
+        "Deleting the file starts a new review day: every chat that exists then is open."
+    )
+
+
+def exclusion_problem(line: int, reason: str) -> str:
+    return (
+        f"The exclusion list has a problem on line {line}: {reason}. "
+        "Nothing can be read until it is fixed."
+    )
+
+
+LISTS_FOLDER_ENV = "TG_READER_LISTS_FOLDER"
+
+
+def _list_missing(what: str, where: str | None, empty_means: str) -> str:
+    place = (
+        f"It was looked for at {where}."
+        if where is not None
+        else "The Telegram Reader folder (the folder with pyproject.toml) was not found."
+    )
+    return (
+        f"{what} is missing. {place} "
+        "Nothing can be read until the file exists. "
+        f"An empty file means {empty_means}. "
+        f"To use the lists in another folder, set {LISTS_FOLDER_ENV} to that folder."
+    )
+
+
+def exclusion_list_missing(where: str | None) -> str:
+    """The exclusion list file does not exist: fail closed.
+
+    `where` is the path that was looked for, or `None` when no folder was found at all.
+    """
+    return _list_missing("The exclusion list excluded-chats.txt", where, '"no exclusions"')
+
+
+def opened_list_missing(where: str | None) -> str:
+    """The opened list file does not exist: fail closed."""
+    return _list_missing(
+        "The list of opened chats opened-chats.txt", where, '"no review gate" (mode A)'
+    )
+
+
+def exclusion_unknown_folder(name: str) -> str:
+    return f'no Telegram folder is named "{name}"'
+
+
+def excluded_chats_line(n: int, a: int, b: int) -> str:
+    return f"Excluded chats: {n} (by number: {a}, by folder: {b})"
+
+
+def code_wrong(attempts_left: int) -> str:
+    return f"That code is not correct. Try again (attempts left: {attempts_left})."
+
+
+def password_wrong(attempts_left: int) -> str:
+    return f"That password is not correct. Try again (attempts left: {attempts_left})."
+
+
+def signed_in(name: str, masked_phone: str) -> str:
+    return f"Signed in as {name} ({masked_phone})."
+
+
+def already_signed_in(name: str) -> str:
+    return f"Already signed in as {name}. Sign out first to use another account."
+
+
+def telegram_error(error_name: str) -> str:
+    return f"Telegram returned an error ({error_name}). Nothing was changed."
+
+
+def status_sessions(count: int) -> str:
+    return f"Telegram Reader sessions in the Devices list: {count}"
+
+
+def waiting(time: str) -> str:
+    return f"Telegram asked to wait {time}. Waiting…"
+
+
+def wait_long(time: str) -> str:
+    return (
+        f"Telegram asks you to wait {time} before trying again. Run the command again after that."
+    )
+
+
+def mcp_wait_long(time: str) -> str:
+    return f"Telegram asks to wait {time} before the next request. Try again after that."
+
+
+def counts_stopped_by_wait(time: str, start: str) -> str:
+    return (
+        f"Telegram asked the reader to wait {time}, so the counts start at {start}. "
+        "After the wait, ask for a period that ends there to count the rest."
+    )
+
+
+CHAT_NOT_FOUND_HINT = "Give a chat number or an @name; find_chats finds a chat by its name."
+
+
+def chat_not_found(text: str) -> str:
+    base = f"Chat not found: {text}."
+    if re.fullmatch(r"-?[0-9]+", text) or text.startswith("@"):
+        return base
+    return f"{base} {CHAT_NOT_FOUND_HINT}"
+
+
+def no_chat_matches(text: str) -> str:
+    return f'No chat matches "{text}".'
+
+
+def more_chats_match(n: int) -> str:
+    return f"{n} more chats match; use a more exact text."
+
+
+def more_unread_chats(n: int) -> str:
+    return (
+        f"{n} more chats have unread messages; "
+        "ask for more chats, one type of chat or a shorter period."
+    )
+
+
+def more_unanswered(n: int) -> str:
+    return "1 more chat." if n == 1 else f"{n} more chats."
+
+
+def more_sent(n: int) -> str:
+    """Spec 022: the same text as `more_unanswered`, so the two cannot drift."""
+    return more_unanswered(n)
+
+
+def waiting_text(delta: datetime.timedelta) -> str:
+    """How long a person has waited, rounded down; a negative difference (the Mac's clock
+    behind Telegram's) reads as under one hour."""
+    hours = int(delta.total_seconds() // 3600)
+    if hours < 1:
+        return "less than 1 hour"
+    if hours == 1:
+        return "1 hour"
+    if hours < 48:
+        return f"{hours} hours"
+    return f"{hours // 24} days"
+
+
+def muted_left_out(n: int) -> str:
+    return f"{n} muted chats with unread messages were left out; ask to include muted chats."
+
+
+def more_messages_exist(message_id: int) -> str:
+    return f"More messages exist; ask for messages before {message_id}."
+
+
+def bad_since(text: str) -> str:
+    return f'Could not read the date "{text}". Use a date and time such as 2026-11-20 14:05.'
+
+
+def no_public_posts(tag: str) -> str:
+    return f"No public posts with {tag} were found."
+
+
+def no_messages_contain(words: str) -> str:
+    return f'No messages in this chat contain "{words}".'
+
+
+def no_messages_contain_with_limits(words: str) -> str:
+    return f'No messages in this chat contain "{words}" with these limits.'
+
+
+NO_MESSAGES_FROM_SENDER = "No messages from this sender in this chat."
+NO_MESSAGES_FROM_SENDER_WITH_LIMITS = "No messages from this sender in this chat with these limits."
+SENDER_NOT_PERSON = "The sender must be a person or a bot."
+SENDER_HIDDEN = "This person is excluded by the owner, so their messages cannot be searched."
+PERSON_NOT_OPEN = "This person is not open yet. The owner has not opened their chat."
+
+
+def sender_not_found(text: str) -> str:
+    return f"Sender not found: {text}."
+
+
+def no_messages_in_chats_contain(words: str) -> str:
+    return f'No messages in your chats contain "{words}".'
+
+
+def no_messages_in_chats_contain_with_limits(words: str) -> str:
+    return f'No messages in your chats contain "{words}" with these limits.'
+
+
+def no_messages_from_sender_in_chats_contain(words: str) -> str:
+    return f'No messages from this sender in your chats contain "{words}".'
+
+
+def no_messages_from_sender_in_chats_contain_with_limits(words: str) -> str:
+    return f'No messages from this sender in your chats contain "{words}" with these limits.'
+
+
+NO_MESSAGES_FROM_SENDER_IN_CHATS = "No messages from this sender in your chats."
+NO_MESSAGES_FROM_SENDER_IN_CHATS_WITH_LIMITS = (
+    "No messages from this sender in your chats with these limits."
+)
+
+
+def not_searched(chat_ids: Iterable[int]) -> str:
+    numbers = ", ".join(str(number) for number in chat_ids)
+    return f"Not searched: chats {numbers}; search them one by one, or ask again later."
+
+
+NO_MESSAGES = "No messages."
+NO_MESSAGES_IN_PERIOD = "No messages in this period."
+# Spec 017, messages around a message (functional 2.1).
+ASK_AROUND_COUNTS = "Ask for between 0 and 25 messages before and after."
+SHORTENED_WINDOW = "Shortened: some of the requested messages are left out."
+NO_MESSAGE_NUMBER = "No message with this number in this chat."
+THIS_MESSAGE = "(this message)"
+START_OF_CHAT = "This is the start of the chat."
+NEWEST_IN_CHAT = "This is the newest message in the chat."
+# Spec 029, the messages around every search result (functional 2.1, 2.2).
+ASK_WINDOW_COUNTS = "Ask for between 0 and 5 messages before and after each result."
+FOUND = "(found)"
+# Spec 017, replies to a message (functional 2.2, tech spec 2.5).
+ASK_REPLIES = "Ask for between 1 and 100 replies."
+NOT_A_REPLY = "That is not a reply to this message."
+NO_REPLIES = "No replies to this message."
+SHORTENED_REPLIES = "Shortened: some of the replies are left out."
+
+
+def replies_header(message_id: int) -> str:
+    return f"Replies to message {message_id}"
+
+
+def more_replies(message_id: int) -> str:
+    return f"More replies exist; ask for replies before message {message_id}."
+
+
+def replies_window(message_id: int) -> str:
+    return f"Only the first 3,000 messages after message {message_id} were checked."
+
+
+BOTH_PERIOD_ARGUMENTS = "Give either since_hours or since, not both."
+GIVE_A_WORD = "Give at least one word to search for."
+ASK_FOR_ONE_RESULT = "Ask for at least 1 result."
+BAD_CHAT_TYPE = "The type of chat must be people, groups or channels."
+ASK_FOR_ONE_CHAT = "Ask for at least 1 chat."
+BAD_HOURS = "The number of hours must be from 1 to 8,760."
+NO_UNREAD = "No chats have unread messages."
+MISSED_CALL = "missed call"  # unanswered line, last message a call not taken (spec 025)
+MISSED_VIDEO_CALL = "missed video call"
+NO_UNANSWERED = "No unanswered chats."
+NO_UNANSWERED_WITH_LIMITS = "No unanswered chats with these limits."
+ASK_SENT_CHATS = "Ask for between 1 and 50 chats."
+NO_SENT_CHATS = "No sent chats."
+NO_SENT_CHATS_WITH_LIMITS = "No sent chats with these limits."
+NO_UNREAD_WITH_LIMITS = "No chats have unread messages with these limits."
+BAD_BEFORE = 'The time in "before" must look like 2026-11-18 19:42:07.'
+GIVE_ONE_HASHTAG = "Give one hashtag to search for, for example #AI."
+# Spec 026, people counts (functional 2.1 and 2.3).
+ASK_ROWS = "Ask for between 1 and 100 rows."
+NOT_MEMBER = "People counts and poll voters are only for chats the owner is a member of."
+ASK_DAYS = "Ask for between 1 and 366 days."
+BOTH_PERIOD_FORMS = "Give either a number of days or a start and an end, not both."
+PERIOD_TOO_LONG = "Ask for a period of at most 366 days."
+START_NOT_BEFORE_END = "The start of the period must be before its end."
+
+
+def no_more_after(message: int) -> str:
+    return f"No more messages in this period after message {message}."
+
+
+def more_period_exist(message: int) -> str:
+    return f"More messages exist; ask for the next part after message {message}."
+
+
+END_OF_PERIOD = "End of the period."
+# Spec 026, poll voters (functional 2.4).
+CHANNEL_POLL = "Telegram does not show who voted in a channel poll."
+ANONYMOUS_POLL = "This poll is anonymous, so nobody can see who voted."
+NO_VOTES_YET = "Nobody has voted in this poll yet."
+NOT_VOTED = (
+    "Telegram shows the voters of a poll only to people who voted in it. "
+    "The owner has not voted in this poll, and the reader never votes."
+)
+
+
+def not_a_poll(message: int) -> str:
+    return f"Message {message} is not a poll."
+
+
+GIVE_ONE_HASHTAG_NO_WORDS = (
+    "Give one hashtag to search for, for example #AI. "
+    "Public posts cannot be searched by words, because that needs Telegram Premium."
+)
+
+
+def more_results_before(moment: str) -> str:
+    return f"More results may exist; ask for results before {moment}."
+
+
+def no_messages_found_in_time(moment: str) -> str:
+    return (
+        f"No messages found in time; ask for results before {moment}, "
+        "or use more exact words or a shorter period."
+    )
+
+
+# --- Texts for forum topics (spec 018, tech spec 2.7) ------------------------
+
+
+def topic_label(name: str | None, number: int) -> str:
+    """The topic line of a message; the number only when the name cannot be learned."""
+    return f"topic: ({number})" if name is None else f"topic: {name} ({number})"
+
+
+NO_TOPICS = "This chat has no topics."
+ASK_FOR_ONE_TOPIC = "Ask for at least 1 topic."
+
+
+def more_topics(count: int) -> str:
+    return f"{count} more topics."
+
+
+NO_SUCH_TOPIC = "No topic with this number in this chat."
+NO_TOPIC_NAME = "No topic with this name in this chat."
+TOPIC_NAME_NOT_UNIQUE = "More than one topic has this name; use the topic number."
+TOPIC_EXCLUDED = "This topic is excluded by the owner, so it cannot be read."
+TOPICS_UNCHECKED = (
+    "This chat cannot be checked for excluded topics right now, so it cannot be read."
+)
+TOPIC_COUNT_NOTE = "(a topic is excluded; the count may include it)"
+EXCLUSION_NO_TOPIC_NUMBER = "no topic number after the chat number"
+EXCLUSION_NOT_A_GROUP = "a topic line must name a group by its chat number"
+
+
+def exclusion_unknown_topic(chat: int, topic: int) -> str:
+    return f"chat {chat} has no topic {topic}"
+
+
+# --- Texts for public post search errors (spec 004, tech spec 2.9) ----------
+
+NO_TAGS = "No tags in Saved Messages."
+TAGS_NEED_PREMIUM = "Tags need Telegram Premium, and the owner's account does not have it now."
+
+
+def tag_not_found(text: str) -> str:
+    return f"Tag not found: {text}. Ask for the tags to see the list."
+
+
+def more_than_one_tag(text: str) -> str:
+    return f"More than one tag fits {text}. Rename one in Telegram."
+
+
+NO_SAVED_WITH_TAG = "No saved messages with this tag."
+NO_SAVED_WITH_TAG_AND_WORDS = "No saved messages with this tag and these words."
+NO_FOLDERS = "No folders."
+NO_FOLDER_CHATS = "No chats in this folder."
+
+
+def folder_not_found(text: str) -> str:
+    return f"Folder not found: {text}."
+
+
+def more_than_one_folder(name: str) -> str:
+    return f"More than one folder has the name {name}. Rename one in Telegram."
+
+
+def more_folder_chats(n: int) -> str:
+    return "1 more chat." if n == 1 else f"{n} more chats."
+
+
+PAID_SEARCH_REFUSED = (
+    "Telegram asks for Telegram Stars for this search; Telegram Reader never pays, "
+    "so nothing was searched."
+)
+MARK_OTHER_SEARCH = (
+    "This next-part mark belongs to another search; start the search again without it."
+)
+MARK_INVALID = "This next-part mark is not valid; start the search again without it."
+MARK_NO_LONGER_VALID = "This next-part mark is no longer valid; start the search again without it."
+
+
+def more_public_posts(mark: str) -> str:
+    return f'More results may exist; ask for the next part with "{mark}".'
+
+
+def no_public_posts_in_time(tag: str, mark: str) -> str:
+    return f'No public posts with {tag} found in time; ask for the next part with "{mark}".'
+
+
+def no_more_public_posts(tag: str) -> str:
+    return f"No more public posts with {tag} were found."
+
+
+# --- Error types -----------------------------------------------------------
+
+
+class TgError(Exception):
+    """Base for all Telegram Reader errors. `error_name` is shown for unknown errors."""
+
+    def __init__(self, error_name: str = "unknown") -> None:
+        super().__init__(error_name)
+        self.error_name = error_name
+
+
+class ChatExcluded(TgError):
+    """The owner excluded this chat."""
+
+
+class ChatNotOpen(TgError):
+    """The review gate closes this chat: the owner has not opened it (spec 015)."""
+
+
+class ExclusionListProblem(TgError):
+    """The exclusion list has a mistake; nothing can be read."""
+
+    def __init__(self, line: int, reason: str) -> None:
+        super().__init__("ExclusionListProblem")
+        self.line = line
+        self.reason = reason
+
+
+class ExclusionListMissing(TgError):
+    """The exclusion list file does not exist; nothing can be read (fails closed)."""
+
+    def __init__(self, where: str | None) -> None:
+        super().__init__("ExclusionListMissing")
+        self.where = where
+
+
+class OpenedListMissing(TgError):
+    """The opened list file does not exist; nothing can be read (fails closed)."""
+
+    def __init__(self, where: str | None) -> None:
+        super().__init__("OpenedListMissing")
+        self.where = where
+
+
+class OpenedListProblem(TgError):
+    """The opened list has a mistake (spec 015)."""
+
+    def __init__(self, line: int, reason: str) -> None:
+        super().__init__("OpenedListProblem")
+        self.line = line
+        self.reason = reason
+
+
+class RecordProblem(TgError):
+    """The record of known chats cannot be used (spec 015)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__("RecordProblem")
+        self.reason = reason
+
+
+class FoldersUnreadable(TgError):
+    """The exclusion list names a folder and Telegram did not return the folders."""
+
+
+class ChatNotFound(TgError):
+    """The chat number or @name is not one of the owner's chats and not a public chat."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__("ChatNotFound")
+        self.text = text
+
+
+class SenderNotFound(TgError):
+    """The sender is not a chat number of a person or bot, or an @name Telegram knows."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__("SenderNotFound")
+        self.text = text
+
+
+class SenderNotPerson(TgError):
+    """The sender is a group, supergroup, channel or the owner's own Saved Messages."""
+
+
+class SenderHidden(TgError):
+    """The sender is a person or bot whose name the exclusion list hides."""
+
+
+class SenderNotOpen(TgError):
+    """The sender is a person or bot whose chat the review gate closes (spec 015)."""
+
+
+class InvalidInput(TgError):
+    """A tool argument is wrong; `text` is the exact answer."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__("InvalidInput")
+        self.text = text
+
+
+class NotInTerminal(TgError):
+    """stdin or stdout is not a terminal."""
+
+
+class NotSignedIn(TgError):
+    """No sign-in is stored."""
+
+
+class SignInInvalid(TgError):
+    """The stored sign-in was ended elsewhere."""
+
+
+class StoredSessionDamaged(TgError):
+    """The session string stored in the Keychain cannot be read, so no client can be built."""
+
+
+class SessionEnded(TgError):
+    """Telegram rejected the stored sign-in during a read (ended from Settings > Devices)."""
+
+
+class Offline(TgError):
+    """Telegram could not be reached."""
+
+
+class FloodWait(TgError):
+    """Telegram asks to wait `seconds`."""
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__("FloodWait")
+        self.seconds = seconds
+
+
+class LongWait(FloodWait):
+    """A wait the command does not wait out; `time_text` is the wait time format."""
+
+    def __init__(self, seconds: int, time_text: str) -> None:
+        super().__init__(seconds)
+        self.time_text = time_text
+
+
+class SignInLimited(TgError):
+    """Telegram limits sign-in attempts without giving a wait time."""
+
+
+class ApiKeysRejected(TgError):
+    """Telegram rejected the API ID or API hash."""
+
+
+class PhoneRejected(TgError):
+    """Telegram rejected the phone number."""
+
+
+class PhoneUnregistered(TgError):
+    """The phone number has no Telegram account."""
+
+
+class CodeWrong(TgError):
+    """The login code is wrong."""
+
+
+class CodeExpired(TgError):
+    """The login code has expired."""
+
+
+class PasswordWrong(TgError):
+    """The two-step password is wrong."""
+
+
+class KeychainSaveFailed(TgError):
+    """The Keychain refused to save the sign-in."""
+
+
+class QrExpired(TgError):
+    """The QR token expired unscanned. Internal: the login command draws a new QR code."""
+
+
+class QrTimeout(TgError):
+    """The QR code was not scanned within the overall time limit."""
+
+
+class PaidSearchRefused(TgError):
+    """Telegram asks for Stars for a public post search; the reader never pays."""
+
+
+class NextPartExpired(TgError):
+    """Telegram rejected the next-part mark of a public post search."""
+
+
+class MessageNotFound(TgError):
+    """No message with the asked number in the chat (spec 017)."""
+
+
+class NotAReply(TgError):
+    """The paging number is not a direct reply to the answered message (spec 017)."""
+
+
+class TagsNeedPremium(TgError):
+    """Telegram says the tags of Saved Messages need Premium and the account has none (spec 024)."""
+
+
+class NoTopics(TgError):
+    """The chat is not a forum group (spec 018)."""
+
+
+class NoSuchTopic(TgError):
+    """The topic number is not a live topic of the forum group (spec 018)."""
+
+
+class NoTopicName(TgError):
+    """No live topic of the forum group has this name (spec 018)."""
+
+
+class TopicNameNotUnique(TgError):
+    """More than one live topic of the forum group has this name (spec 018)."""
+
+
+class TopicExcluded(TgError):
+    """The asked topic is excluded by the owner (spec 018)."""
+
+
+class TopicsUnchecked(TgError):
+    """The topics of a topic group could not be checked this call (spec 018)."""
+
+
+class NotMember(TgError):
+    """People counts and poll voters need a chat the owner is a member of (spec 026)."""
+
+
+class NoMoreAfter(TgError):
+    """A part of a period was asked for after a message and nothing follows (spec 026)."""
+
+    def __init__(self, message: int) -> None:
+        super().__init__("NoMoreAfter")
+        self.message = message
+
+
+class NotAPoll(TgError):
+    """The message asked for in `poll_voters` is not a poll (spec 026)."""
+
+    def __init__(self, message: int) -> None:
+        super().__init__("NotAPoll")
+        self.message = message
+
+
+class ChannelPoll(TgError):
+    """Telegram shows no voters of a channel poll, or of one forwarded from a channel (spec 026)."""
+
+
+class AnonymousPoll(TgError):
+    """The poll is anonymous, so nobody can see who voted (spec 026)."""
+
+
+class NoVotesYet(TgError):
+    """Nobody has voted in the poll (spec 026)."""
+
+
+class NotVoted(TgError):
+    """The owner has not voted, and Telegram shows voters only to people who voted (spec 026)."""
+
+
+_FIXED: dict[type[TgError], str] = {
+    ChatExcluded: CHAT_EXCLUDED,
+    ChatNotOpen: CHAT_NOT_OPEN,
+    SenderNotOpen: PERSON_NOT_OPEN,
+    FoldersUnreadable: FOLDERS_UNREADABLE,
+    NotInTerminal: NOT_IN_TERMINAL,
+    NotSignedIn: NOT_SIGNED_IN,
+    SignInInvalid: SIGN_IN_INVALID,
+    StoredSessionDamaged: STORED_SIGN_IN_DAMAGED,
+    Offline: OFFLINE,
+    SignInLimited: SIGN_IN_LIMITED,
+    ApiKeysRejected: API_KEYS_REJECTED,
+    PhoneRejected: PHONE_REJECTED,
+    PhoneUnregistered: PHONE_UNREGISTERED,
+    CodeExpired: CODE_EXPIRED_ASK,
+    KeychainSaveFailed: KEYCHAIN_SAVE_FAILED,
+    QrTimeout: QR_TIMEOUT,
+    MessageNotFound: NO_MESSAGE_NUMBER,
+    NotAReply: NOT_A_REPLY,
+    NoTopics: NO_TOPICS,
+    NoSuchTopic: NO_SUCH_TOPIC,
+    NoTopicName: NO_TOPIC_NAME,
+    TopicNameNotUnique: TOPIC_NAME_NOT_UNIQUE,
+    TopicExcluded: TOPIC_EXCLUDED,
+    TopicsUnchecked: TOPICS_UNCHECKED,
+}
+
+
+def message_for(error: TgError) -> str:
+    """Return the exact user-facing text for an error.
+
+    `CodeWrong` and `PasswordWrong` need attempt counters, so commands use
+    `code_wrong` / `password_wrong` for those. A `LongWait` (raised by
+    `waits.py`) is shown with `wait_long`.
+    """
+    if isinstance(error, ExclusionListProblem):
+        return exclusion_problem(error.line, error.reason)
+    if isinstance(error, ExclusionListMissing):
+        return exclusion_list_missing(error.where)
+    if isinstance(error, OpenedListMissing):
+        return opened_list_missing(error.where)
+    if isinstance(error, OpenedListProblem):
+        return opened_problem(error.line, error.reason)
+    if isinstance(error, RecordProblem):
+        return record_problem(error.reason)
+    if isinstance(error, LongWait):
+        return wait_long(error.time_text)
+    text = _FIXED.get(type(error))
+    if text is not None:
+        return text
+    return telegram_error(error.error_name)
+
+
+_MCP_FIXED: dict[type[TgError], str] = {
+    NotSignedIn: MCP_NOT_SIGNED_IN,
+    SignInInvalid: MCP_SIGN_IN_INVALID,
+    StoredSessionDamaged: MCP_STORED_SIGN_IN_DAMAGED,
+    Offline: MCP_OFFLINE,
+    ChatExcluded: CHAT_EXCLUDED,
+    ChatNotOpen: CHAT_NOT_OPEN,
+    SenderNotPerson: SENDER_NOT_PERSON,
+    SenderHidden: SENDER_HIDDEN,
+    SenderNotOpen: PERSON_NOT_OPEN,
+    FoldersUnreadable: FOLDERS_UNREADABLE,
+    PaidSearchRefused: PAID_SEARCH_REFUSED,
+    NextPartExpired: MARK_NO_LONGER_VALID,
+    MessageNotFound: NO_MESSAGE_NUMBER,
+    NotAReply: NOT_A_REPLY,
+    TagsNeedPremium: TAGS_NEED_PREMIUM,
+    NoTopics: NO_TOPICS,
+    NoSuchTopic: NO_SUCH_TOPIC,
+    NoTopicName: NO_TOPIC_NAME,
+    TopicNameNotUnique: TOPIC_NAME_NOT_UNIQUE,
+    TopicExcluded: TOPIC_EXCLUDED,
+    TopicsUnchecked: TOPICS_UNCHECKED,
+    NotMember: NOT_MEMBER,
+    ChannelPoll: CHANNEL_POLL,
+    AnonymousPoll: ANONYMOUS_POLL,
+    NoVotesYet: NO_VOTES_YET,
+    NotVoted: NOT_VOTED,
+    # Only a failed clear of an ended sign-in raises it here. Claude gets the plain
+    # "no longer valid" text: the next sign-in clears the session again, and the owner's
+    # terminal shows the Keychain text if it still fails.
+    KeychainSaveFailed: MCP_SIGN_IN_INVALID,
+}
+
+
+def mcp_message_for(error: TgError) -> str:
+    """The exact text an MCP tool returns for an error. `ApiKeysRejected` is handled by the
+    caller (it must delete the stored keys first), so it is not in this table."""
+    if isinstance(error, ExclusionListProblem):
+        return exclusion_problem(error.line, error.reason)
+    if isinstance(error, ExclusionListMissing):
+        return exclusion_list_missing(error.where)
+    if isinstance(error, OpenedListMissing):
+        return opened_list_missing(error.where)
+    if isinstance(error, OpenedListProblem):
+        return opened_problem(error.line, error.reason)
+    if isinstance(error, RecordProblem):
+        return record_problem(error.reason)
+    if isinstance(error, LongWait):
+        return mcp_wait_long(error.time_text)
+    if isinstance(error, InvalidInput):
+        return error.text
+    if isinstance(error, NoMoreAfter):
+        return no_more_after(error.message)
+    if isinstance(error, NotAPoll):
+        return not_a_poll(error.message)
+    if isinstance(error, ChatNotFound):
+        return chat_not_found(error.text)
+    if isinstance(error, SenderNotFound):
+        return sender_not_found(error.text)
+    text = _MCP_FIXED.get(type(error))
+    if text is not None:
+        return text
+    return telegram_error(error.error_name)
+
+
+# Spec 023 (attachment text): the notices that `attachments.classify` returns, word for word
+# from the functional spec (2.2 and 2.6).
+PROTECTED_MESSAGE = "Saving is switched off for this message, so its file is not read."
+HAS_TIMER = "This file has a timer, so the reader does not open it."
+NO_FILE = "This message has no file to read."
+TYPE_NOT_SUPPORTED = (
+    "This file type is not supported. "
+    "The reader can read PDF, DOCX and text files (txt, md, csv, tsv, json, log)."
+)
+TOO_BIG = "This file is too large to read. The limit is 20 MB."
+GIVE_MESSAGE_NUMBERS = "Give between 1 and 3 message numbers."
+START_NOT_WHOLE = "The start position must be a whole number above 0."
+START_ONE_MESSAGE = "A start position can be used with one message number only."
+NO_TEXT = (
+    "This PDF has no text the reader can read. "
+    "It may be a scan. Reading text from pictures is not supported."
+)
+PASSWORD = "This file is protected by a password, so it cannot be read."  # noqa: S105
+COULD_NOT_READ = "This file could not be read. It may be damaged or not of the type its name says."
+TOO_BIG_OPENED = "This file is too large to read once opened. The limit is 100 MB of content."
+FILE_NOT_DELIVERED = "Telegram could not deliver this file. Try again later."
+NOT_READ_TIME = "Not read, because the time ran out. Ask again for this message."
+
+
+def start_after_end(total: int) -> str:
+    return f"The start position is after the end of the text. The text has {total:,} characters."
+
+
+def no_message_in_chat(number: int) -> str:
+    return f"#{number}: No message with this number in this chat."
+
+
+def not_shown_full(numbers: Iterable[int]) -> str:
+    listed = ", ".join(str(n) for n in numbers)
+    return f"Not shown, because the answer is full: messages {listed}. Ask for them again."
+
+
+def more_text_follows(next_start: int) -> str:
+    return f"More text follows. Ask again with start {next_start:,} to read the next part."
+
+
+# --- Spec 028: the waiting overview ---------------------------------------------------------
+
+WAITING_FOR_YOU = "Waiting for you:"
+WAITING_FOR_THEM = "Waiting for them:"
+PART_EMPTY = "None."
+NO_WAITING = "No chats are waiting."
+NO_WAITING_WITH_LIMITS = "No chats are waiting with these limits."
+
+
+# --- Spec 031: unanswered mentions in groups -------------------------------------------------
+
+ASK_MENTIONS = "Ask for between 1 and 50 mentions."
+MENTION = "mention"
+REPLY = "reply"
+NO_MENTIONS_DEFAULT = "No unanswered mentions in the last 7 days."
+NO_MENTIONS_WITH_LIMITS = "No unanswered mentions with these limits."
+NO_MENTIONS_CHECKED = "No unanswered mentions in the checked groups."
+
+
+def more_mentions(n: int) -> str:
+    return "1 more mention." if n == 1 else f"{n} more mentions."
+
+
+def not_checked_groups(n: int) -> str:
+    return "Not checked: 1 group." if n == 1 else f"Not checked: {n} groups."

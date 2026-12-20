@@ -1,0 +1,162 @@
+"""No planted text reaches the call log or the technical log (spec 020, functional 2.1).
+
+@spec: 020-local-call-log
+"""
+
+import logging
+from pathlib import Path
+
+import pytest
+from call_log_world import (
+    ANNA,
+    BORIS,
+    GROUP,
+    NEW_Y,
+    SECRET,
+    call,
+    logged_server,
+    msg,
+    read_log,
+    scene,
+)
+from fakes import unread_chat
+
+from tg_reader.call_log import LINE_PATTERN
+from tg_reader.telegram.models import ChatKind, GlobalPage, Hit, PostHit, PostsPage
+
+PLANTED = (
+    "zebracanary",  # a word in messages and searches
+    "plantedtag",  # a hashtag
+    "Walter Hidden",  # a sender's name
+    "walter_hidden",  # a sender's @name
+    "boris_test",
+    "Boris Test",
+    "2019-03-04",  # a period
+    "Client Project X",
+    "Secret Group 5",
+    "New Client Y",
+    "Anna Test",
+    "test_channel",
+)
+
+
+async def run_every_action(server: object, fake: object) -> None:
+    calls: list[tuple[str, dict[str, object]]] = [
+        ("find_chats", {"text": "Client Project X"}),
+        ("find_chats", {"text": "zebracanary"}),
+        ("read_messages", {"chat": GROUP.chat_id, "since": "2019-03-04"}),
+        ("read_messages", {"chat": "@test_channel"}),
+        ("read_messages", {"chat": SECRET.chat_id}),  # excluded
+        ("read_messages", {"chat": NEW_Y.chat_id}),  # closed
+        (
+            "search_chat",
+            {
+                "chat": GROUP.chat_id,
+                "words": "zebracanary",
+                "sender": "@boris_test",
+                "since": "2019-03-04",
+            },
+        ),
+        (
+            "search_chat",
+            {"chat": GROUP.chat_id, "words": "zebracanary", "sender": "@walter_hidden"},
+        ),
+        (
+            "search_all_chats",
+            {"words": "zebracanary", "sender": "@boris_test", "before": "2019-03-04"},
+        ),
+        ("search_public_posts", {"hashtag": "plantedtag"}),
+        ("unread_chats", {"since": "2019-03-04"}),
+        ("unanswered_chats", {"since": "2019-03-04"}),
+        ("unanswered_chats", {}),
+        ("read_around", {"chat": GROUP.chat_id, "message": 12}),
+        ("read_replies", {"chat": GROUP.chat_id, "message": 20}),
+        ("unanswered_mentions", {}),  # changed on purpose by spec 031
+        ("unanswered_mentions", {"chat": GROUP.chat_id, "limit": 51}),  # spec 031
+    ]
+    for tool, args in calls:
+        await call(server, tool, **args)  # type: ignore[arg-type]
+
+
+async def test_log_holds_no_planted_text(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    fake = scene()
+    when = msg(1, "x").date
+    fake.messages[GROUP.chat_id] = [
+        msg(
+            n,
+            f"zebracanary #plantedtag {n}",
+            ANNA if n % 2 else BORIS,
+            reply_to=20 if n in (21, 22) else None,
+        )
+        for n in range(25, 0, -1)
+    ]
+    fake.global_pages[None] = GlobalPage(
+        (Hit(GROUP.chat_id, when, fake.messages[GROUP.chat_id][0]),), None, True
+    )
+    fake.posts_pages[None] = PostsPage(
+        (PostHit(fake.public["test_channel"], when, msg(9, "zebracanary #plantedtag")),), None, True
+    )
+    fake.dialogs.append(
+        unread_chat(-77, ChatKind.GROUP, "Client Project X Two", count=3, last=when)
+    )
+    fake.dialogs.append(
+        unread_chat(-88, ChatKind.PERSON, "Walter Hidden", count=1, last=when, last_out=False)
+    )
+    fake.senders["walter_hidden"] = ANNA.__class__(
+        99, ChatKind.PERSON, "Walter Hidden", "walter_hidden", False
+    )
+    caplog.set_level(logging.DEBUG)
+    server, folder = logged_server(
+        fake, tmp_path, excluded=f"{SECRET.chat_id}\n", opened="mode: review\n"
+    )
+    await call(server, "read_messages", chat=ANNA.chat_id)  # seeds the record
+    fake.add_chat(NEW_Y)
+    await run_every_action(server, fake)
+
+    lines = read_log(folder)
+    assert len(lines) == 18  # changed on purpose by spec 031: two unanswered_mentions rows
+    assert all(LINE_PATTERN.match(text) for text in lines), lines
+    haystacks = {
+        "the log file": (folder / "calls.log").read_text(encoding="utf-8"),
+        "the technical log": "\n".join(r.getMessage() for r in caplog.records),
+    }
+    leaked = [
+        (place, word) for place, text in haystacks.items() for word in PLANTED if word in text
+    ]
+    assert leaked == []
+
+
+async def test_sent_chats_log_line_has_no_names(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Spec 022: no period word, chat name, chat number, time or read state reaches a log."""
+    when = msg(1, "x").date
+    fake = scene()
+    for number, name, read in (
+        (7771, "Sent Canary Person", 90),
+        (7772, "Other Canary Person", 100),
+    ):
+        fake.dialogs.append(
+            unread_chat(
+                number,
+                ChatKind.PERSON,
+                name,
+                last=when,
+                last_out=True,
+                last_id=100,
+                outbox_read_max=read,
+            )
+        )
+    caplog.set_level(logging.DEBUG)
+    server, folder = logged_server(fake, tmp_path)
+    await call(server, "sent_chats")
+    await call(server, "sent_chats", since="canaryperiodword")  # refused
+    assert read_log(folder) == [
+        "2026-12-18 14:03:22 | sent_chats | - | 2 | ok",
+        "2026-12-18 14:03:22 | sent_chats | - | 0 | refused",
+    ]
+    haystacks = (folder / "calls.log").read_text(encoding="utf-8") + "\n".join(
+        r.getMessage() for r in caplog.records
+    )
+    planted = ("canaryperiodword", "Canary Person", "7771", "7772", "not read yet", "read 2026")
+    assert [word for word in planted if word in haystacks] == []
