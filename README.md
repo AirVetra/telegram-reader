@@ -1,5 +1,7 @@
 # telegram-reader
 
+[![AirVetra/telegram-reader MCP server](https://glama.ai/mcp/servers/AirVetra/telegram-reader/badges/score.svg)](https://glama.ai/mcp/servers/AirVetra/telegram-reader)
+
 `telegram-reader` is a private, read-only Telegram MCP server for using your own
 Telegram account with Claude Code, the Claude desktop app, and Cowork tasks that
 run on your Mac. It reads chat metadata and messages through Telegram's API; it
