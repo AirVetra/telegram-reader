@@ -1,4 +1,5 @@
 # telegram-reader
+<!-- mcp-name: io.github.AirVetra/telegram-reader -->
 
 [![AirVetra/telegram-reader MCP server](https://glama.ai/mcp/servers/AirVetra/telegram-reader/badges/score.svg)](https://glama.ai/mcp/servers/AirVetra/telegram-reader)
 
@@ -54,6 +55,45 @@ uv run tg-reader login
 
 The default flow uses a QR code. Use `uv run tg-reader login --code` if needed.
 The sign-in command must be run by you in your own terminal.
+
+## Install from PyPI
+
+Install the published package:
+
+```text
+uvx telegram-reader login
+```
+
+Run that in your own terminal. It asks for your API ID and API hash, shows a QR code you scan in the Telegram app on your phone, and stores the sign-in in the macOS Keychain. The sign-in is for your own account only.
+
+Then connect Claude Code:
+
+```text
+claude mcp add --scope user telegram-reader -e TG_READER_LISTS_FOLDER=<absolute path to a private folder outside every project> -- uvx telegram-reader serve
+```
+
+`TG_READER_LISTS_FOLDER` is required with uvx: `uvx telegram-reader serve` starts in the client's working folder, so the default lists location is unpredictable. Name an absolute path to a folder outside every project that holds `excluded-chats.txt`, `opened-chats.txt` and `known-chats.json` (create the two list files empty first; `known-chats.json` is written in review mode).
+
+For the Claude desktop app, add one entry to `~/Library/Application Support/Claude/claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "telegram-reader": {
+      "command": "<absolute path to uvx>",
+      "args": [
+        "telegram-reader",
+        "serve"
+      ],
+      "env": {
+        "TG_READER_LISTS_FOLDER": "<absolute path to a private folder outside every project>"
+      }
+    }
+  }
+}
+```
+
+`TG_READER_LISTS_FOLDER` is required with uvx for the same reason. The app uses the same sign-in as Claude Code; never run `tg-reader login` for the desktop app.
 
 ## Connect the reader to Claude Code
 
