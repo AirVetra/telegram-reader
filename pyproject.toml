@@ -1,8 +1,21 @@
 [project]
-name = "tg-reader"
-version = "0.1.0"
-description = "Read-only Telegram reader."
+name = "telegram-reader"
+version = "1.2.0"
+description = "Read-only Telegram MCP server for your own account: no send, edit, delete or mark-as-read calls."
 requires-python = ">=3.13"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "AirVetra"}]
+keywords = ["telegram", "mcp", "model-context-protocol", "read-only", "claude"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3 :: Only",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Topic :: Communications :: Chat",
+]
 dependencies = [
     "keyring>=25.7.0",
     "mcp>=2.3,<3",
@@ -14,10 +27,19 @@ dependencies = [
 
 [project.scripts]
 tg-reader = "tg_reader.cli:main"
+telegram-reader = "tg_reader.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/AirVetra/telegram-reader"
+Source = "https://github.com/AirVetra/telegram-reader"
+Issues = "https://github.com/AirVetra/telegram-reader/issues"
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "tg_reader"
 
 [tool.ruff]
 line-length = 100

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.AirVetra/telegram-reader",
+  "description": "Read-only Telegram MCP server for your own Telegram account.",
+  "version": "1.2.0",
+  "repository": {
+    "url": "https://github.com/AirVetra/telegram-reader",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "telegram-reader",
+      "version": "1.2.0",
+      "runtimeHint": "uvx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "TG_READER_LISTS_FOLDER",
+          "description": "Absolute path to a private folder outside every project, holding excluded-chats.txt, opened-chats.txt and known-chats.json. Required with uvx: the server starts in the client's working folder, so the default lists location is unpredictable.",
+          "isRequired": true,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

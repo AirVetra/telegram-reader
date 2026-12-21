@@ -410,7 +410,7 @@ class TelegramPort(Protocol):
 
 def _package_version() -> str:
     try:
-        return version("tg-reader")
+        return version("telegram-reader")
     except PackageNotFoundError:
         return "0"
 
