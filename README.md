@@ -1,4 +1,4 @@
-# telegram-reader
+# Unofficial Telegram Reader
 <!-- mcp-name: io.github.AirVetra/telegram-reader -->
 
 [![AirVetra/telegram-reader MCP server](https://glama.ai/mcp/servers/AirVetra/telegram-reader/badges/score.svg)](https://glama.ai/mcp/servers/AirVetra/telegram-reader)
@@ -6,7 +6,8 @@
 `telegram-reader` is a private, read-only Telegram MCP server for using your own
 Telegram account with Claude Code, the Claude desktop app, and Cowork tasks that
 run on your Mac. It reads chat metadata and messages through Telegram's API; it
-never sends, edits, deletes, forwards, or marks messages as read.
+never sends, edits, deletes, forwards, or marks messages as read. This is an
+unofficial client: it is not made by Telegram and is not affiliated with Telegram.
 
 ## Privacy
 
@@ -36,8 +37,8 @@ repository pins 3.15 for uv, and uv can install it for you), then run:
 uv sync
 ```
 
-Create an `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org),
-and keep both values private.
+Create an `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org)
+with the app title `Unofficial Telegram Reader`, and keep both values private.
 
 Create the two list files before the first `serve`, `status` or `dialogs`. An
 empty exclusion list excludes nothing and an empty opened list is the default

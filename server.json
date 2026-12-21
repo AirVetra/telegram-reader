@@ -1,8 +1,9 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.AirVetra/telegram-reader",
-  "description": "Read-only Telegram MCP server for your own Telegram account.",
-  "version": "1.2.1",
+  "description": "Unofficial read-only Telegram MCP server for your own account.",
+  "title": "Unofficial Telegram Reader",
+  "version": "1.2.2",
   "repository": {
     "url": "https://github.com/AirVetra/telegram-reader",
     "source": "github"
@@ -12,7 +13,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "telegram-reader",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "runtimeHint": "uvx",
       "packageArguments": [
         {
