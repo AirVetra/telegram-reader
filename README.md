@@ -134,6 +134,10 @@ The server exposes these read-only tools:
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
+- `status`: call it first when another tool fails. It reports whether a sign-in
+  is stored, whether the lists were found, and the server version, and says what
+  to fix. It never contacts Telegram and never shows chat names, numbers, paths
+  or keys.
 
 The command line also provides `status`, `dialogs`, `calls`, and `logout`.
 

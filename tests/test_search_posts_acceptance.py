@@ -211,7 +211,7 @@ async def test_the_tool_list_offers_search_public_posts_as_a_fifth_read_only_act
     )
     tool = tools["search_public_posts"]
     description = tool.description or ""
-    assert "public Telegram channels" in description
+    assert "Public Telegram channels" in description
     assert "one hashtag" in description
     assert "cannot search by words" in description
     assert "never joins a channel and never pays" in description
@@ -245,6 +245,7 @@ def test_the_connection_allow_rule_covers_the_new_tool_with_no_new_setup() -> No
 def test_the_setup_guide_lists_six_actions_and_what_the_new_one_cannot_do() -> None:
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     assert "search_public_posts" in readme
+    assert "`status`" in readme
 
 
 # --- 2.2: searching public posts by hashtag -----------------------------------------------------

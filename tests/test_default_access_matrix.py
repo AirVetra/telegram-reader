@@ -634,6 +634,7 @@ ROWS: tuple[Row, ...] = (
         {"folder": "Family", "include_muted": True},
         excluded=f"folder: {WORK_FOLDER}\n",
     ),
+    Row("status_default", "status"),
 )
 
 
