@@ -1,6 +1,7 @@
 """The MCP server in process: tool list, per-call checks as error results, find_chats output."""
 
 import ast
+import datetime
 from pathlib import Path
 
 import keyring.errors
@@ -10,7 +11,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
 
 import tg_reader
-from tg_reader import errors, formatting, secrets_store
+from tg_reader import access, errors, formatting, secrets_store
 from tg_reader.access import FolderRule
 from tg_reader.errors import ApiKeysRejected, FloodWait, Offline, TgError
 from tg_reader.secrets_store import Credentials
@@ -82,7 +83,9 @@ def signed_in() -> None:
 # the old name was `test_tools_are_exactly_the_nineteen_and_read_only`.
 # Changed on purpose by spec 031: one more tool (`unanswered_mentions`);
 # the old name was `test_tools_are_exactly_the_twenty_and_read_only`.
-async def test_tools_are_exactly_the_twenty_one_and_read_only() -> None:
+# Changed on purpose by this slice: one more tool (`status`);
+# the old name was `test_tools_are_exactly_the_twenty_one_and_read_only`.
+async def test_tools_are_exactly_the_twenty_two_and_read_only() -> None:
     server = make(FakeTelegram())
     tools = await server.list_tools()
     assert {t.name for t in tools} == {
@@ -107,6 +110,7 @@ async def test_tools_are_exactly_the_twenty_one_and_read_only() -> None:
         "poll_voters",
         "waiting_chats",
         "unanswered_mentions",
+        "status",
     }
     for tool in tools:
         annotations = tool.annotations
@@ -514,3 +518,128 @@ async def test_people_counts_text_names_the_counts_so_far() -> None:
     """Spec 027, functional 2.7: the tool text tells Claude a long wait gives the counts so far."""
     tools = {t.name: (t.description or "") for t in await make(FakeTelegram()).list_tools()}
     assert "the counts so far" in tools["people_counts"]
+
+
+# --- status (read-only, no Telegram client) -------------------------------------------------
+
+
+async def test_status_never_builds_a_client_and_prints_no_secrets() -> None:
+    fake = FakeTelegram()
+    server = make(fake)
+    result = await server.call_tool("status", {})
+    assert isinstance(result, CallToolResult)
+    assert not result.is_error
+    text = only_text(result)
+    assert fake.calls == []  # no client, no network
+    assert "Sign-in stored: no" in text
+    assert "Run tg-reader login in your own terminal." in text
+    for secret in (
+        CREDS.api_hash,
+        CREDS.session,
+        str(SRC.parent),
+        "excluded-chats",
+        "opened-chats",
+        "known-chats",
+    ):  # noqa: E501
+        if len(secret) > 1:
+            assert secret not in text
+
+
+async def test_status_signed_in_no_login_step(signed_in: None) -> None:
+    server = make(FakeTelegram())
+    lines = only_text(await server.call_tool("status", {})).splitlines()
+    assert lines[0] == "Sign-in stored: yes"
+    assert "Run tg-reader login in your own terminal." not in lines
+
+
+async def test_status_lists_found_with_line_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    list_file = tmp_path / "excluded-chats.txt"
+    list_file.write_text("-1 one\n-2 two\n# comment\n", encoding="utf-8")
+    (tmp_path / "opened-chats.txt").write_text("", encoding="utf-8")
+    monkeypatch.setattr(access, "default_path", lambda: list_file)
+    server = make(FakeTelegram())
+    lines = only_text(await server.call_tool("status", {})).splitlines()
+    assert lines[1] == "Exclusion list: found (3 lines)"
+    assert lines[2] == "Opened list: found (0 lines)"
+    assert lines[3] == "Lists folder set: no"
+    assert lines[4] == "Server version: 0.1.0"
+
+
+async def test_status_missing_lists(
+    signed_in: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(access, "default_path", lambda: tmp_path / "missing" / "excluded-chats.txt")
+    server = make(FakeTelegram())
+    lines = only_text(await server.call_tool("status", {})).splitlines()
+    assert lines[0] == "Sign-in stored: yes"
+    assert lines[1] == "Exclusion list: missing (0 lines)"
+    assert lines[2] == "Opened list: missing (0 lines)"
+    assert "Run tg-reader login in your own terminal." not in lines
+    assert any(line.startswith("Create the exclusion list") for line in lines)
+
+
+async def test_status_does_not_delete_a_damaged_item(memory_keyring) -> None:
+    memory_keyring.set_password(secrets_store.SERVICE, secrets_store.ACCOUNT, "{not valid json")
+    server = make(FakeTelegram())
+    result = await server.call_tool("status", {})
+    assert isinstance(result, CallToolResult)
+    assert not result.is_error
+    text = only_text(result)
+    assert "Sign-in stored: damaged" in text
+    assert "Run tg-reader login in your own terminal." in text
+    # The damaged item must still be there: status never deletes or changes anything.
+    assert (
+        memory_keyring.get_password(secrets_store.SERVICE, secrets_store.ACCOUNT)
+        == "{not valid json"
+    )  # noqa: E501
+
+
+async def test_status_writes_only_the_call_log_line(tmp_path: Path) -> None:
+    from tg_reader.call_log import CallLog
+
+    def no_sleep(_: float) -> None:
+        return None
+
+    folder = tmp_path / "log"
+    now = datetime.datetime(2026, 12, 21, 0, 0, 0)
+    server = build_server(
+        lambda _creds: FakeTelegram(),
+        no_sleep,
+        tmp_path / "lists",
+        lambda: 0.0,
+        call_log=CallLog(folder, lambda: now, actions=["status"]),
+        now=lambda: now,
+    )
+
+    def tree() -> dict[str, bytes]:
+        return {
+            str(p.relative_to(tmp_path)): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
+        }
+
+    before = tree()
+    result = await server.call_tool("status", {})
+    after = tree()
+    assert isinstance(result, CallToolResult)
+    assert not result.is_error
+    changed = {name for name in after if after[name] != before.get(name)}
+    assert changed == {"log/calls.log"}
+
+
+async def test_status_output_never_contains_chat_number_path_phone_or_key() -> None:
+    secrets_store.save(CREDS)
+    server = make(FakeTelegram())
+    result = await server.call_tool("status", {})
+    assert isinstance(result, CallToolResult)
+    assert not result.is_error
+    text = only_text(result)
+    for secret in (
+        CREDS.api_hash,
+        CREDS.session,
+        str(SRC.parent),
+        "1234567890",  # a chat number
+        "+15550001234",  # a phone number
+    ):
+        if len(secret) > 1:
+            assert secret not in text

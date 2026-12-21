@@ -236,6 +236,7 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
     "poll_voters": {"chat": ANNA_SCENE.chat_id, "message": 1},  # changed on purpose by spec 026
     "waiting_chats": {},  # changed on purpose by spec 028
     "unanswered_mentions": {},  # changed on purpose by spec 031
+    "status": {},
 }
 
 

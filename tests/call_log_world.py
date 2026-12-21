@@ -41,6 +41,7 @@ ACTIONS = (
     "poll_voters",
     "waiting_chats",  # changed on purpose by spec 028
     "unanswered_mentions",  # changed on purpose by spec 031
+    "status",  # changed on purpose by the tool-descriptions-status spec
 )
 GROUP = ChatInfo(-1001234567890, ChatKind.SUPERGROUP, "Client Project X", None, False)
 SECRET = ChatInfo(-5, ChatKind.GROUP, "Secret Group 5", None, False)

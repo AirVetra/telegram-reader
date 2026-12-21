@@ -167,6 +167,19 @@ def load() -> Credentials | None:
     return creds
 
 
+def has_session() -> bool | None:
+    """Read-only check of the stored sign-in: True if a session is stored, False if nothing or
+    keys-only is stored, None if the stored item is damaged. Never deletes or changes anything."""
+    _check_backend()
+    raw = keyring.get_password(SERVICE, ACCOUNT)
+    if raw is None:
+        return False
+    creds = _parse(raw)
+    if creds is None:
+        return None
+    return creds.session is not None
+
+
 def save(creds: Credentials) -> None:
     """Write the item. Raises KeychainSaveFailed if the Keychain refuses, and `NotARealSignIn`
     (before any write) if the real macOS Keychain is asked to store values that cannot be a real

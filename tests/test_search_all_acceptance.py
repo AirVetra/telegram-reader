@@ -147,8 +147,8 @@ async def test_the_tool_list_offers_search_all_chats_as_a_fourth_read_only_actio
     assert search_tool.annotations is not None
     assert search_tool.annotations.read_only_hint is True
     description = search_tool.description or ""
-    assert "all the owner's chats" in description
-    assert "excluded chats and public chats not joined are left out" in description
+    assert "All the owner's chats" in description
+    assert "Excluded chats and public chats not joined are left out" in description
     assert "never marks as read" in description
 
 
@@ -180,6 +180,7 @@ def test_the_setup_guide_lists_six_actions_and_what_search_all_leaves_out() -> N
     assert all(
         name in readme for name in ("search_all_chats", "search_public_posts", "unread_chats")
     )
+    assert "`status`" in readme
 
 
 # --- 2.2: searching all chats -------------------------------------------------------------------

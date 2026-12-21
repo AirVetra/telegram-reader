@@ -43,6 +43,7 @@ TOOL_ORDER = (
     "poll_voters",
     "waiting_chats",  # spec 028
     "unanswered_mentions",  # spec 031
+    "status",  # spec: read-only server status, no Telegram client
 )
 
 
