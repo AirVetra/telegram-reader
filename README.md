@@ -27,6 +27,41 @@ app and Cowork do not read these project rules, so keep the list files in a
 dedicated folder outside every project (see "Connect the reader to the Claude
 desktop app").
 
+## Telegram's terms and AI
+
+Read this section before you sign in.
+
+The reader passes messages from your chats to the AI app that you connect, and
+that app sends them to its AI provider. Two rules in Telegram's
+[API terms](https://core.telegram.org/api/terms) may apply to this use (checked
+on 24 December 2026):
+
+- **AI use (section 1.5).** Telegram data must not be used for the "development,
+  enhancement or deployment of artificial intelligence". The section does not say
+  whether this covers an assistant that reads your chats at your request.
+  Telegram's [content licensing terms](https://telegram.org/tos/content-licensing)
+  allow exceptions only when all relevant users agree, for each chat separately.
+- **Read status (section 1.4).** Apps must not interfere with the read status of
+  messages. The reader sends no read confirmation, so a chat stays unread after
+  the AI app reads it, and the sender sees no sign that it was read. Telegram
+  could decide that this breaks the rule.
+
+If Telegram decides that an app breaks its terms, it notifies the account
+responsible for the app. It can end the API access if the problem is not fixed
+within 10 days. You sign in with an `api_id` from your account, so this could
+affect you.
+
+We do not know Telegram's position on tools like this one. This section is not
+legal advice.
+
+Before you use the reader:
+
+- Decide whether you accept this risk.
+- Add chats to the exclusion list if the people in them would not expect an AI
+  app to read their messages. Work and client chats are common examples.
+- Check how your AI provider stores and uses the messages it receives.
+- Do not use the reader to collect training data or to build datasets.
+
 ## Install and sign in
 
 The reader runs on macOS only today: the sign-in is stored in the macOS
