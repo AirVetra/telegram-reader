@@ -3,11 +3,11 @@ fixed clock (18 December 2026, 14:03:22) and an injected terminal. No real log i
 
 import asyncio
 import datetime
-import os
 from pathlib import Path
 
 import pytest
 from call_log_world import logged_server
+from conftest import is_root, unix_only
 from fakes import FakeTelegram
 
 from tg_reader import cli, errors
@@ -182,7 +182,8 @@ def test_unreadable_log_says_so(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert read(tmp_path, [], capsys) == (1, "The call log cannot be read.\n")
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root can read any file")
+@unix_only
+@pytest.mark.skipif(is_root(), reason="root can read any file")
 def test_unreadable_by_permission(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     write_log(tmp_path, entry(1))
     (tmp_path / "calls.log").chmod(0)

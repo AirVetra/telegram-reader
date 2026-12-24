@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import logging
 import os
-import resource
 import subprocess
 import sys
 from pathlib import Path
@@ -27,8 +26,12 @@ from attachment_files import (
     worksheet,
     xlsx,
 )
+from conftest import unix_only
 
 from tg_reader import attachment_child, attachment_extract, attachments
+
+if sys.platform != "win32":
+    import resource
 
 
 def code_for(script: str) -> list[str]:
@@ -122,6 +125,7 @@ async def test_unknown_kind_or_header_is_damaged() -> None:
         await attachment_child.run_in_child("text", b"abc", 1, 30)  # type: ignore[arg-type]
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the two names are what macOS adds")
 async def test_child_environment_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TG_READER_CANARY", "secret")
     use(
@@ -154,6 +158,7 @@ async def test_a_very_deep_xml_part_gets_an_answer_or_a_refusal() -> None:
 # --- the deadline ------------------------------------------------------------------------------
 
 
+@unix_only
 async def test_child_killed_on_deadline(monkeypatch: pytest.MonkeyPatch, pids: list[int]) -> None:
     """Row s: a child that never answers is killed at the deadline and is gone (not a zombie)."""
     use(monkeypatch, "import time; time.sleep(60)")
@@ -163,6 +168,7 @@ async def test_child_killed_on_deadline(monkeypatch: pytest.MonkeyPatch, pids: l
     assert is_gone(pids[0])
 
 
+@unix_only
 async def test_real_child_with_a_tiny_deadline_leaves_no_process(pids: list[int]) -> None:
     with pytest.raises(TimeoutError):
         await attachment_child.run_in_child("pdf", contract_pdf(), 1, 0.001)
@@ -170,6 +176,7 @@ async def test_real_child_with_a_tiny_deadline_leaves_no_process(pids: list[int]
     assert is_gone(pids[0])
 
 
+@unix_only
 async def test_child_killed_on_cancel(monkeypatch: pytest.MonkeyPatch, pids: list[int]) -> None:
     use(monkeypatch, "import time; time.sleep(60)")
     task = asyncio.create_task(attachment_child.run_in_child("pdf", b"data", 1, 60))
@@ -230,6 +237,7 @@ def run_variant(script: str, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+@unix_only
 def test_the_limits_are_set() -> None:
     done = run_variant(
         "import resource; from tg_reader.attachment_child import set_limits; set_limits();"
@@ -241,6 +249,7 @@ def test_the_limits_are_set() -> None:
     assert resource.getrlimit(resource.RLIMIT_FSIZE) != (0, 0)  # only the child is limited
 
 
+@unix_only
 def test_the_child_cannot_write_a_file(tmp_path: Path) -> None:
     """RLIMIT_FSIZE = 0 on this system: a write of even one byte fails (SIGXFSZ is ignored by
     Python, so the call fails with an OSError instead of ending the process)."""

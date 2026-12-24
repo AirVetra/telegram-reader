@@ -4,7 +4,6 @@ import ast
 import datetime
 from pathlib import Path
 
-import keyring.errors
 import pytest
 from fakes import FakeTelegram
 from mcp.server.mcpserver import MCPServer
@@ -111,6 +110,7 @@ async def test_tools_are_exactly_the_twenty_three_and_read_only() -> None:
         "people_counts",
         "read_period",
         "poll_voters",
+        "message_reactions",  # changed on purpose by spec 038
         "waiting_chats",
         "unanswered_mentions",
         "status",
@@ -229,8 +229,8 @@ async def test_rejected_stored_keys_are_deleted_and_returned_as_text(signed_in: 
 async def test_rejected_keys_and_keychain_refuses_the_delete(
     signed_in: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse() -> None:
-        raise keyring.errors.KeyringError("no")
+    def refuse() -> None:  # spec 036: `delete` reports a store failure with this error
+        raise errors.KeychainSaveFailed("KeychainSaveFailed")
 
     monkeypatch.setattr(secrets_store, "delete", refuse)
     fake = FakeTelegram()
@@ -517,6 +517,13 @@ async def test_people_tool_texts_name_the_limits() -> None:
         assert phrase in voters, phrase
 
 
+async def test_reactions_tool_text_names_what_is_not_shown() -> None:
+    """Spec 038, AC26."""
+    tools = {t.name: (t.description or "") for t in await make(FakeTelegram()).list_tools()}
+    for phrase in ("does not mean that nobody reacted", "hidden", "do not know"):
+        assert phrase in tools["message_reactions"], phrase
+
+
 async def test_people_counts_text_names_the_counts_so_far() -> None:
     """Spec 027, functional 2.7: the tool text tells Claude a long wait gives the counts so far."""
     tools = {t.name: (t.description or "") for t in await make(FakeTelegram()).list_tools()}
@@ -567,7 +574,7 @@ async def test_status_lists_found_with_line_counts(
     assert lines[1] == "Exclusion list: found (3 lines)"
     assert lines[2] == "Opened list: found (0 lines)"
     assert lines[3] == "Lists folder set: no"
-    assert lines[4] == "Server version: 1.3.0"
+    assert lines[4] == "Server version: 1.4.0"
 
 
 async def test_status_missing_lists(
@@ -618,7 +625,9 @@ async def test_status_writes_only_the_call_log_line(tmp_path: Path) -> None:
 
     def tree() -> dict[str, bytes]:
         return {
-            str(p.relative_to(tmp_path)): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()
+            p.relative_to(tmp_path).as_posix(): p.read_bytes()
+            for p in tmp_path.rglob("*")
+            if p.is_file()
         }
 
     before = tree()

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 
 import pytest
+from conftest import unix_only
 from default_access_world import CHAT_NOT_OPEN, call
 from test_default_access_matrix import (
     ANNA,
@@ -63,6 +64,7 @@ async def test_seed_and_closed_read_log_nothing_private(
     assert_clean(logged(caplog), files)
 
 
+@unix_only
 async def test_failed_seed_logs_nothing_private(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

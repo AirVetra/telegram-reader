@@ -1,4 +1,5 @@
 import json
+import traceback
 
 import keyring
 import keyring.backend
@@ -86,7 +87,7 @@ def test_clear_session_write_failure_is_keychain_save_failed(
     def boom(service: str, username: str, password: str) -> None:
         raise keyring.errors.PasswordSetError("refused")
 
-    monkeypatch.setattr(keyring, "set_password", boom)
+    monkeypatch.setattr(keyring.get_keyring(), "set_password", boom)
     with pytest.raises(KeychainSaveFailed):
         secrets_store.clear_session()
 
@@ -129,9 +130,30 @@ def test_save_failure_becomes_keychain_save_failed(
     def boom(service: str, username: str, password: str) -> None:
         raise keyring.errors.PasswordSetError("refused")
 
-    monkeypatch.setattr(keyring, "set_password", boom)
+    monkeypatch.setattr(keyring.get_keyring(), "set_password", boom)
     with pytest.raises(KeychainSaveFailed):
         secrets_store.save(make())
+
+
+def test_a_store_error_text_is_not_reachable_from_the_raised_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backend error may name paths or values; none of its text reaches the user."""
+    marker = "backend-detail-that-must-not-leak"  # noqa: S105 - a canary, not a password
+
+    def boom(*args: object) -> None:
+        raise OSError(marker)
+
+    monkeypatch.setattr(keyring.get_keyring(), "set_password", boom)
+    monkeypatch.setattr(keyring.get_keyring(), "delete_password", boom)
+    for call in (lambda: secrets_store.save(make()), secrets_store.delete):
+        with pytest.raises(KeychainSaveFailed) as caught:
+            call()
+        assert marker not in "".join(traceback.format_exception(caught.value))
+        exc: BaseException | None = caught.value
+        while exc is not None:
+            assert marker not in str(exc)
+            exc = exc.__cause__ or exc.__context__
 
 
 def test_backend_check_rejects_unknown_backend() -> None:

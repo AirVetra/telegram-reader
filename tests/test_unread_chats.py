@@ -1,11 +1,11 @@
 """Service and formatting of the unread overview (spec 006, tech spec 2.3, 2.5, 2.6)."""
 
 import datetime
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from conftest import tzset
 from fakes import FakeTelegram
 
 from tg_reader import errors, formatting, names, secrets_store, service
@@ -30,10 +30,10 @@ NONE_MUTED = NotifyDefaults(False, False, False)
 @pytest.fixture(autouse=True)
 def utc_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("TZ", "UTC")
-    time.tzset()
+    tzset()
     yield
     monkeypatch.undo()
-    time.tzset()
+    tzset()
 
 
 def at(*args: int) -> datetime.datetime:
@@ -426,7 +426,7 @@ def test_line_without_date_and_zero_mentions() -> None:
 
 def test_line_time_is_in_the_mac_time_zone(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "Etc/GMT-3")  # UTC+3
-    time.tzset()
+    tzset()
     line = formatting.overview_line(chat(7, last=at(2026, 11, 27, 9, 14)), NONE_MUTED)
     assert line.endswith("last 2026-11-27 12:14")
 
@@ -650,7 +650,7 @@ async def test_unread_chats_extreme_since_gives_the_date_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("TZ", "Etc/GMT-14")
-    time.tzset()
+    tzset()
     with pytest.raises(InvalidInput) as info:
         await run([chat(1, last=NOW)], since=_EXTREME)
     assert info.value.text == _EXTREME_TEXT

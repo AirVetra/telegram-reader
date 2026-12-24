@@ -1,10 +1,10 @@
 """`service.search_all_chats`, one page: mapping, dropping and the check order (spec 003)."""
 
 import datetime
-import time
 from pathlib import Path
 
 import pytest
+from conftest import tzset
 from fakes import FakeTelegram
 
 from tg_reader import errors, formatting, secrets_store, service
@@ -675,7 +675,7 @@ async def test_an_extreme_since_and_before_give_the_date_texts(
 ) -> None:
     extreme = "9999-12-31T23:59:59+00:00"
     monkeypatch.setenv("TZ", "Etc/GMT-14")
-    time.tzset()
+    tzset()
     try:
         with pytest.raises(InvalidInput) as since_info:
             await run(fake_with(), since_text=extreme)
@@ -683,7 +683,7 @@ async def test_an_extreme_since_and_before_give_the_date_texts(
             await run(fake_with(), before=extreme)
     finally:
         monkeypatch.undo()
-        time.tzset()
+        tzset()
     assert since_info.value.text == (
         f'Could not read the date "{extreme}". Use a date and time such as 2026-11-20 14:05.'
     )

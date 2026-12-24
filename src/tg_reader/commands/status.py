@@ -144,7 +144,11 @@ def run(
     (status is a check and gives its answer); 1 when it cannot answer, also when the
     exclusion list or the opened list file is missing (signed in only: without a sign-in
     nothing reaches Telegram)."""
-    creds = secrets_store.load()
+    try:
+        creds = secrets_store.load()
+    except secrets_store.STORE_ERRORS as exc:
+        print(message_for(exc))
+        return EXIT_FAILED
     if creds is None or creds.session is None:  # no client, no network, no exclusion line
         _print_status(signed_in=False, keys=creds is not None)
         print(_call_log_line(call_log_folder))
@@ -178,8 +182,11 @@ def run(
         _print_status(signed_in=False, keys=True)
         print(_call_log_line(call_log_folder))
         return EXIT_FAILED
-    except KeychainSaveFailed:
-        print(errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT)
+    except KeychainSaveFailed as exc:
+        if type(exc) is not KeychainSaveFailed:  # Windows: lost keys, a copy left, unchecked
+            print(message_for(exc))
+        else:
+            print(errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT)
         return EXIT_FAILED
     except TgError as exc:  # offline, a long wait or another Telegram error
         print(message_for(exc))

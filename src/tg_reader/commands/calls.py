@@ -42,6 +42,7 @@ TOOL_ORDER = (
     "people_counts",
     "read_period",
     "poll_voters",
+    "message_reactions",  # spec 038
     "waiting_chats",  # spec 028
     "unanswered_mentions",  # spec 031
     "status",  # spec: read-only server status, no Telegram client

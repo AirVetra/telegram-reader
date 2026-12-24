@@ -1,10 +1,10 @@
 """Formatting of `unanswered_chats` (spec 019, tech spec 2.4, 4.1)."""
 
 import datetime
-import time
 from collections.abc import Iterator
 
 import pytest
+from conftest import tzset
 from fakes import unread_chat
 
 from tg_reader import errors, formatting, service
@@ -18,10 +18,10 @@ NONE_MUTED = NotifyDefaults(False, False, False)
 @pytest.fixture(autouse=True)
 def utc_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("TZ", "UTC")
-    time.tzset()
+    tzset()
     yield
     monkeypatch.undo()
-    time.tzset()
+    tzset()
 
 
 def delta(**kw: float) -> datetime.timedelta:

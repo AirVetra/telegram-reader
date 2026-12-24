@@ -11,7 +11,6 @@ import dataclasses
 import datetime
 import enum
 import logging
-import platform
 import re
 import struct
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -43,6 +42,7 @@ from tg_reader.errors import (
     TgError,
 )
 from tg_reader.names import display_name
+from tg_reader.platforms import device_model, system_version
 from tg_reader.readable import call_label, file_label, whole_seconds
 from tg_reader.secrets_store import Credentials
 from tg_reader.tags import tag_label
@@ -68,6 +68,7 @@ from tg_reader.telegram.models import (
     NotifyDefaults,
     OutboxRead,
     Person,
+    PinnedPage,
     PollFacts,
     PollInfo,
     PollOption,
@@ -78,6 +79,10 @@ from tg_reader.telegram.models import (
     PostsCursor,
     PostsPage,
     QrToken,
+    ReactionCountFacts,
+    ReactionEntry,
+    ReactionFacts,
+    ReactionListPage,
     SavedTag,
     SearchCursor,
     TopicInfo,
@@ -96,9 +101,11 @@ _TOPIC_SEARCH_PAGE = 100  # messages one topic search request asks for (spec 018
 # Messages the General fallback looks at: spec 010's cap (`service.MAX_SCANNED`; the reader
 # cannot import the service, a test keeps the two equal).
 _GENERAL_SCAN_CAP = 3000
+_PINNED_PAGE = 100  # pinned messages one search request asks for (spec 037)
 # Messages a read of a forum group with excluded topics looks at (spec 018; spec 010's cap).
 _READ_SCAN_CAP = 3000
 _GENERAL = 1  # the General topic of a forum group
+_MESSAGE_LIMIT = 2**31 - 1  # the read asks from message + 1, a signed 32-bit number
 # Answers to a General topic request that make the reader use the whole chat instead (spec 018).
 _GENERAL_REFUSED = frozenset({"MsgIdInvalid", "TopicIdInvalid"})
 _DROPPED_OTHER_TOPIC = "dropped a message of another topic"
@@ -208,6 +215,22 @@ class TelegramPort(Protocol):
         """What the refusal table of `poll_voters` needs about message `message`: `None` when
         the chat has no such message, `is_poll=False` when it holds no poll. Never marks
         anything as read; raises `SessionEnded` if the sign-in was ended (spec 026).
+        """
+        ...
+
+    async def reaction_facts(self, chat: Readable, *, message: int) -> ReactionFacts | None:
+        """The reaction counts of message `message`, `None` when the chat has no such message
+        (spec 038). Never marks anything as read; raises `SessionEnded` if the sign-in was
+        ended.
+        """
+        ...
+
+    async def reaction_list_page(
+        self, chat: Readable, *, message: int, offset: str | None, limit: int
+    ) -> ReactionListPage:
+        """One request: up to `limit` people who reacted to message `message`, paid reactions
+        left out. Raises `TgError("BroadcastForbidden")` or `TgError("MsgIdInvalid")` as
+        Telegram refuses; never marks anything as read (spec 038).
         """
         ...
 
@@ -337,6 +360,13 @@ class TelegramPort(Protocol):
         spec 018). `next_offset_id` starts the next page; `None` at the end. Raises
         `TgError("ChatNotFound")` or `TgError("SenderNotFound")` when a peer is unknown;
         `SessionEnded` if the sign-in was ended.
+        """
+        ...
+
+    async def pinned_page(self, chat: Readable, *, offset_id: int) -> PinnedPage:
+        """One page of up to 100 pinned messages of the chat, newest first, older than message
+        `offset_id` (0: from the newest); one request, a read (spec 037). Topics are not
+        chosen here: the service does it. Raises `TgError("ChatNotFound")`, `SessionEnded`.
         """
         ...
 
@@ -897,6 +927,8 @@ class TelethonReader:
         peer = self._peers.get(chat.chat.chat_id)
         if peer is None:
             raise TgError("ChatNotFound")
+        if not 0 < message < _MESSAGE_LIMIT:
+            return None  # no message has this number; Telethon cannot pack it
         found: Any = None
         async with _translating():
             try:
@@ -911,6 +943,51 @@ class TelethonReader:
         if (facts.topic_id or _GENERAL) in chat.skip_topics:
             return None  # a poll in an excluded topic does not exist for the owner's reader
         return facts
+
+    async def reaction_facts(self, chat: Readable, *, message: int) -> ReactionFacts | None:
+        peer = self._peers.get(chat.chat.chat_id)
+        if peer is None:
+            raise TgError("ChatNotFound")
+        if not 0 < message < _MESSAGE_LIMIT:
+            return None  # no message has this number; Telethon cannot pack it
+        found: Any = None
+        async with _translating():
+            try:
+                async for msg in self._client.iter_messages(peer, offset_id=message + 1, limit=1):
+                    if _of_this_chat(msg, chat.chat) and msg.id == message:
+                        found = msg
+            except errors.UnauthorizedError as exc:
+                raise SessionEnded("SessionEnded") from exc
+        if found is None:
+            return None
+        facts = _reaction_facts(found)
+        if (facts.topic_id or _GENERAL) in chat.skip_topics:
+            return None  # as `poll_facts`: a message of an excluded topic does not exist
+        return facts
+
+    async def reaction_list_page(
+        self, chat: Readable, *, message: int, offset: str | None, limit: int
+    ) -> ReactionListPage:
+        peer = self._peers.get(chat.chat.chat_id)
+        if peer is None:
+            raise TgError("ChatNotFound")
+        async with _translating():
+            try:
+                response = await self._client(
+                    functions.messages.GetMessageReactionsListRequest(
+                        peer=peer, id=message, limit=limit, offset=offset
+                    )
+                )
+            except errors.UnauthorizedError as exc:
+                raise SessionEnded("SessionEnded") from exc
+        users = {u.id: u for u in getattr(response, "users", ()) if isinstance(u, types.User)}
+        chats = {utils.get_peer_id(c): c for c in getattr(response, "chats", ())}
+        rows = getattr(response, "reactions", ())
+        entries = tuple(e for r in rows if (e := _reaction_entry(r, users, chats)) is not None)
+        next_offset = getattr(response, "next_offset", None)
+        return ReactionListPage(
+            entries, next_offset if isinstance(next_offset, str) and next_offset else None
+        )
 
     async def poll_votes_page(
         self, chat: Readable, *, message: int, option: bytes | None, offset: str | None, limit: int
@@ -1273,6 +1350,10 @@ class TelethonReader:
                 name=str(t.title),
                 locked=t.closed is True,
                 last_date=dates.get(int(t.top_message)),
+                # A `short` topic is a reduced constructor: its counts are not valid.
+                unread=None if t.short else int(t.unread_count),
+                mentions=None if t.short else int(t.unread_mentions_count),
+                hidden=t.hidden is True,
             )
             for t in live
         )
@@ -1353,6 +1434,46 @@ class TelethonReader:
             kept.append(info)
         following = int(raw[-1].id) if len(raw) >= _TOPIC_SEARCH_PAGE else None
         return TopicSearchPage(tuple(kept), following)
+
+    async def pinned_page(self, chat: Readable, *, offset_id: int) -> PinnedPage:
+        peer = self._peers.get(chat.chat.chat_id)
+        if peer is None:
+            raise TgError("ChatNotFound")
+        # Spec 037: no words, no sender and no `top_msg_id`; the "pinned" filter only.
+        request = functions.messages.SearchRequest(
+            peer=peer,
+            q="",
+            filter=types.InputMessagesFilterPinned(),
+            min_date=None,
+            max_date=None,
+            offset_id=offset_id,
+            add_offset=0,
+            limit=_PINNED_PAGE,
+            max_id=0,
+            min_id=0,
+            hash=0,
+            from_id=None,
+            top_msg_id=None,
+        )
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except errors.UnauthorizedError as exc:
+                raise SessionEnded("SessionEnded") from exc
+        entities = {
+            utils.get_peer_id(x): x
+            for x in (*getattr(response, "users", ()), *getattr(response, "chats", ()))
+        }
+        messages = list(getattr(response, "messages", ()))
+        kept: list[MessageInfo] = []
+        for msg in messages:
+            if isinstance(msg, types.MessageEmpty):
+                continue
+            _finish_init(self._client, msg, entities)
+            kept.append(_message_info(msg, chat.chat))
+        # From the unfiltered answer: a MessageEmpty still takes a place in the page.
+        following = int(messages[-1].id) if len(messages) >= _PINNED_PAGE else None
+        return PinnedPage(tuple(kept), following)
 
     async def mentions_page(
         self,
@@ -1883,6 +2004,51 @@ def _reaction_total(msg: Any) -> int:
     )
 
 
+def _reaction_facts(msg: Any) -> ReactionFacts:
+    """The reaction summary of one message (spec 038). "Chosen" is unknown in a `min` summary."""
+    summary = getattr(msg, "reactions", None)
+    if summary is None:
+        return ReactionFacts(topic_id=_topic_id(msg))
+    counts = []
+    for row in summary.results or ():
+        paid = isinstance(row.reaction, types.ReactionPaid)
+        key = "p" if paid else _reaction_key(row.reaction)
+        if key is None or int(row.count) <= 0:
+            continue
+        chosen = row.chosen_order is not None and not getattr(summary, "min", False)
+        counts.append(ReactionCountFacts(key, int(row.count), chosen))
+    return ReactionFacts(
+        tuple(counts),
+        bool(getattr(summary, "can_see_list", False)),
+        bool(getattr(summary, "reactions_as_tags", False)),
+        _topic_id(msg),
+    )
+
+
+def _reaction_entry(
+    row: Any, users: dict[int, types.User], chats: dict[int, Any]
+) -> ReactionEntry | None:
+    """One person of the list; `None` for a paid reaction, whose sender is never named. A
+    reactor missing from `users` and `chats` is "(unknown)", so the hidden test still runs."""
+    key = _reaction_key(row.reaction)
+    if key is None:
+        return None
+    peer = row.peer_id
+    entity: Any = None
+    if isinstance(peer, types.PeerUser):
+        entity = users.get(peer.user_id)
+        name = _person_name(entity) if entity is not None else ""
+    else:
+        entity = chats.get(utils.get_peer_id(peer))
+        name = str(getattr(entity, "title", "") or "")
+    date = row.date
+    if date is not None and not date.tzinfo:
+        date = date.replace(tzinfo=datetime.UTC)
+    return ReactionEntry(
+        _peer_info(peer, entity), name or "(unknown)", key, _public_username(entity), date
+    )
+
+
 def _reply_here(msg: Any, chat: ChatInfo) -> bool:
     """False when the reply header names another chat (a comment under a channel post)."""
     other = getattr(msg.reply_to, "reply_to_peer_id", None)
@@ -2324,8 +2490,8 @@ def connect_client(creds: Credentials, *, receive_updates: bool = False) -> Tele
         StringSession(session),
         creds.api_id,
         creds.api_hash,
-        device_model="Mac",
-        system_version=platform.mac_ver()[0] or platform.release(),
+        device_model=device_model(),
+        system_version=system_version(),
         app_version=_package_version(),
         connection_retries=1,
         retry_delay=1,

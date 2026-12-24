@@ -8,6 +8,7 @@ import datetime
 from typing import Any
 from unittest.mock import MagicMock
 
+import pytest
 from history_stub import iter_messages_stub
 from telethon.tl import types
 from telethon.tl.custom import Message as CustomMessage
@@ -144,3 +145,9 @@ async def test_a_poll_with_plain_string_texts_is_read_too() -> None:
     media.poll.question = "Lunch?"
     facts, _ = await _facts([_msg(5, media=media)])
     assert facts is not None and facts.question == "Lunch?"
+
+
+@pytest.mark.parametrize("message", [-1, 0, 2**31 - 1, 2**31, 10**20])
+async def test_a_number_no_message_can_have_is_not_asked(message: int) -> None:
+    facts, calls = await _facts([_msg(5)], message=message)
+    assert (facts, calls) == (None, [])

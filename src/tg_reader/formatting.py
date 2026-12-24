@@ -215,8 +215,17 @@ def topic_line(topic: TopicInfo) -> str:
         display_name(topic.name) or NO_NAME,
         "last (none)" if last is None else f"last {last.astimezone():%Y-%m-%d %H:%M}",
     ]
+    if topic.unread is None:
+        parts.append("unread unknown")
+    else:
+        if topic.unread > 0:
+            parts.append(f"unread {topic.unread}")
+        if topic.mentions:
+            parts.append(f"mentions {topic.mentions}")
     if topic.locked:
         parts.append("locked")
+    if topic.hidden:
+        parts.append("hidden")
     return SEPARATOR.join(parts)
 
 
@@ -226,9 +235,19 @@ def list_topics_text(result: TopicsResult) -> str:
 
 def list_topics_answer(result: TopicsResult) -> Answer:
     """The `list_topics` answer: header, one line per topic, then "<n> more topics." when more.
-    The 40,000-character cap cuts at a whole line and the number counts the lines it dropped."""
+    The 40,000-character cap cuts at a whole line and the number counts the lines it dropped.
+
+    Spec 037: with `unread_only` the "more" line names unread topics, and an empty list is a
+    text without a header; the cap line of 1,000 topics comes last."""
+    if result.not_joined:
+        return Answer(errors.UNREAD_ONLY_JOINED, 0)
+    capped = [errors.TOPICS_CAPPED] if result.capped else []
+    if result.unread_only and not result.topics:
+        return Answer("\n".join([errors.NO_UNREAD_TOPICS, *capped]), 0)
+    more = errors.more_unread_topics if result.unread_only else errors.more_topics
     lines = [topic_line(topic) for topic in result.topics]
-    reserve = 1 + len(errors.more_topics(result.more + len(lines))) + _CLOSING_MARGIN
+    reserve = 1 + len(more(result.more + len(lines))) + _CLOSING_MARGIN
+    reserve += sum(1 + len(line) for line in capped)
     parts = [header()]
     size = len(parts[0])
     shown = 0
@@ -240,7 +259,8 @@ def list_topics_answer(result: TopicsResult) -> Answer:
         shown += 1
     left = result.more + len(lines) - shown
     if left:
-        parts.append(errors.more_topics(left))
+        parts.append(more(left))
+    parts.extend(capped)
     return Answer("\n".join(parts), shown)
 
 
@@ -398,8 +418,9 @@ def _forward_line(text: str) -> str:
     return f"{line} {NO_NAME}" if line == FORWARDED_FROM else line
 
 
-def message_block(msg: MessageInfo) -> str:
-    """One message (tech spec 2.6). The time is shown in the Mac's local time zone."""
+def message_block(msg: MessageInfo, *, full_text: bool = False) -> str:
+    """One message (tech spec 2.6). The time is shown in the Mac's local time zone.
+    `full_text` (a pinned message, spec 037): the text is not cut at `MAX_TEXT`."""
     when = msg.date.astimezone().strftime("%Y-%m-%d %H:%M")
     sender = display_name(msg.sender_name) or NO_NAME
     if msg.sender_username:
@@ -413,7 +434,7 @@ def message_block(msg: MessageInfo) -> str:
     if msg.forward:
         lines.append(_forward_line(msg.forward))
     text = clean_text(msg.text)
-    if len(text) > MAX_TEXT:
+    if not full_text and len(text) > MAX_TEXT:
         text = text[:MAX_TEXT] + SHORTENED
     label = (
         readable.event_label(msg.event)
@@ -441,13 +462,14 @@ def _answer_counted(
     closing: Callable[[int], str] | None = None,
     reserve: int = _MORE_RESERVE,
     tail: str | None = None,
+    head: str | None = None,
 ) -> Answer:
-    """Header and pre-rendered blocks, stopping at a whole block before the answer would pass
-    40,000 characters. `closing(shown)` (the number of blocks shown) is added when the cap or
-    `more` left results out; with no `closing`, nothing is added.
+    """Header, `head` when given, and pre-rendered blocks, stopping at a whole block before
+    the answer would pass 40,000 characters. `closing(shown)` (the number of blocks shown) is
+    added when the cap or `more` left results out; with no `closing`, nothing is added.
     """
-    parts = [header()]
-    size = len(parts[0])
+    parts = [header()] if head is None else [header(), "", head]
+    size = len("\n".join(parts))
     shown = 0
     for block in blocks:
         if shown and size + 2 + len(block) + reserve > MAX_ANSWER:
@@ -475,17 +497,33 @@ def read_messages_answer(result: ReadResult) -> Answer:
     scanned_to = result.page.scanned_to
     if not messages:
         empty = errors.NO_MESSAGES_IN_PERIOD if result.period else errors.NO_MESSAGES
+        if result.pinned:
+            empty = _no_pinned(result)
+        if result.unlabelled_left_out:
+            empty = f"{empty}\n\n{errors.PINNED_UNLABELLED_LEFT_OUT}"
         if scanned_to is not None:  # spec 018: the cap stopped a read that skipped topics
             return Answer(f"{empty}\n\n{errors.more_messages_exist(scanned_to)}", 0)
         return Answer(empty, 0)
-    blocks = [message_block(msg) for msg in messages]
+    blocks = [message_block(msg, full_text=result.pinned) for msg in messages]
 
     def closing(shown: int) -> str:
         if shown < len(messages) or scanned_to is None:
             return errors.more_messages_exist(messages[shown - 1].id)
         return errors.more_messages_exist(scanned_to)  # the oldest message looked at
 
-    return _answer_counted(blocks, result.page.more, closing)
+    note = errors.PINNED_UNLABELLED_LEFT_OUT if result.unlabelled_left_out else None
+    return _answer_counted(blocks, result.page.more, closing, head=note)
+
+
+def _no_pinned(result: ReadResult) -> str:
+    """The empty answer of a read of pinned messages (spec 037, functional A2). When the read
+    stopped at its cap (`scanned_to`), older pins may exist, so only the chat or topic is named."""
+    if result.page.scanned_to is None:
+        if result.period:
+            return errors.NO_PINNED_IN_PERIOD
+        if result.before:
+            return errors.NO_OLDER_PINNED
+    return errors.NO_PINNED_IN_TOPIC if result.topic else errors.NO_PINNED
 
 
 def read_around_text(result: AroundResult) -> str:

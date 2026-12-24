@@ -42,6 +42,10 @@ class TooBigOpened(Exception):
     """The file expands past the limit once opened."""
 
 
+class NoLimits(Exception):
+    """The reading process could not set its limits, so the file was not opened (spec 036)."""
+
+
 @dataclass(frozen=True)
 class Extracted:
     """The text as shown (`normalize_text`) and the count of pages (PDF), sheets (XLSX) or

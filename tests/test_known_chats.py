@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from conftest import unix_only
 
 from tg_reader import errors, known_chats
 from tg_reader.known_chats import MISSING, Record, RecordProblem, ensure_record, load_record
@@ -37,6 +38,7 @@ def test_create_writes_the_exact_json(tmp_path: Path) -> None:
     assert tmp_files(tmp_path) == []
 
 
+@unix_only
 def test_record_file_mode_600(tmp_path: Path) -> None:
     path = tmp_path / "known-chats.json"
     old = os.umask(0)  # so the umask cannot hide a missing mode
@@ -97,6 +99,7 @@ def test_failing_link_is_cannot_be_saved(tmp_path: Path, monkeypatch: pytest.Mon
     assert tmp_files(tmp_path) == []
 
 
+@unix_only
 def test_read_only_folder_is_cannot_be_saved(tmp_path: Path) -> None:
     folder = tmp_path / "ro"
     folder.mkdir()

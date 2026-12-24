@@ -8,7 +8,6 @@ real MCP server over a fake Telegram, a log in a temporary folder and the clock 
 import asyncio
 import datetime
 import logging
-import os
 from pathlib import Path
 
 import pytest
@@ -26,6 +25,7 @@ from call_log_world import (
     read_log,
     scene,
 )
+from conftest import is_root
 from fakes import FakeTelegram, unread_chat
 
 from tg_reader.commands import calls, status
@@ -213,7 +213,9 @@ def clocked_server(tmp_path: Path, folder: Path, clock: list[datetime.datetime],
 
 def seed_log(folder: Path, *texts: str) -> None:
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / "calls.log").write_text("".join(text + "\n" for text in texts), encoding="utf-8")
+    # Bytes, not text: the program writes LF only (`O_BINARY`), so the seed must too —
+    # a text-mode write would turn every "\n" into "\r\n" on Windows and pass the limit.
+    (folder / "calls.log").write_bytes("".join(text + "\n" for text in texts).encode("utf-8"))
 
 
 def test_start_removes_the_91_day_line_and_keeps_the_89_day_line(tmp_path: Path) -> None:
@@ -262,7 +264,7 @@ async def test_log_never_passes_5_mb(tmp_path: Path) -> None:
 # --- 2.4 and 2.5: a log that cannot be written never changes an answer -----------------------
 
 not_root = pytest.mark.skipif(
-    os.geteuid() == 0, reason="root ignores file modes, so a read-only file would stay writable"
+    is_root(), reason="root ignores file modes, so a read-only file would stay writable"
 )
 
 

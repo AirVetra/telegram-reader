@@ -40,6 +40,7 @@ ACTIONS = (
     "people_counts",
     "read_period",
     "poll_voters",
+    "message_reactions",  # changed on purpose by spec 038
     "waiting_chats",  # changed on purpose by spec 028
     "unanswered_mentions",  # changed on purpose by spec 031
     "status",  # changed on purpose by the tool-descriptions-status spec

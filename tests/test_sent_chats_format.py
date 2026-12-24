@@ -1,10 +1,10 @@
 """Formatting of `sent_chats` (spec 022, tech spec 2.4, 4.1)."""
 
 import datetime
-import time
 from collections.abc import Iterator
 
 import pytest
+from conftest import tzset
 from fakes import unread_chat
 
 from tg_reader import errors, formatting, service
@@ -20,10 +20,10 @@ NONE_MUTED = NotifyDefaults(False, False, False)
 @pytest.fixture(autouse=True)
 def utc_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("TZ", "UTC")
-    time.tzset()
+    tzset()
     yield
     monkeypatch.undo()
-    time.tzset()
+    tzset()
 
 
 def person(chat_id: int, name: str, **kw: object) -> ChatInfo:
@@ -65,7 +65,7 @@ def test_read_with_time_line() -> None:
 
 def test_read_time_is_local(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "Europe/Berlin")
-    time.tzset()
+    tzset()
     read_at = datetime.datetime(2026, 12, 18, 9, 40, tzinfo=datetime.UTC)
     text = text_for(line(person(1, "Boris Test"), ReadState.READ, read_at))
     assert text.endswith("sent 2026-12-18 10:12  read 2026-12-18 10:40")

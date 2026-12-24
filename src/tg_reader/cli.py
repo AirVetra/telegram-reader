@@ -1,10 +1,13 @@
 """Command line entry point: `tg-reader login | logout | dialogs | status | serve`."""
 
 import argparse
+import io
 import sys
 from collections.abc import Callable
 
+from tg_reader import platforms, secrets_store
 from tg_reader.commands import calls, dialogs, login, logout, serve, status
+from tg_reader.terminal import Terminal
 
 EXIT_OK = 0
 EXIT_FAILED = 1  # the command could not do its job (for example: not signed in)
@@ -12,6 +15,9 @@ EXIT_USAGE = 2  # bad usage, or a command that needs a terminal was not run in o
 EXIT_INTERRUPTED = 130
 
 type Handler = Callable[[], int]
+
+# The commands that may open the unlock prompt of a locked keyring, when the user runs them.
+_MAY_PROMPT = frozenset({"login", "logout", "status", "dialogs"})
 
 
 def _login() -> int:
@@ -75,7 +81,18 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _utf8_output() -> None:
+    """On Windows, Python 3.13 and 3.14 write to a pipe in the system's code page, which cannot
+    hold every chat name."""
+    if platforms.system() != "windows":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_output()
     words = sys.argv[1:] if argv is None else argv
     if words[:1] == ["calls"]:
         # Before argparse: `calls -x` or `calls --help` from a program must get only the refusal.
@@ -84,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             return EXIT_INTERRUPTED
     args = build_parser().parse_args(argv)
+    secrets_store.allow_unlock_prompt(args.command in _MAY_PROMPT and Terminal().is_owner_mode())
     try:
         key = args.command
         if args.command == "login" and args.code:

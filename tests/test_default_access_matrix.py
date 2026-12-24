@@ -34,6 +34,7 @@ Synthetic chats only; the lists and the record live in `tmp_path`.
 """
 
 import datetime
+import types
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -43,7 +44,7 @@ from default_access_world import CHAT_NOT_OPEN, CREDS, TEST_CHANNEL, call
 from fakes import FakeFile, FakeTelegram
 from mcp.server.mcpserver import MCPServer
 
-from tg_reader import access, errors, secrets_store
+from tg_reader import access, digest, errors, secrets_store, service, waiting
 from tg_reader.access import FolderRule
 from tg_reader.server import build_server
 from tg_reader.telegram.models import (
@@ -297,6 +298,7 @@ def build_world(with_y: bool, scene: str, clock: list[float]) -> MatrixFake:
         posts = [post for post in posts if post.chat.chat_id not in Y_IDS]
     fake.all_hits = tuple(hits)
     fake.posts_pages[None] = PostsPage(tuple(posts), PostsCursor(1, None, 1), True)
+    fake.pinned = dict(fake.messages)  # spec 037: every message of the world is also pinned
     return fake
 
 
@@ -360,6 +362,25 @@ class Row:
 
 
 ROWS: tuple[Row, ...] = (
+    # read_messages with `pinned_only` (spec 037; changed on purpose by spec 037).
+    Row(
+        "pinned_group_by_number",
+        "read_messages",
+        {"chat": Y_GROUP.chat_id, "pinned_only": True},
+        refused=True,
+    ),
+    Row(
+        "pinned_channel_by_name",
+        "read_messages",
+        {"chat": "@new_client_y_news", "pinned_only": True},
+        refused=True,
+    ),
+    Row("pinned_forward_in_anna", "read_messages", {"chat": ANNA.chat_id, "pinned_only": True}),
+    Row(
+        "pinned_sender_in_client_x",
+        "read_messages",
+        {"chat": CLIENT_X.chat_id, "pinned_only": True},
+    ),
     # read_messages (path 1 of tech spec 2.7; forward and sender lines, path 11)
     Row("read_person_by_number", "read_messages", {"chat": Y_PERSON.chat_id}, refused=True),
     Row("read_group_by_number", "read_messages", {"chat": Y_GROUP.chat_id}, refused=True),
@@ -538,6 +559,21 @@ ROWS: tuple[Row, ...] = (
         {"chat": "@new_client_y_news", "message": 1},
         refused=True,
     ),
+    # message_reactions (spec 038; changed on purpose by spec 038): the same three chats. The
+    # message does not exist in the fake, so the open group answers "No message with this number".
+    Row("reactions_client_x", "message_reactions", {"chat": CLIENT_X.chat_id, "message": 1}),
+    Row(
+        "reactions_new_group_by_number",
+        "message_reactions",
+        {"chat": Y_GROUP.chat_id, "message": 1},
+        refused=True,
+    ),
+    Row(
+        "reactions_new_channel_by_name",
+        "message_reactions",
+        {"chat": "@new_client_y_news", "message": 1},
+        refused=True,
+    ),
     # attachment_text (spec 023; changed on purpose by spec 023): a read by number in the closed
     # group, and the text file in "Anna Test" that was forwarded from the new person (its
     # forward line must read like Telegram's own hidden source).
@@ -576,6 +612,13 @@ ROWS: tuple[Row, ...] = (
     ),
     # list_topics (spec 018; changed on purpose by spec 018): the closed group by number.
     Row("topics_group_by_number", "list_topics", {"chat": Y_GROUP.chat_id}, refused=True),
+    # spec 037 (changed on purpose by spec 037): `unread_only` on the closed group.
+    Row(
+        "topics_unread_group_by_number",
+        "list_topics",
+        {"chat": Y_GROUP.chat_id, "unread_only": True},
+        refused=True,
+    ),
     # read_messages and search_chat with `topic` (spec 018; changed on purpose by spec 018):
     # the closed group's refusal comes before any topic rule; an open chat that is no forum.
     Row("read_group_topic", "read_messages", {"chat": Y_GROUP.chat_id, "topic": 2}, refused=True),
@@ -708,6 +751,8 @@ ACCEPTED_RESIDUAL_R3: dict[tuple[str, str, str], str] = {
         "saved_by_tag_emoji_limit_1",  # changed on purpose by spec 024
         "saved_by_tag_with_words",  # changed on purpose by spec 024
         "read_period_sender_in_client_x",  # changed on purpose by spec 026 (as read_messages)
+        "pinned_forward_in_anna",  # changed on purpose by spec 037 (as read_messages)
+        "pinned_sender_in_client_x",
         # changed on purpose by spec 029: windows show the same forward and sender lines
         # as the searches above, and a folder keeps the search's own lines
         "search_chat_windows_forward",
@@ -734,6 +779,31 @@ def _cases() -> list[object]:
     return cases
 
 
+class _DatetimeType(type):
+    def __instancecheck__(cls, obj: object) -> bool:
+        return isinstance(obj, datetime.datetime)
+
+
+@pytest.fixture
+def one_moment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both runs of a row read the same clock: a heading holds the current minute and a waiting
+    time the current hour, so two runs on either side of one would differ."""
+    moment = datetime.datetime.now(datetime.UTC)
+
+    class Frozen(datetime.datetime, metaclass=_DatetimeType):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> "Frozen":
+            local = moment.astimezone(tz)
+            return cls.combine(local.date(), local.time(), tz and local.tzinfo)
+
+    module = types.ModuleType("datetime")
+    module.__dict__.update(datetime.__dict__)
+    module.datetime = Frozen  # type: ignore[attr-defined]
+    for target in (digest, service, waiting):
+        monkeypatch.setattr(target, "datetime", module)
+
+
+@pytest.mark.usefixtures("one_moment")
 @pytest.mark.parametrize(("row", "scene", "cached"), _cases())
 async def test_matrix_every_tool_equals_world_without_chat(
     tmp_path: Path, row: Row, scene: str, cached: bool
@@ -756,6 +826,15 @@ async def test_matrix_every_tool_equals_world_without_chat(
     assert row.refused, (with_chat, without)
     assert with_chat in {(True, CHAT_NOT_OPEN), (True, PERSON_NOT_OPEN), (True, BROKEN_TEXT)}
     assert without[0] and without[1] in not_found_texts(row)
+
+
+@pytest.mark.usefixtures("one_moment")
+async def test_the_frozen_clock_reaches_the_tools() -> None:
+    first = service.datetime.datetime.now(datetime.UTC)
+    assert service.datetime.datetime.now(datetime.UTC) == first
+    assert digest.datetime.datetime.now(datetime.UTC) == first
+    assert waiting.datetime.datetime.now().astimezone() == first
+    assert isinstance(datetime.datetime(2026, 1, 1), service.datetime.datetime)
 
 
 async def test_matrix_covers_every_server_tool(tmp_path: Path) -> None:

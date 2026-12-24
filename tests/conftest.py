@@ -1,4 +1,6 @@
 import os
+import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -8,7 +10,23 @@ import keyring.backends.macOS
 import keyring.errors
 import pytest
 
-from tg_reader import access, call_log, secrets_store
+from tg_reader import access, call_log, platforms, secrets_store
+
+# Spec 036: file modes, `resource` and the like exist on Unix only.
+unix_only = pytest.mark.skipif(sys.platform == "win32", reason="Unix only")
+
+
+def is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def tzset() -> None:
+    """Apply `TZ`. Windows cannot: there a test goes on only if the wanted zone is UTC and the
+    computer is on UTC (as CI runners are)."""
+    if hasattr(time, "tzset"):
+        time.tzset()
+    elif os.environ.get("TZ", "UTC") != "UTC" or time.timezone != 0:
+        pytest.skip("this test needs to set the time zone")
 
 
 class MemoryKeyring(keyring.backend.KeyringBackend):
@@ -47,6 +65,18 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 @pytest.fixture(autouse=True)
+def a_console_that_draws(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Captured output is no console window on Windows; its tests replace this themselves."""
+    monkeypatch.setattr(platforms, "console_draws_colour", lambda: True)
+
+
+@pytest.fixture(autouse=True)
+def no_store_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The login texts are the same on every CI system; the Linux warning has its own tests."""
+    monkeypatch.setattr(platforms, "warns_about_the_store", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def memory_keyring(monkeypatch: pytest.MonkeyPatch) -> Iterator[MemoryKeyring]:
     previous = keyring.get_keyring()
     backend = MemoryKeyring()
@@ -55,7 +85,7 @@ def memory_keyring(monkeypatch: pytest.MonkeyPatch) -> Iterator[MemoryKeyring]:
         secrets_store, "ALLOWED_BACKENDS", (*secrets_store.ALLOWED_BACKENDS, MemoryKeyring)
     )
     # Guards: no test may run against the real macOS Keychain, and the test mode is on.
-    assert not isinstance(keyring.get_keyring(), keyring.backends.macOS.Keyring)
+    assert not isinstance(keyring.get_keyring(), secrets_store.REAL_BACKENDS)
     assert secrets_store.in_test_process()
     try:
         yield backend

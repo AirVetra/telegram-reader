@@ -1,8 +1,8 @@
-import os
 from pathlib import Path
 
 import keyring
 import pytest
+from conftest import is_root, unix_only
 from fakes import FakeTelegram
 
 from tg_reader import cli, errors, secrets_store
@@ -340,6 +340,7 @@ def ended_session() -> FakeTelegram:
     return fake
 
 
+@unix_only
 @pytest.mark.parametrize(
     ("path", "exit_code"), [("not signed in", 0), ("signed in", 0), ("sign-in ended", 1)]
 )
@@ -358,7 +359,7 @@ def test_call_log_line_is_last_on_the_three_paths(
         (folder / "calls.failed").touch()
         expected = errors.STATUS_CALL_LOG_NOT_WRITABLE
     elif how == "read-only file":
-        if os.geteuid() == 0:
+        if is_root():
             pytest.skip("root ignores file modes")
         folder.mkdir()
         (folder / "calls.log").write_text("x\n")

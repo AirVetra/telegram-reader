@@ -11,12 +11,13 @@ import contextlib
 import enum
 from collections.abc import Callable
 
-import keyring.errors
-
-from tg_reader import errors, secrets_store
+from tg_reader import errors, platforms, secrets_store
 from tg_reader.errors import (
     KeychainSaveFailed,
     Offline,
+    SignInCopyLeft,
+    SignInLost,
+    SignInUnchecked,
     StoredSessionDamaged,
     TgError,
     message_for,
@@ -45,6 +46,9 @@ class Result(enum.Enum):
     NOT_SIGNED_IN_KEYS_KEPT = enum.auto()
     KEYS_REMOVED = enum.auto()
     KEYCHAIN_FAILED_AFTER_SIGN_OUT = enum.auto()
+    SIGN_IN_LOST_AFTER_SIGN_OUT = enum.auto()
+    SIGN_IN_LOST_DAMAGED = enum.auto()
+    KEYCHAIN_FAILED_DAMAGED = enum.auto()  # the damaged item could not be removed
 
 
 _TEXTS: dict[Result, str] = {
@@ -59,6 +63,9 @@ _TEXTS: dict[Result, str] = {
     Result.NOT_SIGNED_IN_KEYS_KEPT: errors.NOT_SIGNED_IN_SIGN_OUT_KEYS_KEPT,
     Result.KEYS_REMOVED: errors.KEYS_REMOVED,
     Result.KEYCHAIN_FAILED_AFTER_SIGN_OUT: errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT,
+    Result.SIGN_IN_LOST_AFTER_SIGN_OUT: errors.SIGN_IN_LOST_AFTER_SIGN_OUT,
+    Result.SIGN_IN_LOST_DAMAGED: f"{errors.SIGN_IN_LOST} {errors.END_IN_DEVICES}",
+    Result.KEYCHAIN_FAILED_DAMAGED: errors.KEYCHAIN_FAILED_DAMAGED,
 }
 _EXIT_OK_RESULTS = frozenset(
     {
@@ -104,8 +111,8 @@ def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) 
             return Result.NOT_SIGNED_IN_KEYS_KEPT
         try:
             secrets_store.delete()
-        except keyring.errors.KeyringError as exc:
-            return KeychainSaveFailed(type(exc).__name__)
+        except secrets_store.STORE_ERRORS as exc:
+            return exc
         return Result.KEYS_REMOVED
     try:
         # Ctrl-C is not described by the spec for this command: KeyboardInterrupt
@@ -117,7 +124,15 @@ def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) 
         # Nothing can be ended on Telegram with it, so it is removed from this Mac only.
         try:
             _update_keychain(remove_keys)
-        except (KeychainSaveFailed, keyring.errors.KeyringError) as exc:
+        except SignInLost:
+            return Result.SIGN_IN_LOST_DAMAGED
+        except (SignInCopyLeft, SignInUnchecked) as exc:
+            return exc
+        except secrets_store.STORE_ERRORS as exc:
+            if platforms.system() != "macos":  # the item is still there
+                return Result.KEYCHAIN_FAILED_DAMAGED
+            if isinstance(exc, KeychainSaveFailed):  # macOS keeps its text (spec 036 F2)
+                return exc
             return KeychainSaveFailed(type(exc).__name__)
         return Result.SESSION_DAMAGED_ALL if remove_keys else Result.SESSION_DAMAGED
     except TgError as exc:  # a long wait or another Telegram error ends here
@@ -126,7 +141,11 @@ def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) 
         return ended
     try:
         _update_keychain(remove_keys)
-    except (KeychainSaveFailed, keyring.errors.KeyringError):
+    except (SignInCopyLeft, SignInUnchecked) as exc:
+        return exc
+    except SignInLost:
+        return Result.SIGN_IN_LOST_AFTER_SIGN_OUT
+    except secrets_store.STORE_ERRORS:
         return Result.KEYCHAIN_FAILED_AFTER_SIGN_OUT
     if ended is Result.SIGNED_OUT and remove_keys:
         return Result.SIGNED_OUT_ALL
@@ -140,7 +159,10 @@ def run(
     remove_keys: bool = False,
 ) -> int:
     # No terminal check here (tech spec 2.7): sign-out may run from anywhere.
-    outcome = _execute(remove_keys=remove_keys, client_factory=client_factory, sleep=sleep)
+    try:
+        outcome = _execute(remove_keys=remove_keys, client_factory=client_factory, sleep=sleep)
+    except secrets_store.STORE_ERRORS as exc:  # the store could not be read
+        outcome = exc
     if isinstance(outcome, TgError):
         print(message_for(outcome))
         return EXIT_FAILED
