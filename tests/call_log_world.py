@@ -3,6 +3,7 @@ temporary folder and a fixed clock (18 December 2026, 14:03:22). Synthetic names
 """
 
 import datetime
+import time
 from pathlib import Path
 
 from default_access_world import ANNA, BORIS, CLIENT_X, CREDS, NEW_Y, call, lists
@@ -42,6 +43,7 @@ ACTIONS = (
     "waiting_chats",  # changed on purpose by spec 028
     "unanswered_mentions",  # changed on purpose by spec 031
     "status",  # changed on purpose by the tool-descriptions-status spec
+    "folder_digest",  # changed on purpose by spec 034
 )
 GROUP = ChatInfo(-1001234567890, ChatKind.SUPERGROUP, "Client Project X", None, False)
 SECRET = ChatInfo(-5, ChatKind.GROUP, "Secret Group 5", None, False)
@@ -103,8 +105,13 @@ def logged_server(
     excluded: str | None = None,
     opened: str | None = None,
     log: Path | None = None,
+    steady_clock: bool = False,
 ) -> tuple[MCPServer, Path]:
-    """The real server with a call log in `tmp_path/log` and the fixed clock."""
+    """The real server with a call log in `tmp_path/log` and the fixed clock.
+
+    `steady_clock` gives the service `time.monotonic` instead of the jumping ticks: tools
+    with a wall-clock budget (spec 034's 60 s) would see the budget spent at once.
+    """
     folder = log or tmp_path / "log"
     path = lists(tmp_path, opened=opened, excluded=excluded)
 
@@ -116,7 +123,7 @@ def logged_server(
         lambda _creds: fake,
         no_sleep,
         path,
-        lambda: float(next(ticks)),
+        time.monotonic if steady_clock else lambda: float(next(ticks)),
         call_log=CallLog(folder, lambda: FIXED, actions=ACTIONS),
         now=lambda: FIXED,
     )

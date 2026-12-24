@@ -12,8 +12,11 @@ names its criterion. Synthetic names only; the lists live in `tmp_path`.
 import asyncio
 import functools
 import time
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
+import attachment_files as files
 import pytest
 from attachment_scene import (
     ANNA_SCENE,
@@ -22,6 +25,8 @@ from attachment_scene import (
     NEW_CLIENT_Y,
     TEST_CHANNEL_SCENE,
     TRIP_GROUP,
+    add_office_file,
+    add_office_scene,
     add_privacy_scene,
     add_scene,
     link,
@@ -154,15 +159,16 @@ async def test_text_lines_indented_four_spaces(server: MCPServer) -> None:
     assert lines[-1] == link(78)
 
 
+# Changed on purpose by spec 035: XLSX is read now, so the file of message 74 is "data.xls".
 async def test_2_2_first_xlsx_is_unsupported_and_not_fetched(
     server: MCPServer, fake: FakeTelegram
 ) -> None:
-    """2.2, first criterion (row g): data.xlsx shows its label and the type line; no fetch."""
+    """2.2, first criterion (row g): data.xls shows its label and the type line; no fetch."""
     is_error, text = await ask(server, [74])
     assert not is_error
     assert text.split("\n")[2:] == [
         "#74  2026-12-18 09:30  Anna Test",
-        "  [file: data.xlsx]",
+        "  [file: data.xls]",
         f"  {errors.TYPE_NOT_SUPPORTED}",
         link(74),
     ]
@@ -710,3 +716,356 @@ async def test_2_1_twelfth_reading_messages_shows_the_label_only_and_sends_no_do
     assert "Payment is due" not in text
     assert fetches(fake) == []
     assert [n for n, _ in fake.calls if n == "attachment_facts"] == []
+
+
+# --- spec 035: XLSX and PPTX ---------------------------------------------------------------------
+# @spec: 035-spreadsheets-and-presentations
+
+XLSX_BLOCK = [
+    "#101  2026-12-18 11:00  Anna Test",
+    "  [file: budget.xlsx]",
+    "  File: XLSX, 2 sheets, 12 KB",
+    "  Attachment text (characters 1–137 of 137):",
+    "    [sheet: Q1]",
+    "    Row 1: A=Item | B=Cost",
+    "    Row 2: A=Rent | B=1200",
+    "    Row 3: A=Total | B=1200",
+    "    Row 4: C=2026-12-18",
+    "    Row 5: A=Notes",
+    "    [sheet: Q2] (hidden)",
+]
+PPTX_BLOCK = [
+    "#102  2026-12-18 11:05  Anna Test",
+    "  [file: deck.pptx]",
+    "  File: PPTX, 3 slides, 12 KB",
+    "  Attachment text (characters 1–108 of 108):",
+    "    [slide 1]",
+    "    Plan",
+    "    First step",
+    "    Second step",
+    "    [slide 2] (hidden)",
+    "    [slide 3]",
+    "    End",
+    "    Row 1: A | B",
+    "    Notes: Remember the demo",
+]
+
+
+@pytest.fixture
+def office_fake(fake: FakeTelegram) -> FakeTelegram:
+    add_office_scene(fake)
+    return fake
+
+
+@pytest.fixture
+def office(office_fake: FakeTelegram, tmp_path: Path) -> MCPServer:
+    return serve(office_fake, lists(tmp_path))
+
+
+async def shown(server: MCPServer, *numbers: int, **args: object) -> list[str]:
+    """The lines of a successful answer."""
+    is_error, text = await ask(server, list(numbers), **args)
+    assert not is_error, text
+    return text.split("\n")
+
+
+async def notice_of(fake: FakeTelegram, tmp_path: Path, name: str, content: bytes) -> list[str]:
+    """The lines of the answer for one new file message 110."""
+    add_office_file(fake, 110, name, content)
+    return await shown(serve(fake, lists(tmp_path)), 110)
+
+
+async def test_035_xlsx_block(office: MCPServer) -> None:
+    """AC1.1"""
+    assert await shown(office, 101) == [formatting.HEADER, "", *XLSX_BLOCK, link(101)]
+
+
+async def test_035_pptx_block(office: MCPServer) -> None:
+    """AC1.2"""
+    assert await shown(office, 102) == [formatting.HEADER, "", *PPTX_BLOCK, link(102)]
+
+
+async def test_035_newest_first(office: MCPServer) -> None:
+    """AC1.3"""
+    lines = await shown(office, 101, 102)
+    assert [line.split()[0] for line in lines if line.startswith("#")] == ["#102", "#101"]
+
+
+@pytest.mark.parametrize(("number", "name"), [(103, "old.xls"), (104, "old.ppt")])
+async def test_035_old_formats_no_download(
+    office: MCPServer, office_fake: FakeTelegram, number: int, name: str
+) -> None:
+    """AC1.4"""
+    lines = await shown(office, number)
+    assert lines[3:5] == [
+        f"  [file: {name}]",
+        "  This file type is not supported. The reader can read PDF, DOCX, XLSX, PPTX and text "
+        "files (txt, md, csv, tsv, json, log).",
+    ]
+    assert fetches(office_fake) == []
+
+
+async def test_035_four_numbers(office: MCPServer, office_fake: FakeTelegram) -> None:
+    """AC1.5"""
+    await refused(office, [101, 102, 103, 104], GIVE)
+    assert fetches(office_fake) == []
+
+
+async def test_035_read_messages_no_download(office: MCPServer, office_fake: FakeTelegram) -> None:
+    """AC1.6"""
+    is_error, text = await call(office, "read_messages", chat=ANNA_SCENE.chat_id)
+    assert not is_error
+    assert "[file: budget.xlsx]" in text and "Attachment text" not in text
+    assert "Rent" not in text
+    assert fetches(office_fake) == []
+
+
+async def test_035_cell_values(fake: FakeTelegram, tmp_path: Path) -> None:
+    """AC1.7: each value by the rules of functional 2.1."""
+    rows = [
+        files.row(1, files.cell("A1", "0.15", s=1), files.cell("B1", "#N/A", t="e")),
+        files.row(2, files.cell("A2", "1", t="b"), files.cell("B2", "44912.5", s=2)),
+        files.row(3, files.cell("A3", "0.5625", s=3), files.cell("B3", "44912", s=4)),
+        files.row(4, files.text_cell("A4", "a|b&#10;c"), files.cell("D5")),
+        files.row(5, files.cell("D5", "7")),
+    ]
+    data = files.xlsx(
+        [("V", "", files.worksheet(*rows))],
+        xfs=[0, 10, 22, 21, 164],
+        formats={164: "dd.mm.yyyy"},
+        date1904=True,
+    )
+    lines = await notice_of(fake, tmp_path, "values.xlsx", data)
+    assert lines[6:12] == [
+        "    [sheet: V]",
+        "    Row 1: A=0.15 | B=#N/A",
+        "    Row 2: A=TRUE | B=2026-12-18 12:00:00",
+        "    Row 3: A=13:30:00 | B=2026-12-18",
+        "    Row 4: A=a\\|b c",
+        "    Row 5: D=7",
+    ]
+
+
+async def test_035_slide_order_and_group(fake: FakeTelegram, tmp_path: Path) -> None:
+    """AC1.8"""
+    data = files.pptx(
+        {
+            1: files.slide(files.shape("Last")),
+            2: files.slide(files.group(files.shape("In a group"))),
+        },
+        order=[2, 1],
+    )
+    lines = await notice_of(fake, tmp_path, "order.pptx", data)
+    assert lines[6:10] == ["    [slide 1]", "    In a group", "    [slide 2]", "    Last"]
+
+
+@pytest.mark.parametrize("name", ["locked.xlsx"])
+async def test_035_locked_xlsx(fake: FakeTelegram, tmp_path: Path, name: str) -> None:
+    """AC2.1: known only after the one download."""
+    lines = await notice_of(fake, tmp_path, name, files.ole_password_file())
+    assert f"  {errors.PASSWORD}" in lines
+    assert len(fetches(fake)) == 1
+
+
+async def test_035_locked_pptx(fake: FakeTelegram, tmp_path: Path) -> None:
+    """AC2.2"""
+    lines = await notice_of(fake, tmp_path, "locked.pptx", files.ole_password_file())
+    assert f"  {errors.PASSWORD}" in lines
+    assert len(fetches(fake)) == 1
+
+
+@pytest.mark.parametrize("name", ["fake.xlsx", "fake.pptx"])
+async def test_035_fake_files(fake: FakeTelegram, tmp_path: Path, name: str) -> None:
+    """AC2.3"""
+    lines = await notice_of(fake, tmp_path, name, files.utf8_text("just a plain note"))
+    assert f"  {errors.COULD_NOT_READ}" in lines
+
+
+@pytest.mark.parametrize(
+    ("name", "build"), [("bomb.xlsx", files.bomb_xlsx), ("bomb.pptx", files.bomb_pptx)]
+)
+async def test_035_bombs_in_time(
+    fake: FakeTelegram, tmp_path: Path, name: str, build: Callable[[], bytes]
+) -> None:
+    """AC2.4"""
+    data = build()
+    assert len(data) < 1024 * 1024
+    began = time.monotonic()
+    lines = await notice_of(fake, tmp_path, name, data)
+    assert time.monotonic() - began < 35
+    assert f"  {errors.TOO_BIG_OPENED}" in lines
+
+
+async def test_035_formula_without_value(fake: FakeTelegram, tmp_path: Path) -> None:
+    """AC2.5"""
+    sheet = files.worksheet(files.row(1, files.cell("A1", f="SUM(B1:C1)")))
+    lines = await notice_of(fake, tmp_path, "f.xlsx", files.xlsx([("S", "", sheet)]))
+    assert "    Row 1: A==SUM(B1:C1)" in lines
+
+
+async def test_035_failed_delivery(office: MCPServer, office_fake: FakeTelegram) -> None:
+    """AC2.6"""
+    office_fake.files[(ANNA_SCENE.chat_id, 101)] = FakeFile(b"x", fail=TgError("Expired"))
+    lines = await shown(office, 101, 102)
+    assert f"  {errors.FILE_NOT_DELIVERED}" in lines
+    assert "    Notes: Remember the demo" in lines
+
+
+@pytest.mark.parametrize(
+    ("name", "data"),
+    [
+        ("empty.xlsx", files.xlsx([("S", "", files.worksheet())])),
+        ("empty.pptx", files.pptx({1: files.slide()})),
+    ],
+    ids=["xlsx", "pptx"],
+)
+async def test_035_no_text(fake: FakeTelegram, tmp_path: Path, name: str, data: bytes) -> None:
+    """AC2.7"""
+    lines = await notice_of(fake, tmp_path, name, data)
+    assert "  This file has no text the reader can read." in lines
+
+
+@pytest.mark.parametrize("name", ["macro.xlsm", "macro.pptm"])
+async def test_035_macro_files(fake: FakeTelegram, tmp_path: Path, name: str) -> None:
+    """AC2.8"""
+    lines = await notice_of(fake, tmp_path, name, files.budget_xlsx())
+    assert f"  {errors.TYPE_NOT_SUPPORTED}" in lines
+    assert fetches(fake) == []
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+async def test_035_dtd_utf8_and_utf16(fake: FakeTelegram, tmp_path: Path, encoding: str) -> None:
+    """AC2.9"""
+    part = '<!DOCTYPE x [<!ENTITY a "boom">]><worksheet>&a;</worksheet>'.encode(encoding)
+    data = files.xlsx([("S", "", "")], extra={"xl/worksheets/sheet1.xml": part})
+    lines = await notice_of(fake, tmp_path, "dtd.xlsx", data)
+    assert f"  {errors.COULD_NOT_READ}" in lines
+
+
+async def test_035_missing_numbers(office: MCPServer) -> None:
+    """AC3.1"""
+    lines = await shown(office, 101, 500, 400)
+    assert lines[2 : 2 + len(XLSX_BLOCK)] == XLSX_BLOCK
+    assert lines[-2:] == [f"#500: {NO_NUMBER}", f"#400: {NO_NUMBER}"]
+
+
+async def test_035_only_missing(office: MCPServer) -> None:
+    """AC3.2"""
+    assert await shown(office, 500) == [f"#500: {NO_NUMBER}"]
+
+
+def long_sheet() -> tuple[bytes, str]:
+    """A spreadsheet whose shown text holds exactly 45,000 characters, and that text."""
+    values = [f"{n:04}" + "v" * 86 for n in range(1, 400)]
+    text = "[sheet: L]" + "".join(f"\nRow {n}: A={v}" for n, v in enumerate(values, start=1))
+    values.append("w" * (45_000 - len(text) - len("\nRow 400: A=")))
+    text += f"\nRow 400: A={values[-1]}"
+    rows = [files.row(n, files.text_cell(f"A{n}", v)) for n, v in enumerate(values, start=1)]
+    return files.xlsx([("L", "", files.worksheet(*rows))]), text
+
+
+async def long_part(fake: FakeTelegram, tmp_path: Path, start: int | None) -> tuple[str, str]:
+    """The answer for the long sheet from `start`, and the whole text of the sheet."""
+    data, whole = long_sheet()
+    assert len(whole) == 45_000
+    add_office_file(fake, 110, "long.xlsx", data)
+    args = {} if start is None else {"start": start}
+    is_error, answer = await ask(serve(fake, lists(tmp_path)), [110], **args)
+    assert not is_error
+    return answer, whole
+
+
+async def test_035_long_sheet_first_part(fake: FakeTelegram, tmp_path: Path) -> None:
+    """AC4.1"""
+    answer, whole = await long_part(fake, tmp_path, None)
+    assert "  Attachment text (characters 1–15,000 of 45,000):" in answer.split("\n")
+    assert answer.split("\n")[-2] == (
+        "  More text follows. Ask again with start 15,001 to read the next part."
+    )
+    assert shown_text(answer) == whole[:15_000]
+
+
+async def test_035_long_sheet_second_part(fake: FakeTelegram, tmp_path: Path) -> None:
+    """AC4.2"""
+    answer, whole = await long_part(fake, tmp_path, 15_001)
+    assert "  Attachment text (characters 15,001–30,000 of 45,000):" in answer.split("\n")
+    assert shown_text(answer) == whole[15_000:30_000]
+
+
+async def test_035_long_sheet_last_part(fake: FakeTelegram, tmp_path: Path) -> None:
+    """AC4.3"""
+    answer, whole = await long_part(fake, tmp_path, 30_001)
+    assert "  Attachment text (characters 30,001–45,000 of 45,000):" in answer.split("\n")
+    assert "More text follows" not in answer
+    assert shown_text(answer) == whole[30_000:]
+
+
+async def test_035_start_after_end(fake: FakeTelegram, tmp_path: Path) -> None:
+    """AC4.4"""
+    answer, _ = await long_part(fake, tmp_path, 50_000)
+    assert (
+        "  The start position is after the end of the text. The text has 45,000 characters."
+        in answer.split("\n")
+    )
+
+
+async def test_035_start_two_messages(office: MCPServer, office_fake: FakeTelegram) -> None:
+    """AC4.5"""
+    await refused(
+        office,
+        [101, 102],
+        "A start position can be used with one message number only.",
+        start=5,
+    )
+    assert fetches(office_fake) == []
+
+
+@pytest.mark.parametrize("start", [0, -3])
+async def test_035_start_not_whole(
+    office: MCPServer, office_fake: FakeTelegram, start: int
+) -> None:
+    """AC4.6"""
+    await refused(office, [101], "The start position must be a whole number above 0.", start=start)
+    assert fetches(office_fake) == []
+
+
+async def test_035_no_premium(office: MCPServer, office_fake: FakeTelegram) -> None:
+    """AC5.1"""
+    office_fake.me = replace(office_fake.me, premium=True)
+    with_premium = await shown(office, 101)
+    office_fake.me = replace(office_fake.me, premium=False)
+    without = await shown(office, 101)
+    assert without == with_premium
+    assert "Premium" not in "\n".join(without)
+
+
+async def test_035_wait_20(office_fake: FakeTelegram, tmp_path: Path, small_budget: None) -> None:
+    """AC5.2"""
+
+    async def sleep(seconds: float) -> None:
+        return None
+
+    server = build_server(lambda _creds: office_fake, sleep, lists(tmp_path))
+    office_fake.sequences["fetch_file"] = [FloodWait(20), None]
+    assert XLSX_BLOCK[-1] in await shown(server, 101)
+
+
+async def test_035_wait_90(
+    office: MCPServer, office_fake: FakeTelegram, small_budget: None
+) -> None:
+    """AC5.3"""
+    office_fake.sequences["fetch_file"] = [FloodWait(90)]
+    assert await ask(office, [101]) == (True, errors.mcp_wait_long("2 minutes"))
+
+
+async def test_035_time_ran_out(
+    office: MCPServer, office_fake: FakeTelegram, small_budget: None
+) -> None:
+    """AC5.4, scaled: 102 takes longer than the budget, so 101 is not started."""
+    delay(office_fake, 102, 0.4)
+    delay(office_fake, 101, 0.01)
+    began = time.monotonic()
+    lines = await shown(office, 101, 102)
+    assert time.monotonic() - began < BOUND
+    assert lines.count(f"  {errors.NOT_READ_TIME}") == 2
+    assert fetched_numbers(office_fake) == [102]

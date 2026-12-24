@@ -13,7 +13,9 @@ from attachment_files import (
     NOTE_TEXT,
     author_pdf,
     bomb_docx,
+    budget_xlsx,
     contract_pdf,
+    deck_pptx,
     fake_pdf,
     link_embedded_picture_pdf,
     rc4_locked_pdf,
@@ -90,7 +92,7 @@ def add_scene(fake: FakeTelegram) -> None:
         72: ("report.docx", DOCX_BYTES, padded_to(simple_report_docx(), DOCX_BYTES, b"\0")),
         73: ("scan.pdf", None, scan_pdf()),
         71: ("notes.txt", len(utf8_text(NOTE_TEXT)), utf8_text(NOTE_TEXT)),
-        74: ("data.xlsx", 8_192, None),
+        74: ("data.xls", 8_192, None),  # changed on purpose by spec 035 (was data.xlsx)
         77: ("huge.pdf", HUGE_BYTES, None),
         78: ("injected.txt", len(utf8_text(INJECTED_TEXT)), utf8_text(INJECTED_TEXT)),
         90: ("locked.pdf", None, rc4_locked_pdf()),
@@ -114,7 +116,7 @@ def add_scene(fake: FakeTelegram) -> None:
         _message(77, *minutes[77], label="[file: huge.pdf]"),
         _message(76, 9, 38, "Thanks"),
         _message(75, 9, 35, label="[photo]"),
-        _message(74, *minutes[74], label="[file: data.xlsx]"),
+        _message(74, *minutes[74], label="[file: data.xls]"),
         _message(73, *minutes[73], label="[file: scan.pdf]"),
         _message(72, *minutes[72], label="[file: report.docx]"),
         _message(71, *minutes[71], label="[file: notes.txt]"),
@@ -204,3 +206,47 @@ def add_privacy_scene(fake: FakeTelegram, *, trip_protected: bool = False) -> No
     fake.public["test_channel"] = TEST_CHANNEL_SCENE
     fake.messages[TEST_CHANNEL_SCENE.chat_id] = [ten]
     _script_file(fake, TEST_CHANNEL_SCENE, ten, "news.pdf", pdf)
+
+
+# --- spec 035: XLSX, PPTX and the old formats in "Anna Test" ------------------------------------
+
+OFFICE_BYTES = 12_288  # "12 KB"
+
+
+def add_office_file(
+    fake: FakeTelegram,
+    number: int,
+    name: str,
+    content: bytes,
+    *,
+    chat: ChatInfo = ANNA_SCENE,
+    sender: ChatInfo = ANNA_SCENE,
+    minute: int = 30,
+    protected: bool = False,
+    timer: bool = False,
+) -> None:
+    """Add one file message to `chat` (newest first) with its facts and bytes."""
+    message = MessageInfo(
+        number,
+        local(11, minute),
+        sender.name,
+        None,  # as the other messages of the scene: no @name on the line
+        "",
+        media_label=f"[file: {name}]",
+        link=f"https://t.me/c/{abs(chat.chat_id)}/{number}",
+        sender_source=sender,
+    )
+    found = fake.messages.setdefault(chat.chat_id, [])
+    found.insert(0, message)
+    found.sort(key=lambda m: m.id, reverse=True)
+    _script_file(fake, chat, message, name, content, protected=protected, timer=timer)
+
+
+def add_office_scene(fake: FakeTelegram) -> None:
+    """Messages 101 to 104 of functional spec 035, section 1 (after `add_scene`)."""
+    budget = padded_to(budget_xlsx(), OFFICE_BYTES, b"\0")
+    add_office_file(fake, 101, "budget.xlsx", budget, minute=0)
+    deck = padded_to(deck_pptx(), OFFICE_BYTES, b"\0")
+    add_office_file(fake, 102, "deck.pptx", deck, minute=5)
+    add_office_file(fake, 103, "old.xls", b"old", minute=6)
+    add_office_file(fake, 104, "old.ppt", b"old", minute=7)

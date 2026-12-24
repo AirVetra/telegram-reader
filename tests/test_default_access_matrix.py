@@ -634,6 +634,17 @@ ROWS: tuple[Row, ...] = (
         {"folder": "Family", "include_muted": True},
         excluded=f"folder: {WORK_FOLDER}\n",
     ),
+    # folder_digest (spec 034; changed on purpose by spec 034): "Family" names the new
+    # person, "All groups" takes the new group by type; the third row closes "Boris Test"
+    # through the excluded folder. Old text: the table ended with the status row.
+    Row("folder_digest_family", "folder_digest", {"folder": "Family"}),
+    Row("folder_digest_all_groups", "folder_digest", {"folder": "All groups"}),
+    Row(
+        "folder_digest_family_excluded_folder",
+        "folder_digest",
+        {"folder": "Family"},
+        excluded=f"folder: {WORK_FOLDER}\n",
+    ),
     Row("status_default", "status"),
 )
 

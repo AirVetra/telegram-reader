@@ -1,11 +1,14 @@
 """Reading the text out of a file's bytes (spec 023, technical spec 2.4).
 
 Plain text, PDF (`pypdf`, only `extract_text` is ever called) and DOCX (standard library, only
-`word/document.xml`). The module reads from memory, writes nothing and opens nothing by name.
+`word/document.xml`). XLSX and PPTX are read by `attachment_office` (spec 035) through the
+guard defined here. The module reads from memory, writes nothing and opens nothing by name.
 """
 
+import contextlib
 import zipfile
 import zlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from io import BytesIO
 from typing import IO
@@ -41,10 +44,12 @@ class TooBigOpened(Exception):
 
 @dataclass(frozen=True)
 class Extracted:
-    """The text as shown (`normalize_text`) and, for a PDF, the page count.
+    """The text as shown (`normalize_text`) and the count of pages (PDF), sheets (XLSX) or
+    slides (PPTX).
 
-    From the child process `text` is only the part from `start` and `total` is the length of the
-    whole text; read in the main process, `total` is `None` and `text` is the whole text."""
+    From the XLSX and PPTX readers and from the child process `text` is only the part from
+    `start` and `total` is the length of the whole text; from the other readers `total` is
+    `None` and `text` is the whole text."""
 
     text: str
     pages: int | None = None
@@ -103,26 +108,76 @@ _ENCRYPTED_PACKAGE = "EncryptedPackage".encode("utf-16-le")
 _DOCX_MEMBER = "word/document.xml"
 _FORBIDDEN = (b"<!DOCTYPE", b"<!ENTITY")
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+MAX_MEMBERS = 10_000  # members of one XLSX or PPTX package (spec 035)
+
+
+class _Count:
+    """The bytes opened so far, shared by all the parts of one file."""
+
+    def __init__(self) -> None:
+        self.used = 0
+
+    def add(self, size: int) -> None:
+        self.used += size
+        if self.used > MAX_EXPANDED_BYTES:
+            raise TooBigOpened
 
 
 class _CappedXml:
-    """A read-only stream over the member: stops at the cap and refuses a DTD or entity."""
+    """A read-only stream over the member: stops at the cap and refuses a DTD or entity.
 
-    def __init__(self, source: IO[bytes]) -> None:
+    The search for them is on bytes, so a part with a NUL byte is refused too: UTF-16 and UTF-32
+    would hide the words from the search but not from the parser."""
+
+    def __init__(self, source: IO[bytes], count: _Count | None = None) -> None:
         self._source = source
-        self._count = 0
+        self._count = count or _Count()
         self._tail = b""
 
     def read(self, size: int = -1) -> bytes:
         chunk = self._source.read(size if size > 0 else 65536)
-        self._count += len(chunk)
-        if self._count > MAX_EXPANDED_BYTES:
-            raise TooBigOpened
+        self._count.add(len(chunk))
+        if b"\0" in chunk:
+            raise Damaged
         window = self._tail + chunk
         if any(word in window for word in _FORBIDDEN):
             raise Damaged
         self._tail = window[-(max(map(len, _FORBIDDEN)) - 1) :]
         return chunk
+
+
+def _refuse_ole(data: bytes) -> None:
+    """A password-protected Office file is an OLE container, not a ZIP; no password is tried."""
+    if data.startswith(_OLE_SIGNATURE):
+        raise PasswordProtected if _ENCRYPTED_PACKAGE in data else Damaged
+
+
+class OfficePackage:
+    """The ZIP of an XLSX or PPTX. `part` is the only way to read a member: each one goes
+    through the guarded stream, and all of them share one limit of `MAX_EXPANDED_BYTES`."""
+
+    def __init__(self, data: bytes) -> None:
+        _refuse_ole(data)
+        self._zip = zipfile.ZipFile(BytesIO(data))
+        infos = self._zip.infolist()
+        if len(infos) > MAX_MEMBERS:
+            raise TooBigOpened
+        # Part names are equal whatever their case; two of them must not let the last win.
+        if len({info.filename.casefold() for info in infos}) != len(infos):
+            raise Damaged
+        self._count = _Count()
+
+    def has(self, name: str) -> bool:
+        return name in self._zip.NameToInfo
+
+    @contextlib.contextmanager
+    def part(self, name: str) -> Iterator[_CappedXml]:
+        """The member `name`; `KeyError` when there is none."""
+        info = self._zip.getinfo(name)
+        if self._count.used + info.file_size > MAX_EXPANDED_BYTES:
+            raise TooBigOpened
+        with self._zip.open(info) as member:
+            yield _CappedXml(member, self._count)
 
 
 def _docx_lines(stream: _CappedXml) -> list[str]:
@@ -188,8 +243,7 @@ def _docx_lines(stream: _CappedXml) -> list[str]:
 
 def read_docx(data: bytes) -> Extracted:
     """Paragraphs and table rows of `word/document.xml`; see technical spec 2.4 for the rules."""
-    if data.startswith(_OLE_SIGNATURE):
-        raise PasswordProtected if _ENCRYPTED_PACKAGE in data else Damaged
+    _refuse_ole(data)
     try:
         with zipfile.ZipFile(BytesIO(data)) as archive:
             info = archive.getinfo(_DOCX_MEMBER)
@@ -205,8 +259,13 @@ def read_docx(data: bytes) -> Extracted:
     return Extracted(text)
 
 
-def extract(kind: Kind, data: bytes) -> Extracted:
-    """The text of a file of `kind`."""
+def extract(kind: Kind, data: bytes, start: int = 1) -> Extracted:
+    """The text of a file of `kind`. For XLSX and PPTX only the window from `start` is kept, and
+    `total` says how long the whole text is; the other kinds give the whole text."""
+    if kind in ("xlsx", "pptx"):
+        from tg_reader import attachment_office  # here: it imports this module
+
+        return attachment_office.read_office(kind, data, start)
     if kind == "text":
         return read_text_file(data)
     if kind == "pdf":

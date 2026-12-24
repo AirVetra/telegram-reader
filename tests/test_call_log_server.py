@@ -8,6 +8,7 @@ The real server over a fake Telegram, a call log in a temporary folder, a fixed 
 import asyncio
 import contextlib
 import datetime
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -29,9 +30,18 @@ from fakes import FakeTelegram, unread_chat
 from mcp.server.mcpserver.exceptions import UnexpectedToolError
 
 from tg_reader import call_log, service
+from tg_reader.access import FolderRule
 from tg_reader.errors import ChatNotFound, FloodWait, TgError
 from tg_reader.service import SearchAllResult
-from tg_reader.telegram.models import ChatInfo, ChatKind, GlobalPage, Hit, PostHit, PostsPage
+from tg_reader.telegram.models import (
+    ChatInfo,
+    ChatKind,
+    GlobalPage,
+    Hit,
+    PostHit,
+    PostsPage,
+    UnreadState,
+)
 
 NUMBER = str(GROUP.chat_id)
 
@@ -468,3 +478,55 @@ async def test_unanswered_mentions_long_wait_logged_error(tmp_path: Path) -> Non
     is_error, _ = await call(server, "unanswered_mentions")
     assert is_error
     assert read_log(folder) == [line("unanswered_mentions", "-", 0, "error")]
+
+
+def _digest_scene() -> FakeTelegram:
+    """The call-log scene plus a "Family" folder of the group and Anna, with unread
+    states so `folder_digest` covers them (spec 034)."""
+    fake = scene()
+    fake.folders = [FolderRule("Family", frozenset({GROUP.chat_id, ANNA.chat_id}))]
+    fake.dialogs = [
+        replace(GROUP, unread=UnreadState(25, 0, False, WHEN, None, last_id=25)),
+        replace(ANNA, unread=UnreadState(1, 0, False, WHEN, None, last_id=1)),
+        *fake.dialogs[2:],
+    ]
+    return fake
+
+
+async def test_folder_digest_logs_a_dash_and_the_blocks_shown(tmp_path: Path) -> None:
+    """Spec 034, tech spec 2.5: `<tool> | - | <shown> | ok`; `shown` counts the message
+    blocks, not the chat entries (the group gives 5 of its 25, Anna gives 1)."""
+    server, folder = logged_server(_digest_scene(), tmp_path, steady_clock=True)
+    is_error, _ = await call(server, "folder_digest", folder="Family", since="2020-01-01")
+    assert not is_error
+    is_error, _ = await call(
+        server, "folder_digest", folder="Family", per_chat=1, since="2020-01-01"
+    )
+    assert not is_error
+    assert read_log(folder) == [
+        line("folder_digest", "-", 6, "ok"),
+        line("folder_digest", "-", 2, "ok"),
+    ]
+
+
+async def test_folder_digest_refused_input_logged_refused(tmp_path: Path) -> None:
+    server, folder = logged_server(_digest_scene(), tmp_path, steady_clock=True)
+    is_error, _ = await call(
+        server, "folder_digest", folder="Family", per_chat=0, since="2020-01-01"
+    )
+    assert is_error
+    is_error, _ = await call(server, "folder_digest", folder="Nothing")
+    assert is_error
+    assert read_log(folder) == [
+        line("folder_digest", "-", 0, "refused"),
+        line("folder_digest", "-", 0, "refused"),
+    ]
+
+
+async def test_folder_digest_long_wait_logged_error(tmp_path: Path) -> None:
+    fake = _digest_scene()
+    fake.errors["list_folders"] = FloodWait(120)  # longer than 60 s: a long wait
+    server, folder = logged_server(fake, tmp_path, steady_clock=True)
+    is_error, _ = await call(server, "folder_digest", folder="Family", since="2020-01-01")
+    assert is_error
+    assert read_log(folder) == [line("folder_digest", "-", 0, "error")]

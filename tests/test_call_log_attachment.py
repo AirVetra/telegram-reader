@@ -9,7 +9,7 @@ Synthetic names only. The 020 walk test (every `TgError` subclass in exactly one
 
 from pathlib import Path
 
-from attachment_scene import ANNA_SCENE, add_scene
+from attachment_scene import ANNA_SCENE, add_office_scene, add_scene
 from call_log_world import call as logged_call
 from call_log_world import line, read_log, scene
 from call_log_world import logged_server as plain_server
@@ -82,3 +82,19 @@ async def test_a_long_wait_gives_error_and_zero(tmp_path: Path) -> None:
     )
     assert is_error
     assert read_log(folder) == [line("attachment_text", ANNA_NUMBER, 0, "error")]
+
+
+async def test_035_line(tmp_path: Path) -> None:
+    """Spec 035, AC7.4: one line with count 1; the log holds neither the file name nor its type.
+
+    @spec: 035-spreadsheets-and-presentations
+    """
+    fake = world()
+    add_office_scene(fake)
+    server, folder = logged_server(fake, tmp_path)
+    is_error, text = await logged_call(
+        server, "attachment_text", chat=ANNA_SCENE.chat_id, messages=[101, 104]
+    )
+    assert not is_error and "A=Rent" in text
+    assert read_log(folder) == [line("attachment_text", ANNA_NUMBER, 1, "ok")]
+    assert "budget" not in whole(folder) and "xlsx" not in whole(folder)

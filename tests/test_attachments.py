@@ -48,11 +48,13 @@ def test_constants_are_the_specified_ones() -> None:
 
 # -- classify: the order of functional 2.2 --------------------------------------------------
 
+# Changed on purpose by spec 035: the unknown type of these cases was "a.xlsx", now "a.xls".
+
 _BAD = {
-    "protected": _facts(protected=True, has_file=False, timer=True, name="a.xlsx", size=MB20 + 1),
-    "timer": _facts(timer=True, has_file=False, name="a.xlsx", size=MB20 + 1),
-    "no_file": _facts(has_file=False, name="a.xlsx", size=MB20 + 1),
-    "type": _facts(name="a.xlsx", size=MB20 + 1),
+    "protected": _facts(protected=True, has_file=False, timer=True, name="a.xls", size=MB20 + 1),
+    "timer": _facts(timer=True, has_file=False, name="a.xls", size=MB20 + 1),
+    "no_file": _facts(has_file=False, name="a.xls", size=MB20 + 1),
+    "type": _facts(name="a.xls", size=MB20 + 1),
     "size": _facts(name="a.pdf", size=MB20 + 1),
 }
 _TEXT = {
@@ -74,7 +76,7 @@ def test_every_pair_of_the_precedence(first: str, second: str) -> None:
         "protected": {"protected": True},
         "timer": {"timer": True},
         "no_file": {"has_file": False},
-        "type": {"name": "a.xlsx"},
+        "type": {"name": "a.xls"},
         "size": {"size": MB20 + 1},
     }
     merged = {**facts[second], **facts[first]}
@@ -91,7 +93,7 @@ def test_the_chat_flag_counts_as_protection() -> None:
 
 
 def test_protection_comes_before_the_timer_and_the_type() -> None:
-    assert classify(_facts(protected=True, timer=True, name="a.xlsx"), False) == Notice(
+    assert classify(_facts(protected=True, timer=True, name="a.xls"), False) == Notice(
         PROTECTED_MESSAGE
     )
 
@@ -127,6 +129,8 @@ def test_type_ignores_capitals() -> None:
         ("a.log", "text"),
         ("a.pdf", "pdf"),
         ("a.docx", "docx"),
+        ("a.xlsx", "xlsx"),
+        ("B.PPTX", "pptx"),
         ("a.b.txt", "text"),
     ],
 )
@@ -135,11 +139,34 @@ def test_supported_endings(name: str, kind: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", [None, "", "noending", "ends.with.dot.", "a.pdf.exe", "a.doc", "a.xlsx", "a.pdfx"]
+    "name",
+    [
+        None,
+        "",
+        "noending",
+        "ends.with.dot.",
+        "a.pdf.exe",
+        "a.doc",
+        "a.xls",
+        "a.ppt",
+        "a.xlsm",
+        "a.pptm",
+        "a.pdfx",
+    ],
 )
 def test_unsupported_names(name: str | None) -> None:
     assert kind_for_name(name) is None
     assert classify(_facts(name=name), False) == Notice(TYPE_NOT_SUPPORTED)
+
+
+def test_type_words_and_count_words_of_the_office_kinds() -> None:
+    assert (attachments.type_word("xlsx"), attachments.type_word("pptx")) == ("XLSX", "PPTX")
+    assert attachments.count_words_for("xlsx", 1) == "1 sheet"
+    assert attachments.count_words_for("xlsx", 2) == "2 sheets"
+    assert attachments.count_words_for("pptx", 1) == "1 slide"
+    assert attachments.count_words_for("pptx", 1_200) == "1,200 slides"
+    assert attachments.count_words_for("pdf", 1) == "1 page"
+    assert attachments.count_words_for("pdf", 3) == "3 pages"
 
 
 # -- normalize_text --------------------------------------------------------------------------

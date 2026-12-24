@@ -1,4 +1,4 @@
-"""The reader process for PDF and DOCX files (spec 023, technical spec 2.5).
+"""The reader process for PDF, DOCX, XLSX and PPTX files (spec 023, technical spec 2.5).
 
 A file from outside is opened in a separate short-lived process, so that a file made to
 overload the Mac costs one process that is killed at the deadline. The child cannot write a file
@@ -53,19 +53,17 @@ def set_limits() -> None:
 
 def _answer(kind: str, data: bytes, start: int) -> dict[str, object]:
     try:
-        if kind not in ("pdf", "docx"):
+        if kind not in ("pdf", "docx", "xlsx", "pptx"):
             raise attachment_extract.Damaged
-        extracted = attachment_extract.extract(cast(attachments.Kind, kind), data)
+        extracted = attachment_extract.extract(cast(attachments.Kind, kind), data, start)
     except Exception as exc:  # noqa: BLE001 - any failure of a foreign file is that file's
         why = next((name for kind_, name in _WHY if isinstance(exc, kind_)), "damaged")
         return {"ok": False, "why": why}
-    window = attachments.take_window(extracted.text, start)
-    return {
-        "ok": True,
-        "total": len(extracted.text),
-        "pages": extracted.pages,
-        "text": window.shown if window else "",
-    }
+    text, total = extracted.text, extracted.total
+    if total is None:  # the whole text; XLSX and PPTX come already cut to the window
+        window = attachments.take_window(text, start)
+        text, total = window.shown if window else "", len(text)
+    return {"ok": True, "total": total, "pages": extracted.pages, "text": text}
 
 
 def main() -> None:
@@ -126,7 +124,7 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
 async def run_in_child(
     kind: attachments.Kind, data: bytes, start: int, remaining: float
 ) -> attachment_extract.Extracted:
-    """The text of a PDF or DOCX, read in a child process within `remaining` seconds.
+    """The text of a PDF, DOCX, XLSX or PPTX, read in a child process within `remaining` seconds.
 
     `Extracted.text` is the part from `start` (at most one window) and `total` the length of
     the whole text. The four failures of a file come as their exceptions from

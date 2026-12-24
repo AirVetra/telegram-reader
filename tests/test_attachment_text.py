@@ -164,11 +164,12 @@ async def test_no_fetch_for_unsupported_too_large_or_no_file(fake: FakeTelegram)
     assert big.items[0].notice == errors.TOO_BIG
 
 
+# Changed on purpose by spec 035: the file name was "data.xlsx".
 async def test_protection_checked_before_type(fake: FakeTelegram) -> None:
     """Row d: a protected message that is also an unsupported type shows the protection text."""
     key = (ANNA_SCENE.chat_id, 74)
     old = fake.facts[key]
-    fake.facts[key] = AttachmentFacts(old.message, True, "data.xlsx", 8192, True, False)
+    fake.facts[key] = AttachmentFacts(old.message, True, "data.xls", 8192, True, False)
     result = await run(fake, [74])
     assert result.items[0].notice == errors.PROTECTED_MESSAGE
     assert fetch_calls(fake) == []

@@ -36,6 +36,7 @@ TOOL_ORDER = (
     "saved_by_tag",
     "chat_folders",
     "folder_chats",
+    "folder_digest",  # spec 034
     "attachment_text",
     "list_topics",
     "people_counts",
