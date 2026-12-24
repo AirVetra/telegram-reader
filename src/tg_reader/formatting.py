@@ -14,6 +14,7 @@ from tg_reader import errors, readable
 from tg_reader import tags as tag_rules
 from tg_reader.analytics import Counts
 from tg_reader.attachments import count_words, count_words_for, size_words, type_word
+from tg_reader.forum_unread import ForumUnread, unread_text
 from tg_reader.links import link_lines
 from tg_reader.names import (
     BIDI,
@@ -104,6 +105,7 @@ def overview_line(
     *,
     show_zero: bool = False,
     topic_note: bool = False,
+    forum: ForumUnread | None = None,
 ) -> str:
     """One line of the unread overview (tech spec 2.6). No message text, no sender.
 
@@ -123,7 +125,7 @@ def overview_line(
     count = 0 if state is None else state.count
     marked = state is not None and state.marked_unread
     if count >= 1 or (show_zero and not marked):
-        parts.append(f"unread {count}")
+        parts.append(unread_text(count, forum))
     else:
         parts.append("marked unread")
     if state is not None and state.mentions >= 1:
@@ -154,7 +156,12 @@ def unread_chats_answer(result: UnreadResult) -> Answer:
         text = errors.NO_UNREAD_WITH_LIMITS if result.limited else errors.NO_UNREAD
         return Answer(text if muted is None else f"{text}\n{muted}", 0)
     lines = [
-        overview_line(chat, result.defaults, topic_note=chat.chat_id in result.topic_notes)
+        overview_line(
+            chat,
+            result.defaults,
+            topic_note=chat.chat_id in result.topic_notes,
+            forum=result.forums.get(chat.chat_id),
+        )
         for chat in result.chats
     ]
     worst = errors.more_unread_chats(result.more + len(lines))
@@ -192,6 +199,7 @@ def unread_chat_answer(result: UnreadChatResult, text: str) -> Answer:
             result.defaults,
             show_zero=True,
             topic_note=chat.chat_id in result.topic_notes,
+            forum=result.forums.get(chat.chat_id),
         )
         for chat in result.chats
     ]
@@ -429,6 +437,7 @@ def message_block(
     full_text: bool = False,
     cut_links: bool = False,
     max_text: int = MAX_TEXT,
+    comment: bool = False,
 ) -> str:
     """One message (tech spec 2.6). The time is shown in the Mac's local time zone.
     `full_text` (a pinned message, spec 037): the text is not cut at `max_text`.
@@ -443,7 +452,7 @@ def message_block(
         name = display_name(msg.topic.name or "") or None  # a blank name shows the number only
         lines.append(errors.topic_label(name, msg.topic.number))
     if msg.reply_to is not None:
-        lines.append(f"reply to {msg.reply_to}")
+        lines.append(f"reply to {'comment ' if comment else ''}{msg.reply_to}")
     if msg.forward:
         lines.append(_forward_line(msg.forward))
     text = clean_text(msg.text)
@@ -466,7 +475,9 @@ def message_block(
             lines.extend(INDENT + line for line in body.split("\n"))
     if msg.tags:  # only the tag search fills them (spec 024)
         lines.append(INDENT + "Tags: " + ", ".join(msg.tags))
-    lines.extend(_rich_notes(msg, empty=not text and not label, cut=cut))
+    lines.extend(_rich_notes(msg, empty=not text and not label, cut=cut, comment=comment))
+    if msg.comments_shown and msg.comments:  # spec 043: only above 0, group not hidden
+        lines.append(errors.comments_line(msg.comments))
     lines.extend(link_lines(msg.links, cut=_cut_addresses(msg) if cut and cut_links else ()))
     lines.append(clean_name(msg.link) if msg.link else "no link")
     block = "\n".join(lines)
@@ -475,7 +486,7 @@ def message_block(
         # A whole rich post can pass the answer limit: cut its text until the block fits.
         keep = max(0, len(msg.text) - over - len(SHORTENED) - len(errors.RICH_PART_NOT_SHOWN))
         shorter = replace(msg, text=msg.text[:keep] + SHORTENED, rich_incomplete=True)
-        return message_block(shorter, full_text=True)
+        return message_block(shorter, full_text=True, comment=comment)
     return block
 
 
@@ -517,18 +528,20 @@ def _cut_addresses(msg: MessageInfo) -> set[tuple[str, str]]:
     return gone - shown
 
 
-def _rich_notes(msg: MessageInfo, *, empty: bool, cut: bool) -> list[str]:
-    """The reader's own lines about a rich post (spec 040, A2 and A3), in the first column."""
+def _rich_notes(msg: MessageInfo, *, empty: bool, cut: bool, comment: bool) -> list[str]:
+    """The reader's own lines about a rich post (spec 040, A2 and A3), in the first column.
+    A comment (spec 043) never points at `read_around`: its number is one of the discussion
+    group."""
     if not msg.rich:
         return []
     notes: list[str] = []
     if msg.rich_rest_failed:
         notes.append(errors.RICH_REST_FAILED)
-    elif msg.rich_part or cut:
+    elif (msg.rich_part or cut) and not comment:
         notes.append(errors.RICH_NOT_WHOLE)
     if empty:
         notes.append(errors.RICH_NOTHING)
-    elif msg.rich_incomplete:
+    elif msg.rich_incomplete or (comment and (msg.rich_part or cut)):
         notes.append(errors.RICH_PART_NOT_SHOWN)
     return notes
 
@@ -692,8 +705,11 @@ def read_replies_answer(result: RepliesResult) -> Answer:
     characters, then the shortened line, the window line and "More replies" (last), each when
     it applies. No replies: `NO_REPLIES` alone, or followed by the window line.
     """
+    if result.note is not None:  # spec 043: no comments to show
+        return Answer(result.note, 0)
+    more_line = errors.more_comments if result.comments else errors.more_replies
     window = None if result.window_end is None else errors.replies_window(result.window_end)
-    if not result.replies:
+    if not result.replies and not (result.comments and result.more):
         text = errors.NO_REPLIES if window is None else f"{errors.NO_REPLIES}\n{window}"
         return Answer(text, 0)
     closing_reserve = sum(
@@ -701,14 +717,15 @@ def read_replies_answer(result: RepliesResult) -> Answer:
         for line in (
             errors.SHORTENED_REPLIES,
             window or "",
-            errors.more_replies(MAX_MESSAGE_ID),
+            more_line(MAX_MESSAGE_ID),
         )
     )
-    parts = [header(), "", errors.replies_header(result.target.id), message_block(result.target)]
+    title = errors.comments_header if result.comments else errors.replies_header
+    parts = [header(), "", title(result.target.id), message_block(result.target)]
     size = sum(len(part) for part in parts) + len(parts) - 1
     shown = 0
     for reply in result.replies:
-        block = message_block(reply)
+        block = message_block(reply, comment=result.comments)
         if size + 2 + len(block) + closing_reserve > MAX_ANSWER:
             break
         parts += ["", block]
@@ -720,8 +737,12 @@ def read_replies_answer(result: RepliesResult) -> Answer:
         closing.append(errors.SHORTENED_REPLIES)
     if window is not None:
         closing.append(window)
-    if (result.more or shortened) and shown:
-        closing.append(errors.more_replies(result.replies[shown - 1].id))
+    # The oldest reply shown; with every comment shown, the number the page itself gives
+    # (it may be of a message that was dropped, spec 043).
+    last = result.replies[shown - 1].id if shown else None
+    next_before = last if shortened or result.next_before is None else result.next_before
+    if (result.more or shortened) and next_before is not None:
+        closing.append(more_line(next_before))
     if closing:
         parts += ["", *closing]
     return Answer("\n".join(parts), shown)

@@ -9,7 +9,7 @@ def test_version_matches_pyproject_server_json_and_module() -> None:
         pyproject = tomllib.load(fh)
     with open("server.json", "rb") as fh:
         server = json.load(fh)
-    assert tg_reader.__version__ == "1.5.0"
+    assert tg_reader.__version__ == "1.6.0"
     assert pyproject["project"]["version"] == tg_reader.__version__
     assert server["version"] == tg_reader.__version__
     assert server["packages"][0]["version"] == tg_reader.__version__

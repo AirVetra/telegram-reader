@@ -76,6 +76,7 @@ REQUESTS = {
     "GetPollVotesRequest": "spec 026: poll voters (SendVoteRequest stays forbidden)",
     "GetMessageReactionsListRequest": "spec 038: who reacted",
     "GetRichMessageRequest": "spec 040: the rest of a partial rich post in read_around",
+    "GetRepliesRequest": "spec 043: one page of the comments of a post",
 }
 
 # Requests Telethon sends INSIDE an allowed helper. They never appear in `src/`, so no AST
@@ -150,6 +151,7 @@ CALLED_ATTRIBUTES = {
     "InputNotifyChats",
     "InputNotifyUsers",
     "InputPeerChannel",
+    "PeerChannel",  # spec 043: the number of the discussion group of a post
     "InputPeerEmpty",
     "ReactionCustomEmoji",
     "ReactionEmoji",

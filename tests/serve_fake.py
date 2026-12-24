@@ -3,6 +3,7 @@
 Run as a subprocess by `test_serve_stdout.py`. It never touches the macOS Keychain or the network.
 """
 
+import dataclasses
 import datetime
 import os
 from dataclasses import dataclass, replace
@@ -407,9 +408,21 @@ def main() -> None:
     fake.dialogs += [thread_group, refusing_group, post_channel, discussion_group]
     fake.messages[thread_group.chat_id] = _thread_scene()
     fake.messages[refusing_group.chat_id] = _thread_scene()
-    fake.messages[post_channel.chat_id] = [_threaded(10, None, None, "channel post 10")]
+    # Spec 043: post 10 has 2 comments, one of them answering the other.
+    fake.messages[post_channel.chat_id] = [
+        dataclasses.replace(
+            _threaded(10, None, None, "channel post 10"),
+            comments=2,
+            comments_group=discussion_group.chat_id,
+            link="https://t.me/c/1000000601/10",
+        )
+    ]
     fake.messages[discussion_group.chat_id] = [_threaded(5, 10, 10, "comment secret text 5")]
     fake.discussions[post_channel.chat_id] = discussion_group.chat_id
+    fake.comments[(post_channel.chat_id, 10)] = [
+        _threaded(7, 5, 3, "comment text 7"),
+        _threaded(5, 3, None, "comment text 5"),
+    ]
     # Spec 018 scene: "Family Forum" (topics General 1, Trips 2, Medical 3, a deleted topic 4)
     # and "Plain Group" (not a forum). Global search for "packing" finds the Trips message.
     from fakes import FakeTopic
@@ -481,8 +494,6 @@ def main() -> None:
     # messages, and the topic-check request fails while that file exists.
     topics_flag = os.environ.get("TG_FAKE_TOPICS_FLAG")
     if topics_flag:
-        import dataclasses
-
         from tg_reader.telegram.models import UnreadState
 
         unread = UnreadState(3, 0, False, _at(11), None, False)

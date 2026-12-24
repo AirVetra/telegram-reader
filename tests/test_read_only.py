@@ -212,6 +212,8 @@ _REQUESTS_ALLOWED = {
     "GetPollVotesRequest",
     # Changed on purpose by spec 038: who reacted.
     "GetMessageReactionsListRequest",
+    # Changed on purpose by spec 043: comments under a post.
+    "GetRepliesRequest",
     # Spec 040: the rest of a rich post.
     "GetRichMessageRequest",
     # Changed on purpose by spec 022: the read time request.

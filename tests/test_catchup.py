@@ -255,16 +255,17 @@ async def test_a_listed_chat_with_only_older_messages_says_so(tmp_path: Path) ->
     assert text.endswith("mentions 0\nNo unread messages to show in this period.")
 
 
-async def test_a_forum_group_has_its_line_and_no_request(tmp_path: Path) -> None:
+async def test_a_forum_group_has_its_line_and_reads_no_messages(tmp_path: Path) -> None:
     forum = chat(-7, ChatKind.SUPERGROUP, "Garden Club Test", count=203, forum=True)
     fake = world(forum, texts={-7: [msg(1, text="roses")]})
     _, text = await ask(fake, tmp_path, per_chat=3)
     assert text.endswith(
-        "unread 203, mentions 0\nThis is a forum group, so its messages are not shown here; "
+        "unread 203 (Telegram's counter for the whole group; topic counts not available), "
+        "mentions 0\nThis is a forum group, so its messages are not shown here; "
         "list_topics with unread_only shows the unread topics."
     )
     called = {name for name, _ in fake.calls}
-    assert called.isdisjoint({"read_messages", "forum_topics", "topic_titles"})
+    assert called.isdisjoint({"read_messages", "topic_titles"})
 
 
 async def test_nothing_unread_is_the_overview_text_without_a_header(tmp_path: Path) -> None:

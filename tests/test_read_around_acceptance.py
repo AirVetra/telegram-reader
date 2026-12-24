@@ -15,7 +15,7 @@ from default_access_world import CHAT_EXCLUDED, CREDS, call, lists, serve
 from fakes import FakeTelegram
 from mcp.server.mcpserver import MCPServer
 
-from tg_reader import formatting, secrets_store
+from tg_reader import errors, formatting, secrets_store
 from tg_reader.telegram.models import (
     HIDDEN_FORWARD,
     HIDDEN_SENDER,
@@ -309,16 +309,14 @@ async def test_reply_by_excluded_person_is_hidden(fake: FakeTelegram, tmp_path: 
 
 
 async def test_channel_post_comments_are_not_replies(fake: FakeTelegram, tmp_path: Path) -> None:
-    """Row c (functional 2.2): the comments under post 10 live in the discussion group, another
-    chat; a channel never asks for a thread, so no comment is shown."""
+    """Spec 043 changed row c of spec 017: a channel post is asked for its comments. A post
+    without a comment section says so, and no history of the channel or group is scanned."""
     news = ChatInfo(-1010, ChatKind.CHANNEL, "Test News Channel", None, False)
-    talk = ChatInfo(-1011, ChatKind.SUPERGROUP, "Test News Talk", None, False)
-    fake.dialogs += [news, talk]
+    fake.dialogs += [news]
     fake.messages[news.chat_id] = [message(n) for n in range(20, 0, -1)]
-    fake.messages[talk.chat_id] = [
-        message(n, text=f"comment text {n}", reply_to=10) for n in range(40, 30, -1)
-    ]
-    fake.discussions[news.chat_id] = talk.chat_id
     server = serve(fake, lists(tmp_path))
-    assert await replies_answer(server, chat=news.chat_id, message=10) == (False, NO_REPLIES)
-    assert [a[3] for n, a in fake.calls if n == "messages_after"] == [None]
+    assert await replies_answer(server, chat=news.chat_id, message=10) == (
+        False,
+        errors.NO_COMMENT_SECTION,
+    )
+    assert [n for n, _ in fake.calls if n in ("messages_after", "comments_page")] == []

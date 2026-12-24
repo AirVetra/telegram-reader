@@ -392,7 +392,7 @@ async def test_overview_note_with_excluded_topic(tmp_path: Path) -> None:
 
 async def test_overview_without_excluded_topic_has_no_note(tmp_path: Path) -> None:
     plain = forum_line(await call(serve(unread_scene(), tmp_path), "unread_chats"))
-    assert "topic" not in plain
+    assert NOTE not in plain
     noted = forum_line(
         await call(serve_with_list(unread_scene(), tmp_path, MEDICAL_LINE), "unread_chats")
     )

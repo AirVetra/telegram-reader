@@ -463,6 +463,31 @@ NO_REPLIES = "No replies to this message."
 SHORTENED_REPLIES = "Shortened: some of the replies are left out."
 
 
+# Spec 043, comments under a channel post (functional 2.3, 2.6 and 2.7).
+NO_COMMENT_SECTION = (
+    "This post has no comments section. For an album, ask for the number of the item that "
+    "shows the comments."
+)
+NO_COMMENTS = "No comments yet."
+NO_OLDER_COMMENTS = "No older comments."
+COMMENTS_HIDDEN = (
+    "The comments of this post are in a chat that is excluded or not open, so they cannot be read."
+)
+COMMENTS_REFUSED = "Telegram does not let the reader read the comments of this post."
+
+
+def comments_header(message_id: int) -> str:
+    return f"Comments under post {message_id}"
+
+
+def more_comments(message_id: int) -> str:
+    return f"More comments exist; ask for replies before message {message_id}."
+
+
+def comments_line(count: int) -> str:
+    return f"comments: {count}"
+
+
 def replies_header(message_id: int) -> str:
     return f"Replies to message {message_id}"
 
@@ -905,6 +930,18 @@ def no_content(
     return text + (" with these limits." if limits else ".")
 
 
+class NoCommentSection(TgError):
+    """Telegram gives no comment thread for the post (spec 043)."""
+
+
+class CommentsRefused(TgError):
+    """Telegram refused the comments of the post (spec 043)."""
+
+
+class CommentsHidden(TgError):
+    """The discussion group is excluded, closed or could not be checked (spec 043)."""
+
+
 class NotAReply(TgError):
     """The paging number is not a direct reply to the answered message (spec 017)."""
 
@@ -1052,6 +1089,8 @@ _MCP_FIXED: dict[type[TgError], str] = {
     NextPartExpired: MARK_NO_LONGER_VALID,
     MessageNotFound: NO_MESSAGE_NUMBER,
     NotAReply: NOT_A_REPLY,
+    CommentsRefused: COMMENTS_REFUSED,
+    CommentsHidden: COMMENTS_HIDDEN,
     TagsNeedPremium: TAGS_NEED_PREMIUM,
     NoTopics: NO_TOPICS,
     NoSuchTopic: NO_SUCH_TOPIC,
