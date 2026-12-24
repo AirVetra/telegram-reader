@@ -75,8 +75,8 @@ The reader runs on these systems:
 
 Not checked yet: Windows 10, KWallet, and the Claude desktop app on Windows and
 Linux. A server without a desktop, Windows Subsystem for Linux (WSL) and a
-container have no accepted secret store, so `login` refuses there and stores
-nothing.
+container are not supported. Without one of these secret stores, `login` refuses
+and stores nothing.
 
 The commands in this file are for macOS. For the other systems, read
 [Windows](https://github.com/AirVetra/telegram-reader/blob/main/docs/windows.md) or

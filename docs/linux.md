@@ -20,6 +20,8 @@ Then it shows a QR code that you scan in the Telegram app on your phone (Setting
 
 From a copy of the source code instead: run `uv sync` in its folder, then `uv run tg-reader login`.
 
+Some messages of the reader name a command as `tg-reader <command>`. With `uvx`, run `uvx telegram-reader <command>` instead.
+
 ## The lists
 
 Keep the lists in a folder of their own in your home folder, never on a shared or network folder:
@@ -81,9 +83,6 @@ Add these rules to `~/.claude/settings.json`; merge them into the `permissions` 
 ```json
 {
   "permissions": {
-    "allow": [
-      "mcp__telegram-reader__*"
-    ],
     "deny": [
       "Bash(*tg-reader login*)",
       "Bash(*telegram-reader login*)",
@@ -135,8 +134,10 @@ Add these rules to `~/.claude/settings.json`; merge them into the `permissions` 
 }
 ```
 
-Limits of these rules. They match the text of a command, so they are a guard against accidents and against instructions hidden in chat text, not a security boundary. A command wrapped in another shell, a command built from variables, or a script is not caught. Linux has no lock like the `chflags` lock of macOS. The `login` command also refuses to run without a terminal.
+The rules do not allow the reader's tools in advance, so Claude Code asks before it uses one. To stop these questions, add `"mcp__telegram-reader__*"` to `permissions.allow` yourself.
+
+Limits of these rules. They match the text of a command, so they are a guard against accidents and against instructions hidden in chat text, not a security boundary. A command wrapped in another shell, a command built from variables, or a script is not caught. The `login` command also refuses to run without a terminal.
 
 ## Servers, WSL and containers
 
-A server without a desktop, Windows Subsystem for Linux (WSL) and a container have no accepted secret store, so they are not supported: `login` refuses and stores nothing. If you work in WSL, install the reader on Windows itself (see [Windows](windows.md)).
+A server without a desktop, Windows Subsystem for Linux (WSL) and a container are not supported. They usually have no Secret Service keyring, and without one `login` refuses and stores nothing. If you work in WSL, install the reader on Windows itself (see [Windows](windows.md)).

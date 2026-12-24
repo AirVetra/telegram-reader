@@ -14,6 +14,8 @@ It shows a QR code that you scan in the Telegram app on your phone (Settings, De
 
 From a copy of the source code instead: run `uv sync` in its folder, then `uv run tg-reader login`.
 
+Some messages of the reader name a command as `tg-reader <command>`. With `uvx`, run `uvx telegram-reader <command>` instead.
+
 ## The lists
 
 Keep the lists in a folder of their own in your user profile, on an NTFS drive of this computer, never on a shared or network drive:
@@ -78,9 +80,6 @@ Add these rules to `%USERPROFILE%\.claude\settings.json`; merge them into the `p
 ```json
 {
   "permissions": {
-    "allow": [
-      "mcp__telegram-reader__*"
-    ],
     "deny": [
       "Bash(tg-reader login*)",
       "Bash(uv run tg-reader login*)",
@@ -92,6 +91,12 @@ Add these rules to `%USERPROFILE%\.claude\settings.json`; merge them into the `p
       "Bash(uv run python -m tg_reader login*)",
       "Bash(cmdkey *)",
       "Bash(cmdkey.exe *)",
+      "Bash(*>*excluded-chats.txt*)",
+      "Bash(*>*opened-chats.txt*)",
+      "Bash(*>*known-chats.json*)",
+      "PowerShell(*>*excluded-chats.txt*)",
+      "PowerShell(*>*opened-chats.txt*)",
+      "PowerShell(*>*known-chats.json*)",
       "Bash(git clean*)",
       "Bash(*tg-reader*Logs*)",
       "Bash(*tg-reader*calls*)",
@@ -178,10 +183,12 @@ Add these rules to `%USERPROFILE%\.claude\settings.json`; merge them into the `p
 }
 ```
 
-Limits of these rules. They match the text of a command, so they are a guard against accidents and against instructions hidden in chat text, not a security boundary. A command wrapped in another shell, a command built from variables, or a script is not caught. Windows has no lock like the `chflags` lock of macOS. The `login` command also refuses to run without a terminal.
+The rules do not allow the reader's tools in advance, so Claude Code asks before it uses one. To stop these questions, add `"mcp__telegram-reader__*"` to `permissions.allow` yourself.
+
+Limits of these rules. They match the text of a command, so they are a guard against accidents and against instructions hidden in chat text, not a security boundary. A command wrapped in another shell, a command built from variables, or a script is not caught. The `login` command also refuses to run without a terminal.
 
 One more gap on Windows: the separate process that reads PDF, Word, spreadsheet and presentation files has limits on time and memory, and it cannot start other programs, but Windows gives no simple way to stop it from writing files.
 
 ## Servers, WSL and containers
 
-A server without a desktop, Windows Subsystem for Linux (WSL) and a container have no accepted secret store, so they are not supported: `login` refuses and stores nothing. If you work in WSL, install the reader on Windows itself.
+A server without a desktop, Windows Subsystem for Linux (WSL) and a container are not supported. They usually have no Secret Service keyring, and without one `login` refuses and stores nothing. If you work in WSL, install the reader on Windows itself.
