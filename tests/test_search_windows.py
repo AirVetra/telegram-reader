@@ -307,7 +307,7 @@ def test_shortened_first_group_drops_older_message_at_equal_distance() -> None:
     group = service.Group(TRIP, (by_id[7], by_id[6], by_id[5]), frozenset({6}), (0,))
     blocks = formatting._group_blocks(group)
     room = len(formatting._group_text(group, [blocks[1], blocks[2]]))
-    shortened = formatting._shortened_first_group(group, room)
+    shortened, _ = formatting._shortened_first_group(group, room)
     assert "#5  " in shortened
     assert "#7  " not in shortened
 

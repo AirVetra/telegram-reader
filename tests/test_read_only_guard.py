@@ -75,6 +75,7 @@ REQUESTS = {
     "with a write)",
     "GetPollVotesRequest": "spec 026: poll voters (SendVoteRequest stays forbidden)",
     "GetMessageReactionsListRequest": "spec 038: who reacted",
+    "GetRichMessageRequest": "spec 040: the rest of a partial rich post in read_around",
 }
 
 # Requests Telethon sends INSIDE an allowed helper. They never appear in `src/`, so no AST
@@ -142,6 +143,9 @@ CALLED_ATTRIBUTES = {
     "InputMessagesFilterEmpty",
     "InputMessagesFilterMyMentions",  # spec 031: the "mentions me" filter of the group search
     "InputMessagesFilterPinned",  # spec 037: the pinned filter
+    "InputMessagesFilterUrl",  # spec 042: search by type
+    "InputMessagesFilterDocument",  # spec 042: search by type
+    "InputMessagesFilterPhotos",  # spec 042: search by type
     "InputNotifyBroadcasts",
     "InputNotifyChats",
     "InputNotifyUsers",
@@ -465,6 +469,7 @@ _USER = types.InputPeerUser(7, 1)
 # The exact keyword sets of the `iter_messages` calls in reader.py (checked above).
 _MESSAGE_CALLS = [
     {"limit": 5, "offset_id": 0},
+    {"limit": 5, "offset_id": 0, "min_id": 4},
     {"limit": 5, "offset_id": 10, "reply_to": 3},
     {"limit": 5, "offset_id": 10, "offset_date": None},
     {"limit": 1, "min_id": 4, "reverse": True, "reply_to": None},

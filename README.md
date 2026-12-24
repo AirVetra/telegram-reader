@@ -256,6 +256,41 @@ search by single words). The answer is then only the unread state of the matchin
 chats, at most 20. A chat with nothing unread shows "unread 0", muted chats are
 also shown, and the other inputs do not apply.
 
+### What did I miss
+
+With `per_chat` (1 to 10), `unread_chats` also shows the newest unread messages of
+each listed chat, starting after the last message you have read. One call reads at
+most 30 chats and takes at most 60 seconds, not counting the waits that Telegram
+asks for. Message text is cut at 500 characters here; `read_messages` shows up to
+2,000.
+
+When chats are left over, the last lines name the `chats` to ask for next. Muted
+chats appear only when they hold a mention, unless you set `include_muted`. A group
+with topics gets one line that points to `list_topics`. Nothing is marked as read.
+
+### Searching for links, files and photos
+
+`search_chat` and `search_all_chats` have an optional `content` input: `links`,
+`files` or `photos`. Words are then optional, and a word that is only in a file name
+is found too. Videos, voice messages and music are not covered. Both tools combine
+`content` with a period and a sender. `search_chat` also takes a topic, and
+`search_all_chats` a type of chat and a folder.
+
+A search takes about 15 seconds, in rare cases up to 30. In a busy group, a search for
+one sender can stop before it finds anything. The answer then says from which moment
+to continue.
+
+### New-format posts and hidden links
+
+Some Telegram posts have headings, tables, lists and other blocks. The reader shows
+them as text. Telegram sends only the first part of a long post of this kind;
+`read_around` on that message asks for the rest.
+
+When a link stands behind words, the answer has a "Hidden link:" line with the words
+and the address. The reader masks parts of an address that look like a key or a token,
+but it cannot recognize every secret. For a link to an excluded chat, it shows
+"a hidden chat" in place of the address.
+
 ### Pinned messages
 
 `read_messages` has an optional `pinned_only` input. The answer is then only the

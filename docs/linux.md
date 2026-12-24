@@ -78,7 +78,7 @@ The lists and the call log are in your home folder, which other ordinary users o
 
 ## Deny rules for Claude Code on Linux
 
-Add these rules to `~/.claude/settings.json`; merge them into the `permissions` object you have. They also close `secret-tool`, which can print a secret from the keyring. In the three `Edit(//<lists folder>/...)` rules, replace `<lists folder>` with `home/<you>/.local/share/Telegram Reader/lists`, so that each of these rules starts with `//`.
+Add these rules to `~/.claude/settings.json`; merge them into the `permissions` object you have. They also close `secret-tool` and the `keyring` command, which can print a secret from the keyring. In the three `Edit(//<lists folder>/...)` rules, replace `<lists folder>` with `home/<you>/.local/share/Telegram Reader/lists`, so that each of these rules starts with `//`.
 
 ```json
 {
@@ -89,6 +89,21 @@ Add these rules to `~/.claude/settings.json`; merge them into the `permissions` 
       "Bash(*tg_reader login*)",
       "Bash(secret-tool *)",
       "Bash(*secret-tool *)",
+      "Bash(keyring get *)",
+      "Bash(uv run keyring get *)",
+      "Bash(uvx keyring get *)",
+      "Bash(*/keyring get *)",
+      "Bash(*-m keyring get *)",
+      "Bash(keyring set *)",
+      "Bash(uv run keyring set *)",
+      "Bash(uvx keyring set *)",
+      "Bash(*/keyring set *)",
+      "Bash(*-m keyring set *)",
+      "Bash(keyring del *)",
+      "Bash(uv run keyring del *)",
+      "Bash(uvx keyring del *)",
+      "Bash(*/keyring del *)",
+      "Bash(*-m keyring del *)",
       "Bash(*>*excluded-chats.txt*)",
       "Bash(*>*opened-chats.txt*)",
       "Bash(*>*known-chats.json*)",

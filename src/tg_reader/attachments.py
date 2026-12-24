@@ -8,7 +8,14 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
-from tg_reader.errors import HAS_TIMER, NO_FILE, PROTECTED_MESSAGE, TOO_BIG, TYPE_NOT_SUPPORTED
+from tg_reader.errors import (
+    HAS_TIMER,
+    NO_FILE,
+    PROTECTED_MESSAGE,
+    RICH_FILES_NOT_READ,
+    TOO_BIG,
+    TYPE_NOT_SUPPORTED,
+)
 from tg_reader.names import BIDI, LINE_BREAKS
 from tg_reader.telegram.models import AttachmentFacts
 
@@ -87,7 +94,7 @@ def classify(facts: AttachmentFacts, chat_protected: bool) -> Verdict:
     if facts.timer:
         return Notice(HAS_TIMER)
     if not facts.has_file:
-        return Notice(NO_FILE)
+        return Notice(RICH_FILES_NOT_READ if facts.message.has_rich_files else NO_FILE)
     kind = kind_for_name(facts.file_name)
     if kind is None:
         return Notice(TYPE_NOT_SUPPORTED)

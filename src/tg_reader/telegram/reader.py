@@ -27,6 +27,7 @@ from tg_reader.errors import (
     ApiKeysRejected,
     CodeExpired,
     CodeWrong,
+    ContentRefused,
     FloodWait,
     NextPartExpired,
     Offline,
@@ -41,6 +42,7 @@ from tg_reader.errors import (
     TagsNeedPremium,
     TgError,
 )
+from tg_reader.links import compose, is_visible
 from tg_reader.names import display_name
 from tg_reader.platforms import device_model, system_version
 from tg_reader.readable import call_label, file_label, whole_seconds
@@ -57,10 +59,13 @@ from tg_reader.telegram.models import (
     ChatInfo,
     ChatKind,
     CommonChatsPage,
+    Content,
+    ContentPage,
     EventInfo,
     EventKind,
     GlobalPage,
     Hit,
+    Link,
     Me,
     MentionsPage,
     MessageInfo,
@@ -93,6 +98,7 @@ from tg_reader.telegram.models import (
     message_link,
     topic_of,
 )
+from tg_reader.telegram.rich import render_rich
 
 _log = logging.getLogger(__name__)
 
@@ -102,6 +108,9 @@ _TOPIC_SEARCH_PAGE = 100  # messages one topic search request asks for (spec 018
 # cannot import the service, a test keeps the two equal).
 _GENERAL_SCAN_CAP = 3000
 _PINNED_PAGE = 100  # pinned messages one search request asks for (spec 037)
+_CONTENT_PAGE = 100  # messages one search by type asks for (spec 042)
+# Answers that mean Telegram will not search by this type (spec 042).
+_CONTENT_REFUSALS = (errors.InputFilterInvalidError, errors.SearchQueryEmptyError)
 # Messages a read of a forum group with excluded topics looks at (spec 018; spec 010's cap).
 _READ_SCAN_CAP = 3000
 _GENERAL = 1  # the General topic of a forum group
@@ -178,10 +187,13 @@ class TelegramPort(Protocol):
         before: int | None,
         since: datetime.datetime | None,
         topic: int | None = None,
+        after: int | None = None,
     ) -> MessagePage:
         """Up to `limit` messages, newest first, older than message `before`, none older than
         `since`; with `topic`, only the messages of that forum topic (spec 018). `more` is true
-        when one more message exists within the same bounds.
+        when one more message exists within the same bounds. With `after` (the read mark, spec
+        041), only messages with a greater number, and `more` is also true when one of them is
+        older than `since`.
         Never marks anything as read; raises `SessionEnded` if the sign-in was ended.
         """
         ...
@@ -191,6 +203,13 @@ class TelegramPort(Protocol):
     ) -> tuple[MessageInfo, ...]:
         """Up to `limit` messages numbered `message` and below, newest first (spec 017).
         Never marks anything as read; raises `SessionEnded` if the sign-in was ended.
+        """
+        ...
+
+    async def full_rich(self, chat: Readable, *, message: int) -> MessageInfo | None:
+        """One request: message number `message` with its whole rich post (spec 040), or
+        `None` when Telegram does not give it. It only fetches and never marks anything as
+        read; raises `SessionEnded` if the sign-in was ended.
         """
         ...
 
@@ -298,6 +317,7 @@ class TelegramPort(Protocol):
         cursor: SearchCursor | None,
         limit: int,
         folder_id: int | None = None,
+        content: Content | None = None,
     ) -> GlobalPage:
         """One page of Telegram's global search over all chats (one request). `chat_type` is
         None, "people", "groups" or "channels". Dates and the type are hints for Telegram.
@@ -341,6 +361,24 @@ class TelegramPort(Protocol):
         spec 018), and the cursor of the next page (`None` at the end). Raises
         `TgError("ChatNotFound")` when the chat has no known peer; `SessionEnded` if the
         sign-in was ended.
+        """
+        ...
+
+    async def content_page(
+        self,
+        chat: Readable,
+        *,
+        content: Content,
+        words: str | None,
+        sender: int | None,
+        offset_id: int,
+        min_date: datetime.datetime | None,
+        max_date: datetime.datetime | None,
+    ) -> ContentPage:
+        """One page of up to 100 messages of `content` (spec 042; one search, a read), newest
+        first, older than message `offset_id` (0: the newest). Words and dates as in
+        `search_topic_page`; `sender` is matched here, never sent. Raises `ContentRefused`
+        when Telegram refuses the search.
         """
         ...
 
@@ -747,6 +785,7 @@ class TelethonReader:
         before: int | None,
         since: datetime.datetime | None,
         topic: int | None = None,
+        after: int | None = None,
     ) -> MessagePage:
         peer = self._peers.get(chat.chat.chat_id)
         if peer is None:
@@ -759,10 +798,16 @@ class TelethonReader:
         more = False
         async with _translating():
             try:
-                async for msg in self._client.iter_messages(
-                    peer, limit=limit + 1, offset_id=before or 0
-                ):
+                history = (  # two calls, so the guard test sees every keyword
+                    self._client.iter_messages(
+                        peer, limit=limit + 1, offset_id=before or 0, min_id=after
+                    )
+                    if after
+                    else self._client.iter_messages(peer, limit=limit + 1, offset_id=before or 0)
+                )
+                async for msg in history:
                     if since is not None and msg.date < since:
+                        more = after is not None
                         break
                     if len(found) == limit:
                         more = True
@@ -898,6 +943,35 @@ class TelethonReader:
             except errors.UnauthorizedError as exc:
                 raise SessionEnded("SessionEnded") from exc
         return tuple(kept)
+
+    async def full_rich(self, chat: Readable, *, message: int) -> MessageInfo | None:
+        peer = self._peers.get(chat.chat.chat_id)
+        if peer is None:
+            raise TgError("ChatNotFound")
+        response: Any = None
+        async with _translating():
+            try:
+                response = await self._client(
+                    functions.messages.GetRichMessageRequest(peer=peer, id=message)
+                )
+            except errors.UnauthorizedError as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except (errors.FloodWaitError, errors.FloodPremiumWaitError):
+                raise  # `_translating` makes it a wait
+            except errors.RPCError:
+                return None  # Telegram refuses this post: the part stays
+        entities = {
+            utils.get_peer_id(x): x
+            for x in (*getattr(response, "users", ()), *getattr(response, "chats", ()))
+        }
+        for msg in getattr(response, "messages", ()):
+            if isinstance(msg, types.MessageEmpty) or msg.id != message:
+                continue
+            if not _of_this_chat(msg, chat.chat):
+                continue
+            _finish_init(self._client, msg, entities)
+            return _message_info(msg, chat.chat)
+        return None
 
     async def activity_page(
         self, chat: Readable, *, before: int | None, newest: datetime.datetime | None, limit: int
@@ -1159,10 +1233,11 @@ class TelethonReader:
         cursor: SearchCursor | None,
         limit: int,
         folder_id: int | None = None,
+        content: Content | None = None,
     ) -> GlobalPage:
         request = functions.messages.SearchGlobalRequest(
             q=words,
-            filter=types.InputMessagesFilterEmpty(),
+            filter=_content_filter(content),
             min_date=min_date,
             max_date=max_date,
             offset_rate=cursor.rate if cursor else 0,
@@ -1179,6 +1254,10 @@ class TelethonReader:
                 response = await self._client(request)
             except errors.UnauthorizedError as exc:
                 raise SessionEnded("SessionEnded") from exc
+            except _CONTENT_REFUSALS as exc:
+                if content is None:
+                    raise  # a search by words keeps its old answer
+                raise ContentRefused("ContentRefused") from exc
         if not isinstance(response, types.messages.MessagesSlice):
             # Messages, ChannelMessages, MessagesNotModified: Telegram has no more pages.
             return GlobalPage(self._hits_and_last(response)[0], None, True)
@@ -1434,6 +1513,64 @@ class TelethonReader:
             kept.append(info)
         following = int(raw[-1].id) if len(raw) >= _TOPIC_SEARCH_PAGE else None
         return TopicSearchPage(tuple(kept), following)
+
+    async def content_page(
+        self,
+        chat: Readable,
+        *,
+        content: Content,
+        words: str | None,
+        sender: int | None,
+        offset_id: int,
+        min_date: datetime.datetime | None,
+        max_date: datetime.datetime | None,
+    ) -> ContentPage:
+        peer = self._peers.get(chat.chat.chat_id)
+        if peer is None:
+            raise TgError("ChatNotFound")
+        # Spec 042: never a sender in the request (Telegram refuses it with a filter
+        # in a group); the loop below picks the sender's messages.
+        request = functions.messages.SearchRequest(
+            peer=peer,
+            q=words or "",
+            filter=_content_filter(content),
+            min_date=min_date,
+            max_date=max_date,
+            offset_id=offset_id,
+            add_offset=0,
+            limit=_CONTENT_PAGE,
+            max_id=0,
+            min_id=0,
+            hash=0,
+            from_id=None,
+            top_msg_id=None,
+        )
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except errors.UnauthorizedError as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except _CONTENT_REFUSALS as exc:
+                raise ContentRefused("ContentRefused") from exc
+        entities = {
+            utils.get_peer_id(x): x
+            for x in (*getattr(response, "users", ()), *getattr(response, "chats", ()))
+        }
+        messages = list(getattr(response, "messages", ()))
+        kept: list[MessageInfo] = []
+        oldest: datetime.datetime | None = None
+        for msg in messages:
+            if isinstance(msg, types.MessageEmpty):
+                continue
+            _finish_init(self._client, msg, entities)
+            oldest = msg.date
+            if sender is not None and msg.sender_id != sender:
+                continue
+            info = _message_info(msg, chat.chat)
+            if chat.allows(info):  # never an excluded topic
+                kept.append(info)
+        following = int(messages[-1].id) if len(messages) >= _CONTENT_PAGE else None
+        return ContentPage(tuple(kept), following, oldest)
 
     async def pinned_page(self, chat: Readable, *, offset_id: int) -> PinnedPage:
         peer = self._peers.get(chat.chat.chat_id)
@@ -1745,6 +1882,7 @@ def _unread_state(dialog: Any, now: datetime.datetime) -> UnreadState:
         last_id=_message_number(last),
         last_service=isinstance(last, types.MessageService),
         outbox_read_max=_outbox_marker(raw),
+        inbox_read_max=_inbox_marker(raw),
         last_call=_last_call(last),
     )
 
@@ -1769,6 +1907,12 @@ def _message_number(message: object) -> int | None:
 def _outbox_marker(raw: object) -> int | None:
     """`read_outbox_max_id` of the raw dialog; None for a missing value or a non-int."""
     marker = getattr(raw, "read_outbox_max_id", None)
+    return marker if isinstance(marker, int) and not isinstance(marker, bool) else None
+
+
+def _inbox_marker(raw: object) -> int | None:
+    """`read_inbox_max_id` of the raw dialog, the read mark (spec 041); else None."""
+    marker = getattr(raw, "read_inbox_max_id", None)
     return marker if isinstance(marker, int) and not isinstance(marker, bool) else None
 
 
@@ -2117,6 +2261,19 @@ def _of_this_chat(msg: Any, chat: ChatInfo) -> bool:
 _FILE_CHUNK_BYTES = 512 * 1024  # Telegram's largest part of a file request
 
 
+def _content_filter(content: Content | None) -> Any:
+    """The message filter of a search (spec 042): the empty one without a type."""
+    match content:
+        case None:
+            return types.InputMessagesFilterEmpty()
+        case Content.LINKS:
+            return types.InputMessagesFilterUrl()
+        case Content.FILES:
+            return types.InputMessagesFilterDocument()
+        case Content.PHOTOS:
+            return types.InputMessagesFilterPhotos()
+
+
 def _is_protected(entity: Any) -> bool:
     """The chat forbids saving and forwarding. A person has no such flag."""
     return isinstance(entity, types.Chat | types.Channel) and entity.noforwards is True
@@ -2385,6 +2542,13 @@ def _names_owner(msg: Any, owner_id: int, owner_username: str | None) -> bool:
     """Spec 031: does the message name the owner (a name link to `owner_id`, or an @name entity
     whose text is the owner's @name, case ignored)? A reply that names nobody gives False."""
     wanted = f"@{owner_username}".casefold() if owner_username else None
+    content = getattr(msg, "rich_message", None)
+    if content is not None:  # spec 040: names inside the blocks of a rich post
+        rendered = render_rich(content)
+        if owner_id in rendered.mention_ids:
+            return True
+        if any(word.casefold() == wanted for word in rendered.mention_texts):
+            return True
     for entity in getattr(msg, "entities", None) or ():
         if isinstance(entity, types.MessageEntityMentionName) and entity.user_id == owner_id:
             return True
@@ -2403,10 +2567,51 @@ def _utf16_slice(text: str, offset: int, length: int) -> str:
     return units[2 * offset : 2 * (offset + length)].decode("utf-16-le", errors="replace")
 
 
+def _entity_links(msg: Any) -> tuple[Link, ...]:
+    """The addresses of a message's text or caption: hidden ones (under other words) and
+    visible ones (spec 040)."""
+    found: list[Link] = []
+    for entity in getattr(msg, "entities", None) or ():
+        if not isinstance(
+            entity,
+            types.MessageEntityTextUrl | types.MessageEntityUrl | types.MessageEntityEmail,
+        ):
+            continue
+        words = _utf16_slice(msg.message or "", entity.offset, entity.length)
+        end = len(_utf16_slice(msg.message or "", 0, entity.offset + entity.length))
+        if isinstance(entity, types.MessageEntityTextUrl):
+            hidden = not is_visible(words, entity.url)
+            found.append(Link(entity.url, words, hidden=hidden, end=end))
+        else:
+            found.append(Link(words, words, hidden=False, end=end))
+    return tuple(found)
+
+
+def _with_rich(info: MessageInfo, msg: Any) -> MessageInfo:
+    """The rich part of a message (spec 040) on top of its plain values."""
+    content = getattr(msg, "rich_message", None)
+    if content is None:
+        return info
+    rendered = render_rich(content)
+    return dataclasses.replace(
+        info,
+        # Closed by default: every guarded part stays replaced until the service has
+        # checked the chat it names (`hide_excluded_names`).
+        text=compose(info.plain, rendered.lines, rendered.refs, range(len(rendered.refs))),
+        rich=True,
+        rich_part=bool(content.part),
+        rich_incomplete=rendered.incomplete,
+        rich_lines=rendered.lines,
+        rich_refs=rendered.refs,
+        links=(*info.links, *rendered.links),
+        has_rich_files=rendered.has_files,
+    )
+
+
 def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
     name, username = _sender(msg)
     event = _event_info(msg)
-    return MessageInfo(
+    info = MessageInfo(
         id=msg.id,
         date=msg.date,
         sender_name=name,
@@ -2423,7 +2628,10 @@ def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
         event=event,
         poll=_poll_info(msg),
         service=isinstance(msg, types.MessageService),
+        plain=msg.message or "",
+        links=_entity_links(msg),
     )
+    return _with_rich(info, msg)
 
 
 def _peer_info(peer: Any, entity: object) -> ChatInfo:

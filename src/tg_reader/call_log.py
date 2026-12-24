@@ -153,6 +153,7 @@ ERROR: frozenset[type[BaseException]] = frozenset(
         errors.LongWait,
         errors.FoldersUnreadable,
         errors.TopicsUnchecked,
+        errors.ContentRefused,  # spec 042
         errors.ExclusionListProblem,
         errors.ExclusionListMissing,
         errors.OpenedListMissing,

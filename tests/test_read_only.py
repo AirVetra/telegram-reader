@@ -212,6 +212,8 @@ _REQUESTS_ALLOWED = {
     "GetPollVotesRequest",
     # Changed on purpose by spec 038: who reacted.
     "GetMessageReactionsListRequest",
+    # Spec 040: the rest of a rich post.
+    "GetRichMessageRequest",
     # Changed on purpose by spec 022: the read time request.
     "GetOutboxReadDateRequest",
     # Changed on purpose by spec 018: + GetForumTopicsByIDRequest.
@@ -508,6 +510,8 @@ def test_search_request_keywords_are_pinned() -> None:
         _TOPIC_SEARCH_KEYWORDS,
         _MENTION_SEARCH_KEYWORDS,
         _MENTION_SEARCH_KEYWORDS,
+        # Spec 042: the search by type, no new keyword.
+        _TOPIC_SEARCH_KEYWORDS,
         _TAG_SEARCH_KEYWORDS,
     ]
 
@@ -590,6 +594,16 @@ _SEARCH_FILTERS = {
     "InputMessagesFilterPinned",
 }
 
+# Spec 042: the search by type builds its filter in one helper,
+# which builds only the empty filter and these three.
+_CONTENT_HELPER = "_content_filter"
+_CONTENT_FILTERS = {
+    "InputMessagesFilterEmpty",
+    "InputMessagesFilterUrl",
+    "InputMessagesFilterDocument",
+    "InputMessagesFilterPhotos",
+}
+
 
 def _search_request_calls(source: str) -> list[ast.Call]:
     return [
@@ -614,7 +628,14 @@ def _search_filter_names(source: str) -> list[str | None]:
 def test_search_request_filters_are_pinned_and_the_mention_search_has_no_words() -> None:
     source = Path(reader.__file__).read_text(encoding="utf-8")
     names = _search_filter_names(source)
-    assert set(names) == _SEARCH_FILTERS
+    assert set(names) == _SEARCH_FILTERS | {_CONTENT_HELPER}
+    [helper] = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name == _CONTENT_HELPER
+    ]
+    built = {_called_name(n) for n in ast.walk(helper) if isinstance(n, ast.Call)}
+    assert built == _CONTENT_FILTERS
     assert names.count("InputMessagesFilterMyMentions") == 1
     for call in _search_request_calls(source):
         filter_value = _keyword(call, "filter")
@@ -622,6 +643,17 @@ def test_search_request_filters_are_pinned_and_the_mention_search_has_no_words()
         if _called_name(filter_value) == "InputMessagesFilterMyMentions":
             query = _keyword(call, "q")
             assert isinstance(query, ast.Constant) and query.value == ""
+
+
+def test_the_all_chats_search_takes_its_filter_from_the_helper() -> None:
+    tree = ast.parse(Path(reader.__file__).read_text(encoding="utf-8"))
+    filters = [
+        _keyword(node, "filter")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _called_name(node) == "SearchGlobalRequest"
+    ]
+    assert [ast.unparse(f) for f in filters if f is not None] == [f"{_CONTENT_HELPER}(content)"]
+    assert len(filters) == 1
 
 
 def test_search_filter_check_sees_another_filter_and_a_missing_one() -> None:

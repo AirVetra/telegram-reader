@@ -477,6 +477,12 @@ def replies_window(message_id: int) -> str:
 
 BOTH_PERIOD_ARGUMENTS = "Give either since_hours or since, not both."
 GIVE_A_WORD = "Give at least one word to search for."
+# Spec 042, search by type of content (functional 2.1 and 2.5).
+BAD_CONTENT = "The content must be links, files or photos."
+CONTENT_REFUSED = (
+    "Telegram refused to search by content here. This does not mean that there is nothing: "
+    "search one chat, or search without content."
+)
 ASK_FOR_ONE_RESULT = "Ask for at least 1 result."
 BAD_CHAT_TYPE = "The type of chat must be people, groups or channels."
 ASK_FOR_ONE_CHAT = "Ask for at least 1 chat."
@@ -548,6 +554,17 @@ GIVE_ONE_HASHTAG_NO_WORDS = (
 
 def more_results_before(moment: str) -> str:
     return f"More results may exist; ask for results before {moment}."
+
+
+def not_looked_at(moment: str) -> str:
+    """The line before the last one of a search by type (spec 042, functional 2.6)."""
+    return f"Some messages of {moment} were not looked at."
+
+
+def not_shown(moment: str, higher_limit: bool) -> str:
+    """The line before the last one when the limit cut a second in two (spec 042, 2.6)."""
+    end = "; ask with a higher limit." if higher_limit else "."
+    return f"Some messages of {moment} are not shown{end}"
 
 
 def no_messages_found_in_time(moment: str) -> str:
@@ -871,6 +888,23 @@ class MessageNotFound(TgError):
     """No message with the asked number in the chat (spec 017)."""
 
 
+class ContentRefused(TgError):
+    """Telegram refused a search by type of content (spec 042)."""
+
+
+def no_content(
+    content: str, *, everywhere: bool, words: str | None, limits: bool, sender: bool
+) -> str:
+    """The answer of a search by type that found nothing (spec 042, functional 2.5)."""
+    if sender and words is not None and not everywhere:
+        sender, limits = False, True  # one chat: words and a sender read as limits
+    text = f"No {content}" + (" from this sender" if sender else "")
+    text += " in your chats" if everywhere else " in this chat"
+    if words is not None:
+        text += f' contain "{words}"'
+    return text + (" with these limits." if limits else ".")
+
+
 class NotAReply(TgError):
     """The paging number is not a direct reply to the answered message (spec 017)."""
 
@@ -1025,6 +1059,7 @@ _MCP_FIXED: dict[type[TgError], str] = {
     TopicNameNotUnique: TOPIC_NAME_NOT_UNIQUE,
     TopicExcluded: TOPIC_EXCLUDED,
     TopicsUnchecked: TOPICS_UNCHECKED,
+    ContentRefused: CONTENT_REFUSED,
     NotMember: NOT_MEMBER,
     ReactionsNotMember: REACTIONS_NOT_MEMBER,
     ChannelPoll: CHANNEL_POLL,
@@ -1081,6 +1116,40 @@ def mcp_message_for(error: TgError) -> str:
 PROTECTED_MESSAGE = "Saving is switched off for this message, so its file is not read."
 HAS_TIMER = "This file has a timer, so the reader does not open it."
 NO_FILE = "This message has no file to read."
+# Spec 040: the reader's own lines about a rich post.
+RICH_PART_NOT_SHOWN = (
+    "Rich post: a part of it could not be shown. Open the message in Telegram to see it."
+)
+RICH_NOTHING = "Rich post: nothing in it can be shown. Open the message in Telegram to see it."
+RICH_NOT_WHOLE = (
+    "Rich post: this is not the whole post. Use read_around on this message to read it all."
+)
+RICH_REST_FAILED = (
+    "Rich post: the rest of it could not be read. Open the message in Telegram to see it."
+)
+RICH_FILES_NOT_READ = "Files inside a rich post are not read."
+HIDDEN_CHAT = "a hidden chat"
+A_BUTTON = "a button"  # the words of a button link to a hidden chat
+AN_ARTICLE = "an article"  # the words of an article link to a hidden chat
+
+
+def hidden_link(address: str, words: str) -> str:
+    return f"Hidden link: {address} (under: {words})"
+
+
+def more_hidden_links(count: int) -> str:
+    return f"{count} more hidden links are not shown."
+
+
+def visible_link(address: str) -> str:
+    """Spec 042: a visible address that stands after the cut of a message."""
+    return f"Link: {address}"
+
+
+def more_links(count: int) -> str:
+    return f"{count} more links are not shown."
+
+
 TYPE_NOT_SUPPORTED = (
     "This file type is not supported. "
     "The reader can read PDF, DOCX, XLSX, PPTX and text files (txt, md, csv, tsv, json, log)."

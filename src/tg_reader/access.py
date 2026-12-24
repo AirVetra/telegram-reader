@@ -360,6 +360,11 @@ class Access:
             return False
         return chat.chat_id in self._topics.unchecked or chat.chat_id not in self._topics.checked
 
+    def listed_topics(self, chat_id: int) -> frozenset[int]:
+        """The topic numbers the exclusion list names for a group (spec 040): checked or
+        not, for an address that points at one of them."""
+        return frozenset(self._exclusions.topics.get(chat_id, {}))
+
     def excluded_topics(self, chat: ChatInfo) -> frozenset[int]:
         """The excluded topic numbers of a checked topic group, else empty."""
         return self._topics.checked.get(chat.chat_id, frozenset())
