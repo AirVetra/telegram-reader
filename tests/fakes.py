@@ -19,6 +19,8 @@ from tg_reader.telegram.models import (
     ChatInfo,
     ChatKind,
     CommonChatsPage,
+    Content,
+    ContentPage,
     GlobalPage,
     Me,
     MentionsPage,
@@ -127,6 +129,18 @@ class FakeTopic:
     hidden: bool = False
 
 
+def of_content(message: MessageInfo, content: Content) -> bool:
+    """Telegram's rule of a type, as the fake reads it from the message (spec 042)."""
+    label = message.media_label or ""
+    match content:
+        case Content.LINKS:
+            return bool(message.links)
+        case Content.FILES:
+            return label.startswith("[file")
+        case Content.PHOTOS:
+            return label == "[photo]"
+
+
 class FakeTelegram:
     """Implements `TelegramPort`. No network, no real account.
 
@@ -198,6 +212,9 @@ class FakeTelegram:
         # Pinned messages per chat number, newest first (spec 037): the fake's answer to the
         # pinned search. It does not drop excluded topics: the service must do that itself.
         self.pinned: dict[int, list[MessageInfo]] = {}
+        # Spec 040: the whole rich post by (chat number, message number), the answer to the
+        # one request for the rest; no entry means Telegram gives nothing.
+        self.rest: dict[tuple[int, int], MessageInfo] = {}
         # "Messages that mention me" hits per chat number, newest first (spec 031): the fake's
         # answer to one group's mention search; an unscripted chat has none. `min_date` is not
         # applied here: the service filters the period itself, as it must when Telegram
@@ -291,24 +308,35 @@ class FakeTelegram:
         before: int | None,
         since: datetime.datetime | None,
         topic: int | None = None,
+        after: int | None = None,
     ) -> MessagePage:
         # The chat id is logged so tests can assert an excluded chat never reaches the reader.
         # Old tests see the four old values; a call with a topic also records it (spec 018).
+        # A call with a read mark records it last (spec 041).
+        mark = () if after is None else (after,)
         if topic is None:
-            self._record("read_messages", chat.chat.chat_id, limit, before, since)
+            self._record("read_messages", chat.chat.chat_id, limit, before, since, *mark)
         else:
-            self._record("read_messages", chat.chat.chat_id, limit, before, since, topic)
+            self._record("read_messages", chat.chat.chat_id, limit, before, since, topic, *mark)
         found = [
             m
             for m in self.messages.get(chat.chat.chat_id, [])
             if (before is None or m.id < before)
             and (since is None or m.date >= since)
+            and (after is None or m.id > after)
             and (topic is None or topic_of(chat.chat, m) == topic)
         ]
         if topic is None and chat.skip_topics:
             return _skipping_topics(chat, found, limit)
         found = [m for m in found if chat.allows(m)]
-        return MessagePage(tuple(found[:limit]), len(found) > limit)
+        older = (
+            after is not None
+            and since is not None
+            and any(
+                m.id > after and m.date < since for m in self.messages.get(chat.chat.chat_id, [])
+            )
+        )
+        return MessagePage(tuple(found[:limit]), len(found) > limit or older)
 
     async def messages_up_to(
         self, chat: Readable, *, message: int, limit: int
@@ -316,6 +344,10 @@ class FakeTelegram:
         self._record("messages_up_to", chat.chat.chat_id, message, limit)
         found = [m for m in self.messages.get(chat.chat.chat_id, []) if m.id <= message]
         return tuple(found[:limit])
+
+    async def full_rich(self, chat: Readable, *, message: int) -> MessageInfo | None:
+        self._record("full_rich", chat.chat.chat_id, message)
+        return self.rest.get((chat.chat.chat_id, message))
 
     async def messages_after(
         self, chat: Readable, *, after: int, limit: int, thread: int | None = None
@@ -401,6 +433,43 @@ class FakeTelegram:
                 return MessagePage(tuple(found), True, m.date)
         return MessagePage(tuple(found), False)
 
+    async def content_page(
+        self,
+        chat: Readable,
+        *,
+        content: Content,
+        words: str | None,
+        sender: int | None,
+        offset_id: int,
+        min_date: datetime.datetime | None,
+        max_date: datetime.datetime | None,
+    ) -> ContentPage:
+        """Pages of 100 messages of one type from `messages`, newest first (spec 042). Excluded
+        topics are dropped like the reader does; `oldest` covers the dropped ones too."""
+        self._record(
+            "content_page", chat.chat.chat_id, content, words, sender, offset_id, min_date, max_date
+        )
+        needles = (words or "").casefold().split()
+
+        def by_sender(m: MessageInfo) -> bool:
+            source = m.sender_source
+            return sender is None or (source is not None and source.chat_id == sender)
+
+        found = [
+            m
+            for m in self.messages.get(chat.chat.chat_id, [])
+            if of_content(m, content)
+            and all(n in m.text.casefold() for n in needles)
+            and (offset_id == 0 or m.id < offset_id)
+            and (min_date is None or m.date > min_date)
+            and (max_date is None or m.date <= max_date)
+        ]
+        page = found[:100]
+        following = page[-1].id if len(found) > 100 else None
+        oldest = page[-1].date if page else None
+        kept = tuple(m for m in page if chat.allows(m) and by_sender(m))
+        return ContentPage(kept, following, oldest)
+
     async def search_global_page(
         self,
         words: str,
@@ -411,13 +480,24 @@ class FakeTelegram:
         cursor: SearchCursor | None,
         limit: int,
         folder_id: int | None = None,
+        content: Content | None = None,
     ) -> GlobalPage:
-        self._record(
-            "search_global_page", words, chat_type, min_date, max_date, cursor, limit, folder_id
-        )
+        args = (words, chat_type, min_date, max_date, cursor, limit, folder_id)
+        # Old tests see the seven old values; a search by type also records the type.
+        self._record("search_global_page", *args, *(() if content is None else (content,)))
         if self.on_global_page is not None:
             self.on_global_page()
-        return self.global_pages.get(cursor, GlobalPage((), None, True))
+        page = self.global_pages.get(cursor, GlobalPage((), None, True))
+        if content is None:
+            return page
+        needles = words.casefold().split()
+        hits = tuple(
+            hit
+            for hit in page.hits
+            if of_content(hit.message, content)
+            and all(n in hit.message.text.casefold() for n in needles)
+        )
+        return dataclasses.replace(page, hits=hits)
 
     async def common_chats_page(self, user: int, *, max_id: int, limit: int) -> CommonChatsPage:
         self._record("common_chats_page", user, max_id, limit)

@@ -139,6 +139,7 @@ class UnreadState:
     last_service: bool = False  # the last message is a service message (call, join, ...)
     outbox_read_max: int | None = None  # highest own message the peer has read; None: unknown
     last_call: CallInfo | None = None  # the last message is a call: what it says (spec 025)
+    inbox_read_max: int | None = None  # incoming messages up to here are read (spec 041)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +172,44 @@ class ChatInfo:
     # The chat forbids saving and forwarding (`noforwards` of a group or channel; spec 023).
     protected: bool = False
     forum: bool = False  # supergroup only: topics are turned on (spec 018)
+
+
+@dataclass(frozen=True, slots=True)
+class Link:
+    """An address carried by a message (spec 040). `hidden`: the words are not the address.
+    `checked`: the hidden-chat rule has passed it; until then an address of a Telegram chat is
+    shown as a hidden chat. `refs`: the `RichRef`s whose content holds it; if one of them is
+    hidden, the link is dropped."""
+
+    address: str
+    words: str
+    hidden: bool
+    stand_in: str = ""  # the words shown in place of a label that leads to a hidden chat
+    checked: bool = False
+    chat_hidden: bool = False
+    refs: tuple[int, ...] = ()
+    # Where the words end in the message's text (spec 042); `None` for a link of a rich post.
+    end: int | None = field(default=None, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class RichRef:
+    """Content of a rich post that names a chat: shown only when that chat may be named,
+    else `replacement` stands in its place. `chat` or `address` says which chat."""
+
+    replacement: str
+    chat: "ChatInfo | None" = None
+    address: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RichLine:
+    """One line of a rich post: `prefix` (indent, quote mark) and `body`, and the refs that
+    guard it."""
+
+    prefix: str
+    body: str
+    refs: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -208,6 +247,17 @@ class MessageInfo:
     # The message names the owner (a name link or the owner's @name); set only by the mention
     # search, never printed: it decides "mention" or "reply" (spec 031).
     names_owner: bool = False
+    # Spec 040. `text` of a rich post is built from `plain` and `rich_lines`, closed by default
+    # (every guarded part replaced) until the hidden-chat rule rebuilds it.
+    links: tuple[Link, ...] = ()
+    rich: bool = False
+    rich_part: bool = False  # Telegram gave only a part of the post
+    rich_incomplete: bool = False  # something of the post is not shown
+    rich_rest_failed: bool = False  # the request for the rest failed
+    has_rich_files: bool = False
+    plain: str = ""
+    rich_lines: tuple[RichLine, ...] = ()
+    rich_refs: tuple[RichRef, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -232,6 +282,10 @@ class MessagePage:
     # Spec 018: set only when a read of a forum group with excluded topics stopped at its cap
     # of 3,000 messages looked at: the number of the oldest message looked at.
     scanned_to: int | None = None
+    # Spec 042: a second the search by type could not read to its end and leaves behind.
+    not_looked_at: datetime.datetime | None = None
+    # Spec 042: the second the answer's limit cut in two, with a message of it left out.
+    not_shown_at: datetime.datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -349,6 +403,23 @@ class TopicsPage:
 class TopicSearchPage:
     messages: tuple[MessageInfo, ...]
     next_offset_id: int | None  # None: no more pages
+
+
+class Content(StrEnum):
+    """A type of content a search can ask Telegram for (spec 042)."""
+
+    LINKS = "links"
+    FILES = "files"
+    PHOTOS = "photos"
+
+
+@dataclass(frozen=True, slots=True)
+class ContentPage:
+    """One page of one chat's messages of one type, newest first (spec 042)."""
+
+    messages: tuple[MessageInfo, ...]
+    next_offset_id: int | None  # None: no more pages
+    oldest: datetime.datetime | None  # date of the oldest message of the page, kept or not
 
 
 @dataclass(frozen=True, slots=True)

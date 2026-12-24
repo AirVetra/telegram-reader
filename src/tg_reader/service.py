@@ -72,6 +72,7 @@ from tg_reader.errors import (
     TopicExcluded,
     TopicNameNotUnique,
 )
+from tg_reader.links import chat_target, compose
 from tg_reader.names import SAVED_MESSAGES, display_name, fold_variants, folds
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import (
@@ -83,6 +84,7 @@ from tg_reader.telegram.models import (
     CallResult,
     ChatInfo,
     ChatKind,
+    Content,
     Me,
     MessageInfo,
     MessagePage,
@@ -758,19 +760,94 @@ def _name_hidden(access: Access, by_number: dict[int, ChatInfo], source: ChatInf
     return access.hides_name(source)
 
 
+_MARKED_CHANNEL = -1_000_000_000_000  # marked numbers at or below are channels and supergroups
+
+
+def _numbered(chat_id: int) -> tuple[ChatInfo, ...]:
+    """The chats a bare marked number can stand for: every reading of it (lean closed)."""
+    if chat_id <= _MARKED_CHANNEL:
+        kinds: tuple[ChatKind, ...] = (ChatKind.CHANNEL, ChatKind.SUPERGROUP)
+    elif chat_id < 0:
+        kinds = (ChatKind.GROUP,)
+    else:
+        kinds = (ChatKind.PERSON, ChatKind.BOT)
+    return tuple(ChatInfo(chat_id, kind, "", None, False) for kind in kinds)
+
+
+def _chat_hidden(access: Access, by_number: dict[int, ChatInfo], chats: Iterable[ChatInfo]) -> bool:
+    """True when one of the chats is excluded or closed (spec 040, functional C). The
+    dialog-pass chat with the same number wins."""
+    return any(
+        chat.kind is not ChatKind.SAVED_MESSAGES
+        and (access.hides_name(chat) or access.is_unavailable(chat))
+        for chat in (by_number.get(c.chat_id, c) for c in chats)
+    )
+
+
+def _address_hidden(access: Access, by_number: dict[int, ChatInfo], address: str) -> bool:
+    """True when an address points at an excluded or closed chat or an excluded topic, as
+    far as the exclusion list and the chat list of this call tell. No request is made."""
+    target = chat_target(address)
+    if target is None:
+        return False
+    if target.chat_id is not None:
+        chats = _numbered(target.chat_id)
+        if target.channel_id is not None:
+            chats += _numbered(target.channel_id)
+    elif target.username is not None:
+        chats = tuple(
+            c for c in by_number.values() if (c.username or "").casefold() == target.username
+        )
+    else:
+        return True  # it could not be read: show less
+    if _chat_hidden(access, by_number, chats):
+        return True
+    return any(access.listed_topics(c.chat_id) & target.topics for c in chats)
+
+
+def _hide_in_links(
+    access: Access, by_number: dict[int, ChatInfo], message: MessageInfo
+) -> MessageInfo:
+    """The hidden-chat rule of spec 040 on a message's links and on the guarded parts of its
+    rich post; the text of the post is built again with what may be shown."""
+    hidden = {
+        number
+        for number, ref in enumerate(message.rich_refs)
+        if (ref.chat is not None and _chat_hidden(access, by_number, (ref.chat,)))
+        or (ref.address is not None and _address_hidden(access, by_number, ref.address))
+    }
+    links = tuple(
+        replace(
+            link,
+            checked=True,
+            chat_hidden=_address_hidden(access, by_number, link.address),
+            refs=(),
+        )
+        for link in message.links
+        if not hidden.intersection(link.refs)
+    )
+    text = message.text
+    if message.rich_lines:
+        text = compose(message.plain, message.rich_lines, message.rich_refs, hidden)
+    return replace(message, text=text, links=links, rich_lines=(), rich_refs=())
+
+
 def hide_excluded_names(
     access: Access,
     by_number: dict[int, ChatInfo],
     chat_id: int,
     messages: Iterable[MessageInfo],
 ) -> tuple[MessageInfo, ...]:
-    """Replace the names of excluded chats in forward lines (spec 005, tech spec 2.4).
+    """Replace the names of excluded chats in forward lines (spec 005, tech spec 2.4), and
+    apply the hidden-chat rule to links and rich posts (spec 040).
 
     `chat_id` is the chat the messages belong to: a sender equal to it is never hidden.
     A message with nothing to hide is returned as the same object.
     """
 
     def one(message: MessageInfo) -> MessageInfo:
+        if message.links or message.rich_lines:
+            message = _hide_in_links(access, by_number, message)
         source = message.forward_source
         if (
             source is not None
@@ -1074,11 +1151,14 @@ async def read_around(
             raise MessageNotFound("MessageNotFound")
         if found.target_excluded:
             raise TopicExcluded("TopicExcluded")
+        wanted = found.target
+        if wanted.rich_part:  # spec 040: only the asked message, at most one request
+            wanted = await _whole_rich(ctx, waiter, chat, readable, wanted)
         older_found, newer_found = found.older, found.newer
         at_start, at_newest = found.at_start, found.at_newest
         by_number = {c.chat_id: c for c in ctx.chats}
         target, *older = hide_excluded_names(
-            ctx.access, by_number, target_chat.chat_id, (found.target, *older_found)
+            ctx.access, by_number, target_chat.chat_id, (wanted, *older_found)
         )
         newer = hide_excluded_names(
             ctx.access,
@@ -1089,6 +1169,48 @@ async def read_around(
         target, *rest = await label_topics(ctx, waiter, target_chat, (target, *older, *newer))
         older, newer = rest[: len(older)], tuple(rest[len(older) :])
     return AroundResult(target, tuple(older), newer, at_start=at_start, at_newest=at_newest)
+
+
+async def _whole_rich(
+    ctx: Context,
+    waiter: FloodWaiter,
+    chat: str | int,
+    readable: Readable,
+    part: MessageInfo,
+) -> MessageInfo:
+    """The partial rich post `part` with the rest read (spec 040, functional A3), or `part`
+    with `rich_rest_failed`. Only the rich fields are taken from the second answer. A lost
+    sign-in, refused API keys and no connection stay errors."""
+    try:
+        full = await _reader_call(
+            chat,
+            waiter,
+            functools.partial(ctx.client.full_rich, readable, message=part.id),
+        )
+    except (SignInInvalid, ApiKeysRejected, Offline):
+        raise
+    except TgError as exc:
+        _log.warning("the rest of a rich post is unavailable (%s)", exc.error_name)
+        full = None
+    if (
+        full is None
+        or full.id != part.id
+        or not full.rich
+        or full.rich_part
+        or not readable.allows(full)
+    ):
+        return replace(part, rich_rest_failed=True)
+    return replace(
+        part,
+        text=full.text,
+        plain=full.plain,
+        links=full.links,
+        rich_part=False,
+        rich_incomplete=full.rich_incomplete,
+        has_rich_files=full.has_rich_files,
+        rich_lines=full.rich_lines,
+        rich_refs=full.rich_refs,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1357,6 +1479,8 @@ class SearchResult:
     limited: bool = False
     has_sender: bool = False
     groups: "tuple[Group, ...] | None" = None  # spec 029: `None` = no window asked
+    content: Content | None = None  # spec 042
+    higher_limit: bool = False  # spec 042: a higher `limit` would show more
 
 
 @dataclass(frozen=True)
@@ -1369,11 +1493,23 @@ class SearchQuery:
     start: datetime.datetime | None
     before_at: datetime.datetime | None
     sender_text: str | None = None
+    content: Content | None = None  # spec 042
 
 
 def _sender_text(sender: str | int | None) -> str | None:
     """The sender as given, trimmed; `None` when not given or only spaces."""
     return None if sender is None or not str(sender).strip() else str(sender).strip()
+
+
+def parse_content(content: str | None) -> Content | None:
+    """The type of content asked for (spec 042): `None` when not given or only spaces."""
+    text = (content or "").strip().casefold()
+    if not text:
+        return None
+    try:
+        return Content(text)
+    except ValueError:
+        raise InvalidInput(errors.BAD_CONTENT) from None
 
 
 def validate_search_chat(
@@ -1383,15 +1519,17 @@ def validate_search_chat(
     before: str | None,
     now: datetime.datetime | None = None,
     sender: str | int | None = None,
+    content: str | None = None,
 ) -> SearchQuery:
     """Check the arguments before any connection, in the order of functional spec 2.6 step 1."""
+    kind = parse_content(content)
     sender_text = _sender_text(sender)
     has_words = words is not None and bool(words.strip())
-    if not has_words and sender_text is None:
+    if not has_words and sender_text is None and kind is None:
         raise InvalidInput(errors.GIVE_A_WORD)
     start = parse_period(since_hours, since, now)
     before_at = None if before is None else parse_moment(before)
-    return SearchQuery(words if has_words else None, start, before_at, sender_text)
+    return SearchQuery(words if has_words else None, start, before_at, sender_text, kind)
 
 
 async def resolve_sender(
@@ -1456,6 +1594,7 @@ async def search_chat(
     topic: str | int | None = None,
     messages_before: int | float = 0,
     messages_after: int | float = 0,
+    content: str | None = None,
 ) -> SearchResult:
     """Messages of one chat that is not excluded that contain `words` (functional spec 2.4),
     optionally written by one person or bot or by the owner (`sender`; `words` are then optional).
@@ -1466,7 +1605,7 @@ async def search_chat(
     messages around it, joined into groups after the search.
     """
     now = now or datetime.datetime.now(datetime.UTC)
-    query = validate_search_chat(words, since_hours, since, before, now, sender)
+    query = validate_search_chat(words, since_hours, since, before, now, sender, content)
     window_before, window_after = validate_window(messages_before, messages_after)
     windowed = window_before + window_after > 0
     if windowed:
@@ -1480,6 +1619,8 @@ async def search_chat(
         ctx = current(ctx)
         readable = ctx.access.check(target)
         topic_number = None if topic is None else await resolve_topic(ctx, waiter, readable, topic)
+        if query.content is not None and topic_number is not None:
+            limited = True  # spec 042: the empty text of a type counts a topic as a limit
         sender_number: int | None = None
         if query.sender_text is not None:
             sender_number = (
@@ -1496,18 +1637,51 @@ async def search_chat(
             or (has_sender and target.kind is ChatKind.CHANNEL)  # posts have no person as sender
         ):
             # The answer is known: nothing can match. Every refusal above still came first.
-            return SearchResult(MessagePage((), False), query.words, limited, has_sender)
+            nothing = MessagePage((), False)
+            return SearchResult(nothing, query.words, limited, has_sender, content=query.content)
         began = clock()
         waited_at_start = waiter.waited
 
         def should_stop() -> bool:
             return clock() - began - (waiter.waited - waited_at_start) >= SEARCH_BUDGET
 
+        def firm_stop() -> bool:  # spec 042
+            return clock() - began - (waiter.waited - waited_at_start) >= 2 * SEARCH_BUDGET
+
         # Spec 018: a skip of excluded topics runs with the budget and the cap too.
         bounded = limited or has_sender or bool(readable.skip_topics)
         extra: dict[str, Any] = (
             {"should_stop": should_stop, "scan_limit": MAX_SCANNED} if bounded else {}
         )
+        if query.content is not None:
+            page = await _search_content(
+                ctx,
+                waiter,
+                readable,
+                query.content,
+                query,
+                sender_number,
+                topic_number,
+                min(limit, MAX_SEARCH_LIMIT),
+                should_stop,
+                firm_stop,
+            )
+            page = _hidden_page(ctx, target.chat_id, page)
+            higher = limit < (MAX_WINDOW_RESULTS if windowed else MAX_SEARCH_LIMIT)
+            if windowed:
+                result = await _search_chat_windows(
+                    ctx, waiter, readable, page, query, window_before, window_after, limited
+                )
+                return replace(result, higher_limit=higher)
+            page = replace(page, messages=await label_topics(ctx, waiter, target, page.messages))
+            return SearchResult(
+                page,
+                query.words,
+                limited,
+                has_sender,
+                content=query.content,
+                higher_limit=higher,
+            )
         if topic_number is not None:
             page = await _search_topic(
                 ctx,
@@ -1564,13 +1738,16 @@ async def _search_chat_windows(
     query: SearchQuery,
     before: int,
     after: int,
+    limited: bool | None = None,
 ) -> SearchResult:
     """The `search_chat` result with windows (spec 029): the results as the search gave them
     (hidden names applied; topic labels come with the groups, one names request)."""
     results = [Shown(readable, message) for message in page.messages]
     groups = await _windows(ctx, waiter, results, before, after)
-    limited = query.start is not None or query.before_at is not None
-    return SearchResult(page, query.words, limited, query.sender_text is not None, groups)
+    if limited is None:  # without a type a topic is not a limit
+        limited = query.start is not None or query.before_at is not None
+    has_sender = query.sender_text is not None
+    return SearchResult(page, query.words, limited, has_sender, groups, query.content)
 
 
 @dataclass(frozen=True)
@@ -1598,6 +1775,10 @@ class SearchAllResult:
     has_sender: bool = False
     not_searched: tuple[int, ...] = ()  # chat numbers, in search order (spec 014)
     groups: "tuple[Group, ...] | None" = None  # spec 029: `None` = no window asked
+    content: Content | None = None  # spec 042
+    not_looked_at: datetime.datetime | None = None  # spec 042, as in `MessagePage`
+    not_shown_at: datetime.datetime | None = None  # spec 042, as in `MessagePage`
+    higher_limit: bool = False  # spec 042: a higher `limit` would show more
 
 
 # --- Windows around search results (spec 029, tech spec 2.3) -----------------
@@ -1750,13 +1931,14 @@ def validate_search_all(
     limit: int,
     chat_type: str | None = None,
     sender: str | int | None = None,
+    content: Content | None = None,
 ) -> int:
     """Check the arguments before any connection; return the limit (above 50 is read as 50).
 
-    Words may be left out only with a sender (spec 014); the owner as sender is refused later,
-    when the sender is known.
+    Words may be left out only with a sender (spec 014) or a type of content (spec 042); the
+    owner as sender without words or type is refused later, when the sender is known.
     """
-    if not _has_words(words) and _sender_text(sender) is None:
+    if not _has_words(words) and _sender_text(sender) is None and content is None:
         raise InvalidInput(errors.GIVE_A_WORD)
     if limit < 1:
         raise InvalidInput(errors.ASK_FOR_ONE_RESULT)
@@ -1781,6 +1963,7 @@ async def search_all_chats(
     messages_before: int | float = 0,
     messages_after: int | float = 0,
     folder: str | None = None,
+    content: str | None = None,
 ) -> SearchAllResult:
     """Pages of Telegram's global search, reduced to results from readable chats (tech spec 2.4).
 
@@ -1795,7 +1978,10 @@ async def search_all_chats(
     With windows (spec 029) at most 10 results, each with the messages around it. With a
     `folder` (spec 029) only results of that folder's chats are kept, in both paths.
     """
-    wanted = validate_search_all(words, limit, chat_type, sender)
+    kind = parse_content(content)
+    wanted = validate_search_all(words, limit, chat_type, sender, kind)
+    if kind is not None and not _has_words(words):
+        words = None
     if isinstance(since, datetime.datetime) and since_hours is None:
         since_at: datetime.datetime | None = since
     else:
@@ -1831,13 +2017,18 @@ async def search_all_chats(
             found = await resolve_sender(ctx, waiter, sender_text, allow_owner=True)
             ctx = current(ctx)
             sender_number = found.chat_id
-            if not _has_words(words) and found.kind is ChatKind.SAVED_MESSAGES:
+            if not _has_words(words) and kind is None and found.kind is ChatKind.SAVED_MESSAGES:
                 # The owner writes in every chat: no words would mean searching all of them.
                 raise InvalidInput(errors.GIVE_A_WORD)
         # Spec 029: the folder after every other check; members only when a folder is given
         # (without `read_folders`, `ctx.rules` is empty and every folder would be empty).
         members = None if folder is None else await _folder_member_ids(ctx, waiter, folder)
-        if found is not None and sender_text is not None and not _has_words(words):
+        if (
+            found is not None
+            and sender_text is not None
+            and not _has_words(words)
+            and found.kind is not ChatKind.SAVED_MESSAGES
+        ):
             result = await _search_sender_chats(
                 ctx,
                 waiter,
@@ -1850,18 +2041,23 @@ async def search_all_chats(
                 since_hours is not None
                 or since is not None
                 or before is not None
-                or folder is not None,
+                or folder is not None
+                or (kind is not None and chat_type is not None),
                 clock,
                 members,
+                kind,
             )
+            higher = wanted < (MAX_WINDOW_RESULTS if windowed else MAX_SEARCH_LIMIT)
+            result = replace(result, content=kind, higher_limit=higher)
             if windowed:
                 return replace(
                     result,
                     groups=await _windows(ctx, waiter, result.shown, window_before, window_after),
                 )
             return replace(result, shown=await _labelled_shown(ctx, waiter, result.shown))
-        if words is None:  # unreachable: validation refused no words with no sender
+        if words is None and kind is None:  # unreachable: validation refused it
             raise InvalidInput(errors.GIVE_A_WORD)
+        by_type: dict[str, Any] = {} if kind is None else {"content": kind}
         start = clock()
         waited_at_start = waiter.waited
         by_id = {chat.chat_id: chat for chat in ctx.chats}
@@ -1872,22 +2068,37 @@ async def search_all_chats(
         cursor: SearchCursor | None = None
         pages = 0
         more = False
+        # Spec 042: the second a part by type starts in, and the oldest hit it has read.
+        first_second = None if kind is None or before_at is None else _starting_second(before_at)
+        oldest_read: datetime.datetime | None = None
+        stopped_inside: datetime.datetime | None = None
+        cut = False  # the time or the page limit ended the part
+        split: datetime.datetime | None = None
+        # Spec 042: with a type, one result more shows whether the last second is complete.
+        target = wanted if kind is None else wanted + 1
         while True:
             if pages > 0:
                 spent = clock() - start - (waiter.waited - waited_at_start)
-                if pages >= MAX_PAGES or spent >= SEARCH_BUDGET:
-                    more = True
+                # Spec 042: a part that has read nothing older than that second may go on,
+                # up to twice the time. Every hit counts here, closed and excluded too.
+                inside = first_second is not None and (
+                    oldest_read is None or oldest_read >= first_second
+                )
+                if pages >= MAX_PAGES or spent >= SEARCH_BUDGET * (2 if inside else 1):
+                    more = cut = True
+                    stopped_inside = first_second if inside else None
                     break
             try:
                 page = await waiter.call(
                     functools.partial(
                         ctx.client.search_global_page,
-                        words,
+                        words or "",
                         chat_type=chat_type,
                         min_date=min_date,
                         max_date=None if before_at is None else before_at.astimezone(datetime.UTC),
                         cursor=cursor,
                         limit=PAGE_SIZE,
+                        **by_type,
                     )
                 )
             except SessionEnded as exc:
@@ -1901,6 +2112,7 @@ async def search_all_chats(
                     continue
                 seen.add(key)
                 fresh += 1
+                oldest_read = hit.date if oldest_read is None else min(oldest_read, hit.date)
                 if before_at is not None and hit.date >= before_at:
                     # Not "checked": Telegram's hint may let newer hits through, and a date at
                     # or after `before` as the continue point would make the next call repeat
@@ -1941,9 +2153,9 @@ async def search_all_chats(
                 message = replace(hit.message, link=link)
                 (message,) = hide_excluded_names(ctx.access, by_id, chat.chat_id, [message])
                 shown.append(Shown(readable, message))
-                if len(shown) == wanted:
+                if len(shown) == target:
                     break
-            if len(shown) == wanted:
+            if len(shown) == target:
                 more = True
                 break
             older = since_at is not None and all(h.date < since_at for h in page.hits)
@@ -1958,6 +2170,12 @@ async def search_all_chats(
             if no_more:
                 break
             cursor = page.next_cursor
+        if stopped_inside is not None:  # spec 042: the next part leaves that second
+            earliest = stopped_inside
+        elif kind is not None:
+            shown, more, earliest, split = _end_of_content_part(
+                shown, wanted, more, earliest, before_at
+            )
         groups: tuple[Group, ...] | None = None
         if windowed:
             labelled = tuple(shown)
@@ -1965,7 +2183,12 @@ async def search_all_chats(
         else:
             labelled = await _labelled_shown(ctx, waiter, tuple(shown))
     # Nothing checked (budget or page cap with only skipped hits): `before`, else the start.
-    continue_before = earliest or before_at or started_at
+    resume = earliest
+    if resume is None and cut and kind is not None and oldest_read is not None:
+        # Spec 042: only hits of closed chats or excluded topics were read. Their date (and
+        # nothing else of them) moves the search on.
+        resume = _after_second(oldest_read.replace(microsecond=0), before_at)
+    continue_before = resume or before_at or started_at
     return SearchAllResult(
         labelled,
         words,
@@ -1975,7 +2198,50 @@ async def search_all_chats(
         limited,
         sender_text is not None,
         groups=groups,
+        content=kind,
+        not_looked_at=stopped_inside,
+        not_shown_at=split,
+        higher_limit=wanted < (MAX_WINDOW_RESULTS if windowed else MAX_SEARCH_LIMIT),
     )
+
+
+def _end_of_content_part(
+    shown: list[Shown],
+    wanted: int,
+    more: bool,
+    earliest: datetime.datetime | None,
+    before_at: datetime.datetime | None,
+) -> tuple[list[Shown], bool, datetime.datetime | None, datetime.datetime | None]:
+    """The end of a part of the all-chats search by type (spec 042): the results, whether more
+    may exist, the moment the next part starts before, and the second the limit cut in two.
+    Only that last case ends a part inside a second."""
+
+    def date(item: Shown) -> datetime.datetime:
+        return item.message.date
+
+    if len(shown) > wanted:
+        extra = shown[wanted]
+        shown = _before_second(shown[:wanted], extra.message.date, date)
+        edge = extra.message.date.replace(microsecond=0)
+        split = shown[-1].message.date.replace(microsecond=0) == edge
+        return shown, True, shown[-1].message.date, edge if split else None
+    if not more or earliest is None:
+        return shown, more, earliest, None
+    second = earliest.replace(microsecond=0)
+    moment = _after_second(second, before_at)
+    if moment == second:  # the part started in this second and has read all of it
+        return shown, True, second, None
+    kept = [item for item in shown if item.message.date.replace(microsecond=0) != second]
+    return kept, True, moment, None
+
+
+def _after_second(
+    second: datetime.datetime, before_at: datetime.datetime | None
+) -> datetime.datetime:
+    """The `before` of a next part that starts with the whole of `second`. When this part
+    already started there, `second` itself, so that the search moves on."""
+    following = second + datetime.timedelta(seconds=1)
+    return second if before_at is not None and following >= before_at else following
 
 
 async def _folder_member_ids(ctx: Context, waiter: FloodWaiter, folder: str) -> frozenset[int]:
@@ -2091,6 +2357,7 @@ async def _search_sender_chats(
     limited: bool,
     clock: Callable[[], float],
     members: frozenset[int] | None = None,
+    content: Content | None = None,
 ) -> SearchAllResult:
     """A sender with no words: search each shared chat for the sender, merge, keep the newest
     `wanted` (tech spec 2.4). Sequential; the 15 seconds start before the shared list.
@@ -2102,6 +2369,11 @@ async def _search_sender_chats(
     def should_stop() -> bool:
         return clock() - began - (waiter.waited - waited_at_start) >= SEARCH_BUDGET
 
+    def firm_stop() -> bool:  # spec 042
+        return clock() - began - (waiter.waited - waited_at_start) >= 2 * SEARCH_BUDGET
+
+    not_looked_at: datetime.datetime | None = None
+    split_seconds: set[datetime.datetime] = set()  # seconds a chat's limit cut in two
     pool: list[tuple[Shown, int]] = []
     unfinished_oldest: list[datetime.datetime] = []  # oldest given date of a chat with more
     not_searched: list[int] = []
@@ -2122,19 +2394,35 @@ async def _search_sender_chats(
                 groups_taken += 1
             readable = ctx.access.check(chat)
             try:
-                page = await waiter.call(
-                    functools.partial(
-                        ctx.client.search_messages,
+                if content is not None:  # spec 042: the same chats, asked for one type
+                    query = SearchQuery(None, since_at, before_at, sender_text, content)
+                    page = await _search_content(
+                        ctx,
+                        waiter,
                         readable,
-                        words=None,
-                        limit=wanted,
-                        sender=sender.chat_id,
-                        since=since_at,
-                        before=before_at,
-                        should_stop=should_stop,
-                        scan_limit=MAX_SCANNED,
+                        content,
+                        query,
+                        sender.chat_id,
+                        None,
+                        wanted,
+                        should_stop,
+                        firm_stop,
+                        whole_seconds=False,
                     )
-                )
+                else:
+                    page = await waiter.call(
+                        functools.partial(
+                            ctx.client.search_messages,
+                            readable,
+                            words=None,
+                            limit=wanted,
+                            sender=sender.chat_id,
+                            since=since_at,
+                            before=before_at,
+                            should_stop=should_stop,
+                            scan_limit=MAX_SCANNED,
+                        )
+                    )
             except LongWait:
                 # Asking again right after a long wait only gives more waits.
                 stopped = True
@@ -2142,13 +2430,16 @@ async def _search_sender_chats(
                 continue
             except TgError as exc:
                 if type(exc) is not TgError or exc.error_name == "SenderNotFound":
-                    raise
+                    raise  # a refused type of content too: no chat would answer it
                 not_searched.append(chat.chat_id)  # one broken group must not hide the rest
                 continue
             page = _hidden_page(ctx, chat.chat_id, page)
             pool.extend((Shown(readable, message), rank) for message in page.messages)
             if page.more and page.messages:
                 unfinished_oldest.append(page.messages[-1].date)
+            not_looked_at = page.not_looked_at or not_looked_at
+            if page.not_shown_at is not None:
+                split_seconds.add(page.not_shown_at)
             if page.scanned_until is not None:  # budget or the 3,000-message limit
                 not_searched.append(chat.chat_id)
     except SessionEnded as exc:
@@ -2163,13 +2454,20 @@ async def _search_sender_chats(
     shown = tuple(item for item, _ in pool[:wanted])
     more = len(pool) >= wanted
     continue_before = shown[-1].message.date if shown else None
+    not_shown_at: datetime.datetime | None = None
     if more and continue_before is not None:
+        edge = continue_before.replace(microsecond=0)
+        left_out = [item.message.date for item, _ in pool[wanted:]]
         shown, continue_before = _end_before_shared_second(
-            shown,
-            continue_before,
-            [item.message.date for item, _ in pool[wanted:]],
-            unfinished_oldest,
+            shown, continue_before, left_out, unfinished_oldest
         )
+        # Spec 042: the part is all in one second, and more of that second was left out.
+        if (
+            content is not None
+            and continue_before.replace(microsecond=0) == edge
+            and (edge in split_seconds or any(d.replace(microsecond=0) == edge for d in left_out))
+        ):
+            not_shown_at = edge
     return SearchAllResult(
         shown,
         None,
@@ -2179,6 +2477,8 @@ async def _search_sender_chats(
         limited,
         has_sender=True,
         not_searched=tuple(not_searched),
+        not_looked_at=not_looked_at if more else None,
+        not_shown_at=not_shown_at,
     )
 
 
@@ -2838,6 +3138,107 @@ async def resolve_topic(
     if len(set(matches)) > 1:
         raise TopicNameNotUnique("TopicNameNotUnique")
     return matches[0]
+
+
+def _starting_second(before_at: datetime.datetime) -> datetime.datetime:
+    """The last second before `before_at`: where a part of a search by type starts."""
+    return (before_at - datetime.timedelta(microseconds=1)).replace(microsecond=0)
+
+
+def _before_second[T](
+    items: list[T], edge: datetime.datetime, date: Callable[[T], datetime.datetime]
+) -> list[T]:
+    """`items` without those of the second of `edge`, so that "before" never skips the rest of
+    an album (spec 042). All of `items` when nothing else would be left."""
+    second = edge.replace(microsecond=0)
+    kept = [item for item in items if date(item).replace(microsecond=0) != second]
+    return kept or items
+
+
+def _message_date(message: MessageInfo) -> datetime.datetime:
+    return message.date
+
+
+async def _search_content(
+    ctx: Context,
+    waiter: FloodWaiter,
+    readable: Readable,
+    content: Content,
+    query: SearchQuery,
+    sender: int | None,
+    topic: int | None,
+    limit: int,
+    should_stop: Callable[[], bool],
+    firm_stop: Callable[[], bool],
+    whole_seconds: bool = True,
+) -> MessagePage:
+    """One chat's messages of `content` (spec 042), with the period, `before`
+    (exclusive), the topic (selected here) and the budget. At most `MAX_SCANNED` messages.
+
+    The time of `should_stop` does not end a part that has read nothing older than the last
+    second before `before`; `firm_stop` does. A part that ends there leaves that second."""
+    min_date = (
+        None
+        if query.start is None
+        else (query.start - datetime.timedelta(seconds=1)).astimezone(datetime.UTC)
+    )
+    found: list[MessageInfo] = []
+    offset_id = 0
+    oldest: datetime.datetime | None = None
+    start = None if query.before_at is None else _starting_second(query.before_at)
+
+    def inside() -> bool:
+        return start is not None and (oldest is None or oldest >= start)
+
+    for number in range(MAX_SCANNED // PAGE_SIZE):
+        if number > 0 and (firm_stop() if inside() else should_stop()):
+            break
+        page = await _reader_call(
+            readable.chat.chat_id,
+            waiter,
+            functools.partial(
+                ctx.client.content_page,
+                readable,
+                content=content,
+                words=query.words,
+                sender=sender,
+                offset_id=offset_id,
+                min_date=min_date,
+                max_date=query.before_at,
+            ),
+        )
+        for message in page.messages:
+            if query.before_at is not None and message.date >= query.before_at:
+                continue  # Telegram's `max_date` is inclusive; `before` is not
+            if query.start is not None and message.date < query.start:
+                return MessagePage(tuple(found), False)
+            if topic is not None and topic_of(readable.chat, message) != topic:
+                continue
+            if not readable.allows(message):  # never an excluded topic
+                continue
+            if len(found) == limit:
+                if whole_seconds:
+                    found = _before_second(found, message.date, _message_date)
+                second = message.date.replace(microsecond=0)
+                split = bool(found) and found[-1].date.replace(microsecond=0) == second
+                return MessagePage(tuple(found), True, not_shown_at=second if split else None)
+            found.append(message)
+        oldest = page.oldest or oldest
+        if page.next_offset_id is None:
+            return MessagePage(tuple(found), False)
+        offset_id = page.next_offset_id
+    # The time or the page cap stopped the loop: the next part starts before what was read.
+    if inside():  # reading that second again would end here again
+        return MessagePage(tuple(found), True, start, not_looked_at=start)
+    if oldest is not None and whole_seconds:
+        # The next page can hold more of this second: the next part starts with it.
+        second = oldest.replace(microsecond=0)
+        # Nothing of that second is shown, even when nothing else is left.
+        found = [m for m in found if m.date.replace(microsecond=0) != second]
+        oldest = _after_second(second, query.before_at)
+    if oldest is not None and query.before_at is not None:
+        oldest = min(oldest, query.before_at)
+    return MessagePage(tuple(found), True, oldest)
 
 
 async def _search_topic(

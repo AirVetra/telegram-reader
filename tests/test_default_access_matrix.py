@@ -464,6 +464,20 @@ ROWS: tuple[Row, ...] = (
     Row("unread_with_muted_limit_1", "unread_chats", {"include_muted": True, "limit": 1}),
     Row("unread_people", "unread_chats", {"chat_type": "people"}),
     Row("unread_groups_limit_1", "unread_chats", {"chat_type": "groups", "limit": 1}),
+    # spec 041 (changed on purpose): the overview with messages, by name and by number
+    Row("unread_per_chat", "unread_chats", {"per_chat": 3}),
+    Row(
+        "unread_per_chat_muted_limit_1",
+        "unread_chats",
+        {"per_chat": 3, "include_muted": True, "limit": 1},
+    ),
+    Row("unread_per_chat_named", "unread_chats", {"per_chat": 3, "chat": "Test"}),
+    Row(
+        "unread_per_chat_numbers",
+        "unread_chats",
+        {"per_chat": 3, "chats": [ANNA.chat_id, Y_PERSON.chat_id, Y_GROUP.chat_id]},
+    ),
+    Row("unread_per_chat_folder", "unread_chats", {"per_chat": 2, "folder": "All groups"}),
     # unanswered_chats (spec 019; changed on purpose by spec 019)
     Row("unanswered_default", "unanswered_chats"),
     Row("unanswered_limit_1", "unanswered_chats", {"limit": 1}),
@@ -760,6 +774,12 @@ ACCEPTED_RESIDUAL_R3: dict[tuple[str, str, str], str] = {
         "search_all_windows",
         "search_all_sender_windows",
         "search_all_folder_all_groups",
+        # changed on purpose by spec 041: the same forward and sender lines as read_messages
+        "unread_per_chat",
+        "unread_per_chat_muted_limit_1",
+        "unread_per_chat_named",
+        "unread_per_chat_numbers",
+        "unread_per_chat_folder",
     )
 }
 

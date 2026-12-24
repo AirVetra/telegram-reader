@@ -4,7 +4,9 @@ Telegram text (chat names) is cleaned here so it cannot imitate the header or a 
 """
 
 import datetime
+import re
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
@@ -12,6 +14,7 @@ from tg_reader import errors, readable
 from tg_reader import tags as tag_rules
 from tg_reader.analytics import Counts
 from tg_reader.attachments import count_words, count_words_for, size_words, type_word
+from tg_reader.links import link_lines
 from tg_reader.names import (
     BIDI,
     LINE_BREAKS,
@@ -55,6 +58,7 @@ from tg_reader.telegram.models import (
     CallResult,
     ChatInfo,
     ChatKind,
+    Content,
     MessageInfo,
     NotifyDefaults,
     PollVote,
@@ -68,6 +72,7 @@ FORWARDED_FROM = "forwarded from"
 INDENT = "  "
 MAX_TEXT = 2000
 MAX_ANSWER = 40_000
+_MAX_RICH_BLOCK = MAX_ANSWER - 1000  # room for the header and the lines around one block
 MAX_MESSAGE_ID = 2_147_483_647  # the widest number a closing line can name
 _MORE_RESERVE = 100  # room for the "More messages exist…" line
 _CLOSING_MARGIN = 30  # the mark may grow a little with the position
@@ -418,9 +423,17 @@ def _forward_line(text: str) -> str:
     return f"{line} {NO_NAME}" if line == FORWARDED_FROM else line
 
 
-def message_block(msg: MessageInfo, *, full_text: bool = False) -> str:
+def message_block(
+    msg: MessageInfo,
+    *,
+    full_text: bool = False,
+    cut_links: bool = False,
+    max_text: int = MAX_TEXT,
+) -> str:
     """One message (tech spec 2.6). The time is shown in the Mac's local time zone.
-    `full_text` (a pinned message, spec 037): the text is not cut at `MAX_TEXT`."""
+    `full_text` (a pinned message, spec 037): the text is not cut at `max_text`.
+    `cut_links` (a link search, spec 042): addresses that the cut took away are listed; it
+    counts from `MAX_TEXT`, so do not give it another `max_text`."""
     when = msg.date.astimezone().strftime("%Y-%m-%d %H:%M")
     sender = display_name(msg.sender_name) or NO_NAME
     if msg.sender_username:
@@ -434,8 +447,9 @@ def message_block(msg: MessageInfo, *, full_text: bool = False) -> str:
     if msg.forward:
         lines.append(_forward_line(msg.forward))
     text = clean_text(msg.text)
-    if not full_text and len(text) > MAX_TEXT:
-        text = text[:MAX_TEXT] + SHORTENED
+    cut = not full_text and len(text) > max_text
+    if cut:
+        text = text[:max_text] + SHORTENED
     label = (
         readable.event_label(msg.event)
         if msg.event is not None
@@ -452,8 +466,71 @@ def message_block(msg: MessageInfo, *, full_text: bool = False) -> str:
             lines.extend(INDENT + line for line in body.split("\n"))
     if msg.tags:  # only the tag search fills them (spec 024)
         lines.append(INDENT + "Tags: " + ", ".join(msg.tags))
+    lines.extend(_rich_notes(msg, empty=not text and not label, cut=cut))
+    lines.extend(link_lines(msg.links, cut=_cut_addresses(msg) if cut and cut_links else ()))
     lines.append(clean_name(msg.link) if msg.link else "no link")
-    return "\n".join(lines)
+    block = "\n".join(lines)
+    over = len(block) - _MAX_RICH_BLOCK
+    if over > 0 and full_text and msg.rich:
+        # A whole rich post can pass the answer limit: cut its text until the block fits.
+        keep = max(0, len(msg.text) - over - len(SHORTENED) - len(errors.RICH_PART_NOT_SHOWN))
+        shorter = replace(msg, text=msg.text[:keep] + SHORTENED, rich_incomplete=True)
+        return message_block(shorter, full_text=True)
+    return block
+
+
+def _part_of_longer(text: str, words: str) -> bool:
+    """True when `words` stand somewhere in `text` as part of a longer word or address."""
+    at = text.find(words)
+    while at >= 0:
+        before, after = text[max(0, at - 2) : at], text[at + len(words) :][:2]
+        if re.search(r"(\w|\w[.:@?#&=%+-]|/)\Z", before) or re.match(r"\w|/|[.:@?#&=%+-]\w", after):
+            return True
+        at = text.find(words, at + 1)
+    return False
+
+
+def _cut_addresses(msg: MessageInfo) -> set[tuple[str, str]]:
+    """(address, words) of the visible links that the cut at `MAX_TEXT` took away (spec 042),
+    decided by where each link ends. A rich post gives no positions: its links are found in
+    the order of the post, after the plain text, and a link whose place is not certain counts
+    as taken away: a needless line is the smaller error."""
+    whole = clean_text(msg.text)
+    cursor = 0 if msg.text == msg.plain else len(clean_text(msg.plain))
+    visible = Counter(clean_text(link.words) for link in msg.links if not link.hidden)
+    shown: set[tuple[str, str]] = set()
+    gone: set[tuple[str, str]] = set()
+    for link in msg.links:
+        if link.hidden:
+            continue
+        if link.end is not None:
+            end = len(clean_text(msg.text[: link.end]))
+        else:
+            words = clean_text(link.words)
+            at = whole.find(words, cursor)
+            unsure = whole.count(words) > visible[words] or _part_of_longer(whole, words)
+            if at < 0 or unsure:
+                end = MAX_TEXT + 1
+            else:
+                cursor = end = at + len(words)
+        (shown if end <= MAX_TEXT else gone).add((link.address, link.words))
+    return gone - shown
+
+
+def _rich_notes(msg: MessageInfo, *, empty: bool, cut: bool) -> list[str]:
+    """The reader's own lines about a rich post (spec 040, A2 and A3), in the first column."""
+    if not msg.rich:
+        return []
+    notes: list[str] = []
+    if msg.rich_rest_failed:
+        notes.append(errors.RICH_REST_FAILED)
+    elif msg.rich_part or cut:
+        notes.append(errors.RICH_NOT_WHOLE)
+    if empty:
+        notes.append(errors.RICH_NOTHING)
+    elif msg.rich_incomplete:
+        notes.append(errors.RICH_PART_NOT_SHOWN)
+    return notes
 
 
 def _answer_counted(
@@ -485,6 +562,33 @@ def _answer_counted(
         parts.append("")
         parts.append(tail)
     return Answer("\n".join(parts), shown)
+
+
+def _content_counted(
+    blocks: Sequence[str],
+    dates: Sequence[datetime.datetime],
+    more: bool,
+    closing: Callable[[int], str],
+    reserve: int,
+    tail: str | None = None,
+) -> Answer:
+    """`_answer_counted` for a search by type (spec 042, 2.6): a cut by the answer's size does
+    not end the part inside one second. The next part gets that second whole; when all of this
+    part is in that second, a line names it."""
+    answer = _answer_counted(blocks, more, closing, reserve, tail)
+    if answer.shown >= len(blocks):
+        return answer
+    second = dates[answer.shown].replace(microsecond=0)
+    if dates[answer.shown - 1].replace(microsecond=0) != second:
+        return answer
+    kept = sum(date.replace(microsecond=0) > second for date in dates)
+    if kept:
+        # `before` is exclusive to the second: start the next part with that second.
+        line = errors.more_results_before(moment_text(second + datetime.timedelta(seconds=1)))
+        return _answer_counted(blocks[:kept], True, lambda _: line, reserve, tail)
+    moment = moment_text(second)
+    line = f"{errors.not_shown(moment, False)}\n{errors.more_results_before(moment)}"
+    return _answer_counted(blocks, True, lambda _: line, reserve + len(line), tail)
 
 
 def read_messages_text(result: ReadResult) -> str:
@@ -535,7 +639,7 @@ def read_around_answer(result: AroundResult) -> Answer:
     window reaches the newest message, the messages newest first with " (this message)" at the
     end of the target's first line, then the start line when the window reaches the start.
     """
-    target = message_block(result.target)
+    target = message_block(result.target, full_text=result.target.rich)
     first, _, rest = target.partition("\n")
     target = f"{first} {errors.THIS_MESSAGE}" + (f"\n{rest}" if rest else "")
     blocks = [
@@ -627,6 +731,24 @@ def search_chat_text(result: SearchResult) -> str:
     return search_chat_answer(result).text
 
 
+def _second_notes(
+    not_looked_at: datetime.datetime | None,
+    not_shown_at: datetime.datetime | None,
+    higher_limit: bool,
+) -> str | None:
+    """Spec 042: the lines about a second of which something is left behind, else `None`."""
+    lines = []
+    if not_looked_at is not None:
+        lines.append(errors.not_looked_at(moment_text(not_looked_at)))
+    if not_shown_at is not None:
+        lines.append(errors.not_shown(moment_text(not_shown_at), higher_limit))
+    return "\n".join(lines) or None
+
+
+def _after_line(line: str | None, text: str) -> str:
+    return text if line is None else f"{line}\n{text}"
+
+
 def search_chat_answer(result: SearchResult) -> Answer:
     """The `search_chat` answer: header and blocks, or a no-match text without a header.
 
@@ -636,9 +758,21 @@ def search_chat_answer(result: SearchResult) -> Answer:
     """
     page = result.page
     messages = page.messages
+    cut_links = result.content == Content.LINKS  # spec 042
+    note = _second_notes(page.not_looked_at, page.not_shown_at, result.higher_limit)
     if not messages:
         if page.scanned_until is not None:
-            return Answer(errors.no_messages_found_in_time(moment_text(page.scanned_until)), 0)
+            text = errors.no_messages_found_in_time(moment_text(page.scanned_until))
+            return Answer(_after_line(note, text), 0)
+        if result.content is not None:  # spec 042: the text names the type
+            empty = errors.no_content(
+                result.content,
+                everywhere=False,
+                words=result.words,
+                limits=result.limited,
+                sender=result.has_sender,
+            )
+            return Answer(empty, 0)
         if result.words is None:
             if result.limited:
                 return Answer(errors.NO_MESSAGES_FROM_SENDER_WITH_LIMITS, 0)
@@ -650,34 +784,48 @@ def search_chat_answer(result: SearchResult) -> Answer:
     if result.groups is not None:
         last = scanned_until or messages[-1].date
         return _windows_answer(
-            result.groups, [m.date for m in messages], last if page.more else None
+            result.groups,
+            [m.date for m in messages],
+            last if page.more else None,
+            cut_links=cut_links,
+            note=note,
         )
 
     def closing(shown: int) -> str:
-        if shown < len(messages) or scanned_until is None:
+        if shown < len(messages):
             return errors.more_results_before(moment_text(messages[shown - 1].date))
-        return errors.more_results_before(moment_text(scanned_until))
+        moment = scanned_until or messages[-1].date
+        return _after_line(note, errors.more_results_before(moment_text(moment)))
 
-    return _answer_counted([message_block(msg) for msg in messages], page.more, closing)
+    blocks = [message_block(msg, cut_links=cut_links) for msg in messages]
+    reserve = _MORE_RESERVE + (0 if note is None else len(note) + 1)
+    if result.content is not None:
+        dates = [m.date for m in messages]
+        return _content_counted(blocks, dates, page.more, closing, reserve)
+    return _answer_counted(blocks, page.more, closing, reserve)
 
 
 def _in_line(chat: ChatInfo) -> str:
     return f"In: {chat_name(chat)} (chat {chat.chat_id})"
 
 
-def _result_block(item: Shown) -> str:
-    return f"{_in_line(item.readable.chat)}\n{message_block(item.message)}"
+def _result_block(item: Shown, cut_links: bool = False) -> str:
+    block = message_block(item.message, cut_links=cut_links)
+    return f"{_in_line(item.readable.chat)}\n{block}"
 
 
-def _found_block(msg: MessageInfo) -> str:
+def _found_block(msg: MessageInfo, cut_links: bool = False) -> str:
     """A result inside a group: its first line ends with " (found)" (functional 2.2)."""
-    first, _, rest = message_block(msg).partition("\n")
+    first, _, rest = message_block(msg, cut_links=cut_links).partition("\n")
     return f"{first} {errors.FOUND}" + (f"\n{rest}" if rest else "")
 
 
-def _group_blocks(group: Group) -> list[str]:
+def _group_blocks(group: Group, cut_links: bool = False) -> list[str]:
     return [
-        _found_block(msg) if msg.id in group.found else message_block(msg) for msg in group.messages
+        _found_block(msg, cut_links)
+        if msg.id in group.found
+        else message_block(msg, cut_links=cut_links)
+        for msg in group.messages
     ]
 
 
@@ -685,17 +833,23 @@ def _group_text(group: Group, blocks: Sequence[str]) -> str:
     return _in_line(group.chat) + "\n" + "\n\n".join(blocks)
 
 
-def _shortened_first_group(group: Group, room: int) -> str:
+def _shortened_first_group(group: Group, room: int, cut_links: bool = False) -> tuple[str, Group]:
     """Rule (b) of `read_around_answer` for several results (tech spec 2.4): every result kept;
     window messages added by their distance to the nearest result, the newer first at a tie,
-    until the first that does not fit."""
-    blocks = _group_blocks(group)
+    until the first that does not fit. When the results alone do not fit, only the newest ones
+    that do are kept (spec 042). Also gives the group with the kept results."""
+    blocks = _group_blocks(group, cut_links)
     results = [i for i, msg in enumerate(group.messages) if msg.id in group.found]
     kept = set(results)
 
     def size(indices: set[int]) -> int:
         return len(_group_text(group, [blocks[i] for i in sorted(indices)]))
 
+    if size(kept) > room:
+        while len(results) > 1 and size(set(results)) > room:
+            results.pop()
+        newest = replace(group, results=tuple(sorted(group.results)[: len(results)]))
+        return _group_text(group, [blocks[i] for i in results]), newest
     others = sorted(
         (i for i in range(len(blocks)) if i not in kept),
         key=lambda i: (min(abs(i - r) for r in results), -i),
@@ -704,7 +858,7 @@ def _shortened_first_group(group: Group, room: int) -> str:
         if size(kept | {index}) > room:
             break
         kept.add(index)
-    return _group_text(group, [blocks[i] for i in sorted(kept)])
+    return _group_text(group, [blocks[i] for i in sorted(kept)]), group
 
 
 def _windows_answer(
@@ -712,20 +866,26 @@ def _windows_answer(
     result_dates: Sequence[datetime.datetime],
     more_before: datetime.datetime | None,
     tail: str | None = None,
+    cut_links: bool = False,
+    note: str | None = None,
 ) -> Answer:
     """A search answer with windows (spec 029, tech spec 2.4): the header, then whole groups in
     order until the next would pass 40,000 characters; the first group alone is shortened when
-    it does not fit. `result_dates`: every result in the search's order. `more_before`: the
-    moment of today's closing line when every result is shown (`None`: no closing line then).
-    Otherwise the closing line names result *k - 1*, *k* being the first result not shown, one
-    second later when *k* falls in that same second. `Answer.shown` counts results.
+    it does not fit, down to its newest results. `result_dates`: every result in the search's
+    order. `more_before`: the moment of today's closing line when every result is shown
+    (`None`: no closing line then). Otherwise the closing line names result
+    *k - 1*, *k* being the first result not shown, one
+    second later when *k* falls in that same second; when the whole part is in that second, a
+    line names it and the next part goes on before it. `Answer.shown` counts results.
     """
-    closing_room = (
-        len(errors.more_results_before(moment_text(result_dates[0])))
-        if more_before is not None
-        else 0
-    )
-    reserve = (2 + closing_room) if more_before is not None else 0
+    reserve = 0
+    if more_before is not None or len(result_dates) > 1:  # the size can cut several results
+        reserve = 2 + len(errors.more_results_before(moment_text(result_dates[0])))
+    first_seconds = {date.replace(microsecond=0) for date in result_dates[:2]}
+    if len(result_dates) > 1 and len(first_seconds) == 1:  # room for `split` below
+        reserve += len(errors.not_shown(moment_text(result_dates[0]), False)) + 1
+    if note is not None:
+        reserve += len(note) + 1
     if tail is not None:
         reserve += 2 + len(tail)
     parts = [header()]
@@ -733,12 +893,12 @@ def _windows_answer(
     shown: list[Group] = []
     shortened = False
     for group in groups:
-        text = _group_text(group, _group_blocks(group))
+        text = _group_text(group, _group_blocks(group, cut_links))
         if size + 2 + len(text) + reserve > MAX_ANSWER:
             if shown:
                 break
             shortened_room = MAX_ANSWER - size - 2 - reserve - 2 - len(errors.SHORTENED_WINDOW)
-            text = _shortened_first_group(group, shortened_room)
+            text, group = _shortened_first_group(group, shortened_room, cut_links)
             shortened = True
         parts += ["", text]
         size += 2 + len(text)
@@ -748,16 +908,24 @@ def _windows_answer(
     positions = {p for group in shown for p in group.results}
     missing = [p for p in range(len(result_dates)) if p not in positions]
     closing: datetime.datetime | None = more_before
+    split: str | None = None  # the line about a second that the answer's size cut in two
     if missing:
         k = missing[0]
         closing = result_dates[k - 1]
         if result_dates[k].replace(microsecond=0) == closing.replace(microsecond=0):
-            # `before` is exclusive to the second: start the next part with that second.
-            closing = closing.replace(microsecond=0) + datetime.timedelta(seconds=1)
+            second = closing.replace(microsecond=0)
+            if result_dates[0].replace(microsecond=0) == second:
+                # All of this part is in that second: going back to it would repeat the part.
+                split = errors.not_shown(moment_text(second), False)
+            else:
+                # `before` is exclusive to the second: start the next part with that second.
+                closing = second + datetime.timedelta(seconds=1)
     if shortened:
         parts += ["", errors.SHORTENED_WINDOW]
     if closing is not None:
-        parts += ["", errors.more_results_before(moment_text(closing))]
+        line = errors.more_results_before(moment_text(closing))
+        # The note holds only when the next part starts where the search stopped.
+        parts += ["", _after_line(split if missing else note, line)]
     if tail is not None:
         parts += ["", tail]
     return Answer("\n".join(parts), len(positions))
@@ -781,6 +949,21 @@ def search_all_answer(result: SearchAllResult) -> Answer:
     if resume is None and result.more:
         raise ValueError("continue_before is missing")
     if not result.shown:
+        if result.content is not None:  # spec 042
+            if result.more and resume is not None and not result.not_searched:
+                text = errors.no_messages_found_in_time(moment_text(resume))
+                note = _second_notes(result.not_looked_at, None, False)
+                return Answer(_after_line(note, text), 0)
+            text = errors.no_content(
+                result.content,
+                everywhere=True,
+                words=result.words,
+                limits=result.limited,
+                sender=result.has_sender,
+            )
+            if result.not_searched:
+                text += "\n" + errors.not_searched(result.not_searched)
+            return Answer(text, 0)
         if result.words is None:  # a sender with no words (spec 014)
             text = (
                 errors.NO_MESSAGES_FROM_SENDER_IN_CHATS_WITH_LIMITS
@@ -801,6 +984,8 @@ def search_all_answer(result: SearchAllResult) -> Answer:
             return Answer(errors.no_messages_in_chats_contain_with_limits(result.words), 0)
         return Answer(errors.no_messages_in_chats_contain(result.words), 0)
     items = result.shown
+    cut_links = result.content == Content.LINKS  # spec 042
+    note = _second_notes(result.not_looked_at, result.not_shown_at, result.higher_limit)
     if result.groups is not None:
         last = resume if resume is not None else items[-1].message.date
         tail = errors.not_searched(result.not_searched) if result.not_searched else None
@@ -809,20 +994,24 @@ def search_all_answer(result: SearchAllResult) -> Answer:
             [item.message.date for item in items],
             last if result.more else None,
             tail,
+            cut_links,
+            note,
         )
 
     def closing(shown: int) -> str:
         if shown < len(items) or resume is None:
             return errors.more_results_before(moment_text(items[shown - 1].message.date))
-        return errors.more_results_before(moment_text(resume))
+        return _after_line(note, errors.more_results_before(moment_text(resume)))
 
-    if not result.not_searched:
-        return _answer_counted([_result_block(item) for item in items], result.more, closing)
-    tail = errors.not_searched(result.not_searched)
-    reserve = _MORE_RESERVE + 2 + len(tail)
-    return _answer_counted(
-        [_result_block(item) for item in items], result.more, closing, reserve, tail
-    )
+    reserve = _MORE_RESERVE + (0 if note is None else len(note) + 1)
+    blocks = [_result_block(item, cut_links) for item in items]
+    tail = errors.not_searched(result.not_searched) if result.not_searched else None
+    if tail is not None:
+        reserve += 2 + len(tail)
+    if result.content is not None:
+        dates = [item.message.date for item in items]
+        return _content_counted(blocks, dates, result.more, closing, reserve, tail)
+    return _answer_counted(blocks, result.more, closing, reserve, tail)
 
 
 def post_channel_line(chat: ChatInfo) -> str:
