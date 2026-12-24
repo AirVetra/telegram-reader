@@ -73,7 +73,8 @@ The reader runs on these systems:
 | Windows 10 and 11, from version 1.4.0 | Credential Manager | Windows 11 |
 | Linux desktop, from version 1.4.0 | Secret Service keyring (GNOME Keyring or KWallet) | Ubuntu 26.04 with GNOME Keyring |
 
-Not checked yet: Windows 10, KWallet, and the Claude desktop app on Windows and
+The Claude desktop app was checked on Windows 11 with version 1.5.0.
+Not checked yet: Windows 10, KWallet, and the Claude desktop app on
 Linux. A server without a desktop, Windows Subsystem for Linux (WSL) and a
 container are not supported. Without one of these secret stores, `login` refuses
 and stores nothing.
