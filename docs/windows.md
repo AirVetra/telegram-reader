@@ -1,6 +1,6 @@
 # Windows
 
-Windows is supported from version 1.4.0. It was checked on a real Windows 11 computer on 24 December 2026, with a real sign-in. Not checked there yet: Windows 10, the text of a Word file and the Claude desktop app. This page is for Windows 10 and 11, on the computer itself (see "Servers, WSL and containers" below). Run the commands in Windows Terminal with PowerShell.
+Windows is supported from version 1.4.0. It was checked on a real Windows 11 computer on 24 December 2026, with a real sign-in. The Claude desktop app (Store package) was checked there with version 1.5.0 on the same day. Not checked yet: Windows 10 and the text of a Word file. This page is for Windows 10 and 11, on the computer itself (see "Servers, WSL and containers" below). Run the commands in Windows Terminal with PowerShell.
 
 ## Install
 
@@ -56,7 +56,7 @@ Add one entry to `%APPDATA%\Claude\claude_desktop_config.json` (the app's Settin
 }
 ```
 
-The path of `uvx` is what `(Get-Command uvx).Source` prints. Then quit the app completely (also from the tray) and open it again. An app installed as a Store package may read its own copy of the file, under `%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Roaming\Claude\`; if the reader does not appear, add the entry there (not checked by us).
+The path of `uvx` is what `(Get-Command uvx).Source` prints. Then quit the app completely (also from the tray) and open it again. The app installed as a Store package read this same file in our check. If the reader does not appear, look for a second copy of the file under `%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Roaming\Claude\` and add the entry there (we did not need this).
 
 ## The call log
 
