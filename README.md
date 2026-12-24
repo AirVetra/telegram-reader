@@ -257,6 +257,19 @@ search by single words). The answer is then only the unread state of the matchin
 chats, at most 20. A chat with nothing unread shows "unread 0", muted chats are
 also shown, and the other inputs do not apply.
 
+### Unread count of a group with topics
+
+Telegram's counter for a whole group with topics can stay high when every topic is
+read. For such a group `unread_chats` also adds up the counts of the topics. When the
+two numbers differ, the line shows both, for example
+"unread in topics: 0 (Telegram's counter for the whole group: 203)".
+The topic counts can be too low in some groups, so check the group when the second
+number is large.
+
+One answer checks the topics of at most 10 groups and at most 200 topics of each
+group, and no new topic request starts later than 20 seconds after the first. The
+other groups show Telegram's counter, with the reason why the topics were not counted.
+
 ### What did I miss
 
 With `per_chat` (1 to 10), `unread_chats` also shows the newest unread messages of
@@ -268,6 +281,22 @@ asks for. Message text is cut at 500 characters here; `read_messages` shows up t
 When chats are left over, the last lines name the `chats` to ask for next. Muted
 chats appear only when they hold a mention, unless you set `include_muted`. A group
 with topics gets one line that points to `list_topics`. Nothing is marked as read.
+
+### Comments under a channel post
+
+`read_replies` on a channel post returns its comments: one flat list, newest first,
+20 by default and at most 100 in one call. A comment that answers another comment has
+the line "reply to comment" with its number. For older comments, set `before_message`
+to the number in the last line of the answer.
+
+A post with at least one comment has a "comments:" line with the count wherever the
+reader shows it. Deleted comments are not shown, so the count can differ from the list.
+
+Telegram keeps these comments in a separate discussion group. You do not have to be a
+member of it, and the reader never joins it. When that group is excluded or has an
+excluded topic, the comments are not shown. The same applies to a group you belong to
+that is not opened in your lists. In the first minute after you join such a group, the
+count can still appear.
 
 ### Searching for links, files and photos
 

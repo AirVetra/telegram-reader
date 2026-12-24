@@ -199,8 +199,11 @@ def test_on_windows_a_writer_that_waits_behind_a_busy_one_loses_no_line(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Slow file operations, as on a Windows runner: one writer takes the lock again at once,
-    so the other one waits far longer than one operation."""
+    so the other one waits far longer than one operation. The wait is longer than the real
+    2 s (tested below): a busy macOS runner stretches the sleeps, and one writer then holds
+    the lock for more than 2 s in total."""
     windows(monkeypatch)
+    monkeypatch.setattr(call_log, "SLOW_LOCK_WAIT_SECONDS", 30.0)
     real = os.write
 
     def slow(fd: int, data: bytes) -> int:

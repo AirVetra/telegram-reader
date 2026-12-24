@@ -131,7 +131,8 @@ async def test_a_forum_with_an_excluded_topic_keeps_the_count_note_and_reads_not
     fake.topics[forum.chat_id] = {3: FakeTopic(f"{CANARY} topic")}
     _, text = await ask(fake, tmp_path, excluded="topic: -7 3\n", per_chat=3)
     assert in_lines(text) == [
-        "In: Garden Club Test (chat -7), supergroup, unread 4, mentions 0  "
+        "In: Garden Club Test (chat -7), supergroup, unread in topics: 0 "
+        "(Telegram's counter for the whole group: 4), mentions 0  "
         f"{errors.TOPIC_COUNT_NOTE}"
     ]
     assert CANARY not in text

@@ -8,8 +8,8 @@ type: the chat choice and the matching are the overview's own, and the messages 
 import datetime
 import functools
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from tg_reader import errors, secrets_store
@@ -23,6 +23,7 @@ from tg_reader.formatting import (
     message_block,
     unread_chats_answer,
 )
+from tg_reader.forum_unread import ForumUnread, forum_unread, unread_text
 from tg_reader.service import (
     ChatListCache,
     ClientFactory,
@@ -122,6 +123,7 @@ class CatchupResult:
     wait_stop: str | None = None
     per_chat: int = 1
     start: datetime.datetime | None = None
+    forums: Mapping[int, ForumUnread] = field(default_factory=dict)  # spec 039
 
 
 def validate_catchup(
@@ -192,6 +194,11 @@ async def unread_messages(
             entries, left, gone, wait_stop = await _read_chats(
                 ctx, waiter, selected, count, query.start, clock
             )
+            # Spec 039. After a long wait nothing more is asked.
+            listed = tuple(entry.chat for entry in entries)
+            forums = await forum_unread(
+                ctx, waiter, listed, stopped=wait_stop is not None, clock=clock
+            )
         except SessionEnded as exc:
             secrets_store.clear_session()
             raise SignInInvalid("SignInInvalid") from exc
@@ -205,6 +212,7 @@ async def unread_messages(
         wait_stop=wait_stop,
         per_chat=count,
         start=query.start,
+        forums=forums,
     )
 
 
@@ -305,14 +313,14 @@ async def _read_chats(
 # --- The answer (functional 2.3, 2.4) ---------------------------------------------------------
 
 
-def _head(entry: CatchupEntry, defaults: NotifyDefaults) -> str:
+def _head(entry: CatchupEntry, defaults: NotifyDefaults, forum: ForumUnread | None) -> str:
     chat = entry.chat
     state = chat.unread
     count = 0 if state is None else state.count
     mentions = 0 if state is None else state.mentions
     line = (
         f"In: {chat_name(chat)} (chat {chat.chat_id}), {chat.kind}, "
-        f"unread {count}, mentions {mentions}"
+        f"{unread_text(count, forum)}, mentions {mentions}"
     )
     if is_muted(chat, defaults):
         line += ", muted"
@@ -323,9 +331,14 @@ def _head(entry: CatchupEntry, defaults: NotifyDefaults) -> str:
     return line
 
 
-def _entry_text(entry: CatchupEntry, defaults: NotifyDefaults, shown: int | None = None) -> str:
+def _entry_text(
+    entry: CatchupEntry,
+    defaults: NotifyDefaults,
+    forum: ForumUnread | None,
+    shown: int | None = None,
+) -> str:
     """One chat's part; `shown` cuts the messages at a whole block (the answer cap)."""
-    head = _head(entry, defaults)
+    head = _head(entry, defaults, forum)
     if entry.line is not None:
         return f"{head}\n{entry.line}"
     messages = entry.messages[:shown]
@@ -369,14 +382,16 @@ def unread_messages_answer(result: CatchupResult) -> Answer:
     size = len(parts[0])
     shown = shown_messages = 0
     for entry in result.entries:
-        text = _entry_text(entry, result.defaults)
+        text = _entry_text(entry, result.defaults, result.forums.get(entry.chat.chat_id))
         messages = len(entry.messages)
         if size + 2 + len(text) + reserve > MAX_ANSWER:
             if shown:
                 break
             while messages > 1 and size + 2 + len(text) + reserve > MAX_ANSWER:
                 messages -= 1
-                text = _entry_text(entry, result.defaults, shown=messages)
+                text = _entry_text(
+                    entry, result.defaults, result.forums.get(entry.chat.chat_id), shown=messages
+                )
         parts.append(text)
         size += 2 + len(text)
         shown += 1

@@ -27,9 +27,11 @@ from tg_reader.errors import (
     ApiKeysRejected,
     CodeExpired,
     CodeWrong,
+    CommentsRefused,
     ContentRefused,
     FloodWait,
     NextPartExpired,
+    NoCommentSection,
     Offline,
     PaidSearchRefused,
     PasswordWrong,
@@ -58,6 +60,7 @@ from tg_reader.telegram.models import (
     CallResult,
     ChatInfo,
     ChatKind,
+    CommentsPage,
     CommonChatsPage,
     Content,
     ContentPage,
@@ -113,6 +116,7 @@ _CONTENT_PAGE = 100  # messages one search by type asks for (spec 042)
 _CONTENT_REFUSALS = (errors.InputFilterInvalidError, errors.SearchQueryEmptyError)
 # Messages a read of a forum group with excluded topics looks at (spec 018; spec 010's cap).
 _READ_SCAN_CAP = 3000
+_COMMENTS_PAGE = 100  # comments one request may give (spec 043)
 _GENERAL = 1  # the General topic of a forum group
 _MESSAGE_LIMIT = 2**31 - 1  # the read asks from message + 1, a signed 32-bit number
 # Answers to a General topic request that make the reader use the whole chat instead (spec 018).
@@ -269,6 +273,13 @@ class TelegramPort(Protocol):
         the replies in the thread of that message (spec 017). Never marks anything as read;
         raises `SessionEnded` if the sign-in was ended.
         """
+        ...
+
+    async def comments_page(
+        self, chat: Readable, *, post: int, group: int, before: int | None, limit: int
+    ) -> CommentsPage:
+        """One page of the comments of a channel post (spec 043), newest first. Only messages of
+        `group` are kept. Raises `NoCommentSection` or `CommentsRefused`."""
         ...
 
     async def attachment_facts(self, chat: Readable, *, message: int) -> AttachmentFacts | None:
@@ -1121,6 +1132,56 @@ class TelethonReader:
             except errors.UnauthorizedError as exc:
                 raise SessionEnded("SessionEnded") from exc
         return AfterChunk(tuple(kept), len(kept) < limit)
+
+    async def comments_page(
+        self, chat: Readable, *, post: int, group: int, before: int | None, limit: int
+    ) -> CommentsPage:
+        peer = self._peers.get(chat.chat.chat_id)
+        if peer is None:
+            raise TgError("ChatNotFound")
+        # One more than asked tells whether an older comment exists; Telegram gives at most 100.
+        asked = min(limit + 1, _COMMENTS_PAGE)
+        request = functions.messages.GetRepliesRequest(
+            peer=peer,
+            msg_id=post,
+            offset_id=before or 0,
+            offset_date=None,
+            add_offset=0,
+            limit=asked,
+            max_id=0,
+            min_id=0,
+            hash=0,
+        )
+        async with _translating():
+            try:
+                response = await self._client(request)
+            except errors.UnauthorizedError as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except errors.MsgIdInvalidError as exc:
+                raise NoCommentSection("NoCommentSection") from exc
+            except (errors.ChannelPrivateError, errors.ChannelInvalidError) as exc:
+                raise CommentsRefused("CommentsRefused") from exc
+        entities = {
+            utils.get_peer_id(x): x
+            for x in (*getattr(response, "users", ()), *getattr(response, "chats", ()))
+        }
+        raw = list(getattr(response, "messages", ()))
+        kept: list[MessageInfo] = []
+        for msg in raw:
+            if isinstance(msg, types.MessageEmpty):
+                continue
+            # Another chat (the group of the channel was changed) is dropped (AC-20).
+            if utils.get_peer_id(msg.peer_id) != group:
+                _log.warning("dropped a message of another chat")
+                continue
+            _finish_init(self._client, msg, entities)
+            info = _message_info(msg, None)
+            other = getattr(msg.reply_to, "reply_to_peer_id", None)
+            if other is not None and utils.get_peer_id(other) != group:
+                info = dataclasses.replace(info, reply_to=None)  # a number of another chat
+            kept.append(info)
+        page = _comments_page_of(response, raw, kept, asked=asked, limit=limit, before=before)
+        return dataclasses.replace(page, member=_is_member(entities.get(group)))
 
     async def attachment_facts(self, chat: Readable, *, message: int) -> AttachmentFacts | None:
         peer = self._peers.get(chat.chat.chat_id)
@@ -2110,6 +2171,54 @@ def _is_forum(entity: object) -> bool:
     return isinstance(entity, types.Channel) and entity.megagroup is True and entity.forum is True
 
 
+def _comment_facts(msg: Any) -> tuple[int | None, int | None]:
+    """The comment count and the discussion group of a channel post with comments turned on
+    (spec 043), else `(None, None)`. The names of the last commenters are never read."""
+    replies: Any = getattr(msg, "replies", None)
+    if replies is None or getattr(msg, "post", None) is not True or replies.comments is not True:
+        return None, None
+    count, channel = _real_int(replies.replies), _real_int(replies.channel_id)
+    if count is None or channel is None:
+        return None, None
+    return count, utils.get_peer_id(types.PeerChannel(channel))
+
+
+def _is_member(entity: object) -> bool | None:
+    """Is the owner in this group (spec 043)? `None` when there is no readable entity, or only
+    a `min` one: `left` is not a field a client may use from it."""
+    if not isinstance(entity, types.Channel) or entity.min is True:
+        return None
+    return entity.left is not True
+
+
+def _comments_page_of(
+    response: Any,
+    raw: list[Any],
+    kept: list[MessageInfo],
+    *,
+    asked: int,
+    limit: int,
+    before: int | None,
+) -> CommentsPage:
+    """The page of spec 043 and whether an older comment may exist: more than `limit` came
+    back, or a full page of the largest size did (the count can be too low), or the count of
+    the thread says so (Telegram may give fewer than asked; the count can include deleted
+    comments, and one empty last page follows then). The next part starts before the oldest
+    comment kept, or before the oldest message Telegram gave when none was kept; a paging
+    number that would not go down ends the paging."""
+    next_before: int | None
+    count = _real_int(getattr(response, "count", None))
+    offset = _real_int(getattr(response, "offset_id_offset", None)) or 0
+    more = len(raw) > limit or len(raw) == asked == _COMMENTS_PAGE
+    if count is not None:
+        more = more or offset + len(raw) < count
+    kept = kept[:limit]
+    next_before = kept[-1].id if kept else min((msg.id for msg in raw), default=None)
+    if not more or next_before is None or (before is not None and next_before >= before):
+        return CommentsPage(tuple(kept), False)
+    return CommentsPage(tuple(kept), True, next_before)
+
+
 def _reply_top(msg: Any) -> int | None:
     top = getattr(msg.reply_to, "reply_to_top_id", None)
     if isinstance(top, bool) or not isinstance(top, int):
@@ -2611,9 +2720,12 @@ def _with_rich(info: MessageInfo, msg: Any) -> MessageInfo:
 def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
     name, username = _sender(msg)
     event = _event_info(msg)
+    count, group = _comment_facts(msg)
     info = MessageInfo(
         id=msg.id,
         date=msg.date,
+        comments=count,
+        comments_group=group,
         sender_name=name,
         sender_username=username,
         text=msg.message or "",

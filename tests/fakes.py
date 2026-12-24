@@ -18,6 +18,7 @@ from tg_reader.telegram.models import (
     CallInfo,
     ChatInfo,
     ChatKind,
+    CommentsPage,
     CommonChatsPage,
     Content,
     ContentPage,
@@ -164,6 +165,13 @@ class FakeTelegram:
         # a channel answers from the discussion group's messages (the comments), as Telegram
         # does: another chat, which the service must never ask for.
         self.discussions: dict[int, int] = {}
+        # Spec 043: the comments of one post by (channel number, post number), newest first.
+        self.comments: dict[tuple[int, int], list[MessageInfo]] = {}
+        # What the answer's group entity says of the owner's membership, by group number; an
+        # unscripted group: a member when it is in `dialogs`. `None`: the entity is missing.
+        self.group_member: dict[int, bool | None] = {}
+        # A scripted page by (channel number, post number, paging number), for the odd ones.
+        self.comment_pages: dict[tuple[int, int, int | None], CommentsPage] = {}
         # Global-search pages by the cursor that asks for them (None = the first page).
         # An unscripted cursor gets an empty, exhausted page.
         self.global_pages: dict[SearchCursor | None, GlobalPage] = {}
@@ -362,6 +370,28 @@ class FakeTelegram:
             if m.id > after and (thread is None or _in_thread(m, thread))
         ][:limit]
         return AfterChunk(tuple(found), len(found) < limit)
+
+    async def comments_page(
+        self, chat: Readable, *, post: int, group: int, before: int | None, limit: int
+    ) -> CommentsPage:
+        self._record("comments_page", chat.chat.chat_id, post, group, before, limit)
+        scripted = self.comment_pages.get((chat.chat.chat_id, post, before))
+        if scripted is not None:
+            return scripted
+        found = [
+            m
+            for m in self.comments.get((chat.chat.chat_id, post), [])
+            if before is None or m.id < before
+        ]
+        asked = min(limit + 1, 100)
+        page = found[:asked]
+        more = len(page) > limit or len(page) == asked == 100
+        joined = any(c.chat_id == group for c in self.dialogs)
+        answer = CommentsPage(tuple(page[:limit]), more)
+        # `replace` keeps the fake usable before the field exists (the failing run).
+        if "member" in {f.name for f in dataclasses.fields(CommentsPage)}:
+            answer = dataclasses.replace(answer, member=self.group_member.get(group, joined))
+        return answer
 
     async def attachment_facts(self, chat: Readable, *, message: int) -> AttachmentFacts | None:
         self._record("attachment_facts", chat.chat.chat_id, message)

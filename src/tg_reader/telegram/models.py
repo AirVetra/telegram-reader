@@ -258,6 +258,26 @@ class MessageInfo:
     plain: str = ""
     rich_lines: tuple[RichLine, ...] = ()
     rich_refs: tuple[RichRef, ...] = ()
+    # Spec 043: the comment count of a channel post and the number of its discussion group.
+    # Printed only when `comments_shown`, which the hidden-group check alone sets (closed by
+    # default: a path that skips the check shows nothing).
+    comments: int | None = None
+    comments_group: int | None = None
+    comments_shown: bool = False
+
+
+@dataclass(frozen=True)
+class CommentsPage:
+    """One page of the comments of a post (spec 043), newest first. `more`: an older
+    comment may exist, and `next_before` is the paging number that asks for the next part
+    (the oldest message Telegram gave, also a dropped one)."""
+
+    messages: tuple[MessageInfo, ...]
+    more: bool
+    next_before: int | None = None
+    # Whether the owner is a member of the discussion group, as the answer's group entity says;
+    # `None` when the answer holds no entity for it.
+    member: bool | None = None
 
 
 @dataclass(frozen=True)

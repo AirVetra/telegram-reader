@@ -15,7 +15,7 @@ import math
 import re
 import time
 import unicodedata
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -48,10 +48,12 @@ from tg_reader.errors import (
     ApiKeysRejected,
     ChannelPoll,
     ChatNotFound,
+    CommentsHidden,
     FoldersUnreadable,
     InvalidInput,
     LongWait,
     MessageNotFound,
+    NoCommentSection,
     NoSuchTopic,
     NotAPoll,
     NotAReply,
@@ -72,6 +74,7 @@ from tg_reader.errors import (
     TopicExcluded,
     TopicNameNotUnique,
 )
+from tg_reader.forum_unread import ForumUnread, forum_unread
 from tg_reader.links import chat_target, compose
 from tg_reader.names import SAVED_MESSAGES, display_name, fold_variants, folds
 from tg_reader.secrets_store import Credentials
@@ -832,20 +835,33 @@ def _hide_in_links(
     return replace(message, text=text, links=links, rich_lines=(), rich_refs=())
 
 
+def _comments_hidden(access: Access, by_number: dict[int, ChatInfo], group: int) -> bool:
+    """True when the discussion group of a post is excluded, closed, holds an excluded topic
+    or could not be checked (spec 043). A group not among the owner's chats is checked by its
+    number and by the excluded folders; the gate closes the owner's chats only."""
+    chat = ChatInfo(group, ChatKind.SUPERGROUP, "", None, False)
+    return _chat_hidden(access, by_number, (chat,)) or bool(access.listed_topics(group))
+
+
 def hide_excluded_names(
     access: Access,
     by_number: dict[int, ChatInfo],
     chat_id: int,
     messages: Iterable[MessageInfo],
 ) -> tuple[MessageInfo, ...]:
-    """Replace the names of excluded chats in forward lines (spec 005, tech spec 2.4), and
-    apply the hidden-chat rule to links and rich posts (spec 040).
+    """Replace the names of excluded chats in forward lines (spec 005, tech spec 2.4), apply
+    the hidden-chat rule to links and rich posts (spec 040), and let the comment count of a
+    post show only when its discussion group is not hidden (spec 043).
 
     `chat_id` is the chat the messages belong to: a sender equal to it is never hidden.
     A message with nothing to hide is returned as the same object.
     """
 
     def one(message: MessageInfo) -> MessageInfo:
+        if message.comments_group is not None and not _comments_hidden(
+            access, by_number, message.comments_group
+        ):
+            message = replace(message, comments_shown=True)
         if message.links or message.rich_lines:
             message = _hide_in_links(access, by_number, message)
         source = message.forward_source
@@ -1348,6 +1364,9 @@ class RepliesResult:
     replies: tuple[MessageInfo, ...]
     more: bool
     window_end: int | None
+    comments: bool = False  # spec 043: the replies are the comments under a channel post
+    note: str | None = None  # spec 043: the whole answer, when there are no comments to show
+    next_before: int | None = None  # spec 043: where the next part of the comments starts
 
 
 def validate_replies(limit: int | float) -> int:
@@ -1405,6 +1424,8 @@ async def read_replies(
             raise MessageNotFound("MessageNotFound")
         if not readable.allows(found[0]):
             raise TopicExcluded("TopicExcluded")
+        if target_chat.kind is ChatKind.CHANNEL:  # spec 043: the comments under the post
+            return await _comments(ctx, waiter, chat, readable, found[0], shown, before_message)
         stop_at = before_message
         if stop_at is not None:
             if not message < stop_at <= MAX_MESSAGE_NUMBER:
@@ -1465,6 +1486,82 @@ async def read_replies(
         )
         target, *kept = await label_topics(ctx, waiter, target_chat, (target, *kept))
     return RepliesResult(target, tuple(kept), len(replies) > shown, window_end)
+
+
+async def _comments(
+    ctx: Context,
+    waiter: FloodWaiter,
+    chat: str | int,
+    readable: Readable,
+    post: MessageInfo,
+    shown: int,
+    before_message: int | None,
+) -> RepliesResult:
+    """The comments under `post` of a channel (spec 043). The group is the one the post names;
+    a group the chat list says is hidden ends the call before any request for comments, and only
+    the post request has been made then. A group the list does not hold is checked again after
+    that request, unless the answer says the owner is outside it. When the answer says the
+    owner is a member, the group is checked as one of the owner's chats (the review gate); when
+    it says neither, the chat list is read once. So a group joined a moment ago is not read as
+    "not joined". A paging number is used as given: Telegram limits the thread to the post.
+    """
+    if before_message is not None and not 1 <= before_message <= MAX_MESSAGE_NUMBER:
+        raise NotAReply("NotAReply")
+
+    def empty(note: str) -> RepliesResult:
+        return RepliesResult(post, (), False, None, comments=True, note=note)
+
+    group = post.comments_group
+    if group is None:
+        return empty(errors.NO_COMMENT_SECTION)
+    by_number = {c.chat_id: c for c in ctx.chats}
+    if _comments_hidden(ctx.access, by_number, group):
+        raise CommentsHidden("CommentsHidden")
+    if post.comments == 0:
+        return empty(errors.NO_COMMENTS)
+    try:
+        page = await _reader_call(
+            chat,
+            waiter,
+            functools.partial(
+                ctx.client.comments_page,
+                readable,
+                post=post.id,
+                group=group,
+                before=before_message,
+                limit=shown,
+            ),
+        )
+    except NoCommentSection:
+        return empty(errors.NO_COMMENT_SECTION)
+    if group not in by_number and page.member is not False:  # nothing is shown before this
+        gate = ctx.access.gate
+        if page.member is None:
+            ctx = await refresh_context(ctx)
+            by_number = {c.chat_id: c for c in ctx.chats}
+        elif gate is not None:  # a member: one of the owner's chats, without a list read
+            account = replace(gate, account_ids=gate.account_ids | {group})
+            ctx = replace(ctx, access=ctx.access.with_gate(account))
+        if _comments_hidden(ctx.access, by_number, group):
+            raise CommentsHidden("CommentsHidden")
+    if not page.messages and not page.more:
+        return empty(errors.NO_COMMENTS if before_message is None else errors.NO_OLDER_COMMENTS)
+    (header,) = hide_excluded_names(ctx.access, by_number, readable.chat.chat_id, (post,))
+    base = post.link
+    comments = []
+    for message in hide_excluded_names(ctx.access, by_number, group, page.messages):
+        # A direct comment answers the copy of the post: no reply line (spec 043, tech 2.4).
+        nested = message.reply_top is not None and message.reply_to != message.reply_top
+        comments.append(
+            replace(
+                message,
+                reply_to=message.reply_to if nested else None,
+                link=None if base is None else f"{base}?comment={message.id}",
+            )
+        )
+    return RepliesResult(
+        header, tuple(comments), page.more, None, comments=True, next_before=page.next_before
+    )
 
 
 @dataclass(frozen=True)
@@ -2508,6 +2605,8 @@ class UnreadResult:
     muted_left_out: int = 0
     # Spec 018: chats with an excluded topic; their line gets `errors.TOPIC_COUNT_NOTE`.
     topic_notes: frozenset[int] = frozenset()
+    # Spec 039: by chat number, the topic counters of the listed forum groups.
+    forums: Mapping[int, ForumUnread] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2519,6 +2618,7 @@ class UnreadChatResult:
     more: int
     defaults: NotifyDefaults
     topic_notes: frozenset[int] = frozenset()
+    forums: Mapping[int, ForumUnread] = field(default_factory=dict)  # spec 039
 
 
 def validate_unread(
@@ -2651,11 +2751,13 @@ async def unread_chats(
     include_muted: bool = False,
     folder: str | None = None,
     chat: str | int | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> UnreadResult | UnreadChatResult:
     """The owner's chats with unread messages, newest last message first (tech spec 2.5).
 
     Excluded chats are removed first, by number and folder, so they are neither listed nor
-    counted in `more`. Nothing here creates a `Readable` or sends a message request.
+    counted in `more`. Nothing here sends a message request; a listed forum group gets the
+    topic list request of spec 039.
     With a `folder` (spec 029) only that folder's chats (the rule of spec 024, its own settings
     included) are listed and counted, before the muted split. With `chat` (spec 033) the
     answer is the unread state of the named chats only; the other inputs do not apply.
@@ -2671,7 +2773,8 @@ async def unread_chats(
         read_folders=folder is not None and chat is None,
     ) as ctx:
         if chat is not None:
-            return await _named_unread(ctx, waiter, chat)
+            named = await _named_unread(ctx, waiter, chat)
+            return replace(named, forums=await forum_unread(ctx, waiter, named.chats, clock=clock))
         # The folder after the list checks; without `read_folders`, `ctx.rules` is empty, so
         # the members are computed only when a folder is given (spec 029).
         rule = None if folder is None else _pick_folder(ctx, folder)
@@ -2680,29 +2783,31 @@ async def unread_chats(
         defaults = await waiter.call(ctx.client.notify_defaults)
         pool = ctx.access.filter(ctx.chats)
         topic_notes = frozenset(c.chat_id for c in pool if ctx.access.excluded_topics(c))
-    members = (
-        None
-        if rule is None
-        else frozenset(c.chat_id for c in _folder_members(rule, pool, defaults))
-    )
-    eligible = [
-        chat
-        for chat in pool
-        if _is_unread(chat, query) and (members is None or chat.chat_id in members)
-    ]
-    muted_left_out = 0
-    if not query.include_muted:
-        # Split after the access filter, so an excluded muted chat is in no number.
-        shown = [chat for chat in eligible if not is_muted(chat, defaults)]
-        muted_left_out = len(eligible) - len(shown)
-        eligible = shown
-    eligible.sort(key=_overview_order)
-    chats = tuple(eligible[: query.limit])
+        members = (
+            None
+            if rule is None
+            else frozenset(c.chat_id for c in _folder_members(rule, pool, defaults))
+        )
+        eligible = [
+            chat
+            for chat in pool
+            if _is_unread(chat, query) and (members is None or chat.chat_id in members)
+        ]
+        muted_left_out = 0
+        if not query.include_muted:
+            # Split after the access filter, so an excluded muted chat is in no number.
+            shown = [chat for chat in eligible if not is_muted(chat, defaults)]
+            muted_left_out = len(eligible) - len(shown)
+            eligible = shown
+        eligible.sort(key=_overview_order)
+        chats = tuple(eligible[: query.limit])
+        # Spec 039, still inside the connection: only the chats of the answer are asked.
+        forums = await forum_unread(ctx, waiter, chats, clock=clock)
     limited = (
         chat_type is not None or since_hours is not None or since is not None or folder is not None
     )
     return UnreadResult(
-        chats, len(eligible) - len(chats), limited, defaults, muted_left_out, topic_notes
+        chats, len(eligible) - len(chats), limited, defaults, muted_left_out, topic_notes, forums
     )
 
 
