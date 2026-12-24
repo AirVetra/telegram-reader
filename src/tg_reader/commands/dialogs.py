@@ -140,8 +140,11 @@ async def _list(
     except SignInInvalid:
         print(errors.SIGN_IN_INVALID)
         return None
-    except KeychainSaveFailed:
-        print(errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT)
+    except KeychainSaveFailed as exc:
+        if type(exc) is not KeychainSaveFailed:  # Windows: lost keys, a copy left, unchecked
+            print(message_for(exc))
+        else:
+            print(errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT)
         return None
     finally:
         with contextlib.suppress(TgError):  # must not hide the real outcome
@@ -155,7 +158,11 @@ def run(
     exclusion_path: Path | None = None,
     owner_mode: Callable[[], bool] | None = None,
 ) -> int:
-    creds = secrets_store.load()
+    try:
+        creds = secrets_store.load()
+    except secrets_store.STORE_ERRORS as exc:
+        print(message_for(exc))
+        return EXIT_FAILED
     if creds is None or creds.session is None:  # keys only = not signed in; no client, no network
         print(errors.NOT_SIGNED_IN)
         return EXIT_FAILED

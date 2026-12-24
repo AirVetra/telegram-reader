@@ -1,11 +1,11 @@
 """Service of `unanswered_chats` (spec 019, tech spec 2.3, 4.1)."""
 
 import datetime
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from conftest import tzset
 from fakes import FakeTelegram, unread_chat
 
 from tg_reader import errors, formatting, secrets_store, service
@@ -21,10 +21,10 @@ NOW = datetime.datetime(2026, 12, 18, 12, 0, tzinfo=datetime.UTC)
 @pytest.fixture(autouse=True)
 def utc_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("TZ", "UTC")
-    time.tzset()
+    tzset()
     yield
     monkeypatch.undo()
-    time.tzset()
+    tzset()
 
 
 def ago(**kw: float) -> datetime.datetime:
@@ -162,7 +162,7 @@ async def test_period_and_waiting_limit_together_use_the_same_date() -> None:
 
 async def test_naive_since_is_the_local_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "Asia/Tokyo")
-    time.tzset()
+    tzset()
     # 20:00 in Tokyo is 11:00 UTC.
     chats = [person(1, last=ago(minutes=30)), person(2, last=ago(hours=1, minutes=30))]
     assert ids(await run_with(chats, since="2026-12-18 20:00")) == [1]

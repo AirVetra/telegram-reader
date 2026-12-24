@@ -13,6 +13,7 @@ from telethon.tl import functions, types
 from telethon.tl.custom import Forward
 from telethon.tl.custom import Message as CustomMessage
 
+from tg_reader import platforms
 from tg_reader.access import Access, FolderRule, Readable, parse
 from tg_reader.errors import (
     ApiKeysRejected,
@@ -85,7 +86,7 @@ def test_connect_client_settings() -> None:
     client = reader._client  # type: ignore[attr-defined]
     assert client.flood_sleep_threshold == 0
     assert client._connection_retries == 1
-    assert client._init_request.device_model == "Mac"
+    assert client._init_request.device_model == platforms.device_model()
 
 
 @pytest.mark.parametrize(
@@ -1350,7 +1351,7 @@ def _slice(messages: list[object], *, next_rate: int | None = 42) -> types.messa
 
 async def _global(
     client: MagicMock, **kw: object
-) -> tuple[object, types.messages.SearchGlobalRequest]:
+) -> tuple[object, functions.messages.SearchGlobalRequest]:
     args: dict[str, object] = {
         "chat_type": None,
         "min_date": None,
@@ -1613,7 +1614,7 @@ def _posts_slice(
 
 async def _posts(
     response: object, *, cursor: PostsCursor | None = None
-) -> tuple[PostsPage, types.channels.SearchPostsRequest]:
+) -> tuple[PostsPage, functions.channels.SearchPostsRequest]:
     client = _global_client(response)
     page = await TelethonReader(client).search_posts_page("ai", cursor=cursor, limit=100)
     assert client.side_effect.await_count == 1  # exactly one request per page

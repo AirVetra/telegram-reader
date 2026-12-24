@@ -5,16 +5,17 @@
 
 `telegram-reader` is a private, read-only Telegram MCP server for using your own
 Telegram account with Claude Code, the Claude desktop app, and Cowork tasks that
-run on your Mac. It reads chat metadata and messages through Telegram's API; it
-never sends, edits, deletes, forwards, or marks messages as read. This is an
-unofficial client: it is not made by Telegram and is not affiliated with Telegram.
+run on your computer. It runs on macOS, Windows and Linux desktops. It reads
+chat metadata and messages through Telegram's API; it never sends, edits,
+deletes, forwards, or marks messages as read. This is an unofficial client: it
+is not made by Telegram and is not affiliated with Telegram.
 
 ## Privacy
 
 You control an exclusion list. Excluded chats and people are omitted from results,
-including forwarded sender names. The server keeps credentials in the operating
-system keychain and never writes message text or attachment content to disk.
-The call log and the list files hold chat numbers, on your Mac only. Each
+including forwarded sender names. The server keeps credentials in the secret store
+of the operating system and never writes message text or attachment content to disk.
+The call log and the list files hold chat numbers, on your computer only. Each
 request is read-only; unread state is not changed.
 
 This project is intended for one local user and one Telegram account. Treat your
@@ -64,8 +65,25 @@ Before you use the reader:
 
 ## Install and sign in
 
-The reader runs on macOS only today: the sign-in is stored in the macOS
-Keychain. Install [uv](https://docs.astral.sh/uv/) and Python 3.13 or newer (the
+The reader runs on these systems:
+
+| System | Where the sign-in is stored | Checked with a real sign-in on |
+|---|---|---|
+| macOS | Keychain | macOS |
+| Windows 10 and 11, from version 1.4.0 | Credential Manager | Windows 11 |
+| Linux desktop, from version 1.4.0 | Secret Service keyring (GNOME Keyring or KWallet) | Ubuntu 26.04 with GNOME Keyring |
+
+Not checked yet: Windows 10, KWallet, and the Claude desktop app on Windows and
+Linux. A server without a desktop, Windows Subsystem for Linux (WSL) and a
+container are not supported. Without one of these secret stores, `login` refuses
+and stores nothing.
+
+The commands in this file are for macOS. For the other systems, read
+[Windows](https://github.com/AirVetra/telegram-reader/blob/main/docs/windows.md) or
+[Linux](https://github.com/AirVetra/telegram-reader/blob/main/docs/linux.md):
+they have the commands, the folders and the Claude Code deny rules for that system.
+
+To run the reader from a copy of the source code, install [uv](https://docs.astral.sh/uv/) and Python 3.13 or newer (the
 repository pins 3.15 for uv, and uv can install it for you), then run:
 
 ```sh
@@ -100,7 +118,7 @@ Install the published package:
 uvx telegram-reader login
 ```
 
-Run that in your own terminal. It asks for your API ID and API hash, shows a QR code you scan in the Telegram app on your phone, and stores the sign-in in the macOS Keychain. The sign-in is for your own account only.
+Run that in your own terminal. It asks for your API ID and API hash, shows a QR code you scan in the Telegram app on your phone, and stores the sign-in in the secret store of your system (the Keychain on macOS). The sign-in is for your own account only.
 
 Then connect Claude Code:
 
@@ -198,18 +216,19 @@ for the app: there is no second login.
 A Cowork task that runs on your computer can use the reader: it starts the same
 server from the app's entry and gets the same tools and answers. A task that
 runs in the cloud cannot, because the reader is a local program with no network
-address and a cloud task cannot start a program on your Mac. Never connect the
+address and a cloud task cannot start a program on your computer. Never connect the
 lists folder to Cowork.
 
 ## Tools
 
-The server exposes twenty-three read-only tools:
+The server exposes twenty-four read-only tools:
 
 - `find_chats`, `read_messages`, `read_around`, `read_replies`
 - `search_chat`, `search_all_chats`, `search_public_posts`
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
+- `message_reactions`: who reacted to one message, with which reaction and when
 - `folder_digest`: the latest messages of every chat of one Telegram folder
 - `status`: call it first when another tool fails. It reports whether a sign-in
   is stored, whether the lists were found, and the server version, and says what
@@ -236,6 +255,28 @@ you are in, or a part of a chat name, matched like `find_chats` (without the
 search by single words). The answer is then only the unread state of the matching
 chats, at most 20. A chat with nothing unread shows "unread 0", muted chats are
 also shown, and the other inputs do not apply.
+
+### Pinned messages
+
+`read_messages` has an optional `pinned_only` input. The answer is then only the
+pinned messages of the chat, newest first, with their full text. It works with a
+period and, in a group with topics, with one topic. The dates are the dates when
+the messages were written: Telegram does not say when a message was pinned. One
+call looks at no more than 500 pinned messages.
+
+### Unread messages by topic
+
+In a group with topics, `list_topics` shows the unread messages and the unread
+mentions of each topic. With `unread_only`, it lists only the topics that have
+them. The reader checks at most 1,000 topics of one group, and it shows no counts
+for a public group that you have not joined.
+
+### Who reacted to a message
+
+`message_reactions` lists the people who reacted to one message, at most 500, with
+the reaction and the time. In channels, and in some large groups, Telegram gives
+only the numbers, and the answer says so. Excluded people are counted and never
+named. The people who reacted get no sign that their reaction was read.
 
 ### Folder digest
 

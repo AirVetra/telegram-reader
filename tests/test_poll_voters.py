@@ -383,7 +383,7 @@ async def test_call_log_holds_no_name_or_option(tmp_path: Path) -> None:
 
 
 def tree(root: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
 async def test_the_only_file_created_is_the_call_log(tmp_path: Path) -> None:

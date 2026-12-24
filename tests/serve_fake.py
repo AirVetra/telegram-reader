@@ -10,7 +10,6 @@ from typing import Any
 
 import keyring
 import keyring.backend
-import keyring.backends.macOS
 from fakes import FakeTelegram, unread_chat
 
 
@@ -86,9 +85,9 @@ class _ReportTelegram(FakeTelegram):
 def main() -> None:
     backend = _MemoryKeyring()
     keyring.set_keyring(backend)
-    assert not isinstance(keyring.get_keyring(), keyring.backends.macOS.Keyring)
-
     from tg_reader import secrets_store
+
+    assert not isinstance(keyring.get_keyring(), secrets_store.REAL_BACKENDS)
     from tg_reader.commands.serve import configure_logging
     from tg_reader.errors import FloodWait, TgError
     from tg_reader.server import build_server
@@ -1118,6 +1117,25 @@ def main() -> None:
         fake.dialogs = [friends, *senders]
         fake.activity[friends.chat_id] = sorted(items, key=lambda i: -i.id)
 
+    # Spec 038 (additive, default off): the scene of `message_reactions`, group "Friends".
+    if os.environ.get("TG_FAKE_REACTIONS_SCENE") == "1":
+        from tg_reader.telegram.models import ReactionCountFacts, ReactionEntry, ReactionFacts
+
+        friends = ChatInfo(-1001000000001, ChatKind.GROUP, "Friends", None, False)
+        thumb = ReactionCountFacts("e:\U0001f44d", 2, True)
+        fake.dialogs = [friends]
+        fake.reactions[(friends.chat_id, 12)] = ReactionFacts((thumb,))
+        fake.reactions[(friends.chat_id, 13)] = ReactionFacts()
+        anna = ChatInfo(1, ChatKind.PERSON, "Anna Test", "anna_test", False)
+        when = datetime.datetime(2026, 12, 24, 10, 15).astimezone()
+        fake.reactions[(friends.chat_id, 14)] = ReactionFacts(
+            (ReactionCountFacts("e:\U0001f44d", 1),), can_see_list=True
+        )
+        fake.reaction_lists[(friends.chat_id, 14)] = [
+            ReactionEntry(anna, anna.name, "e:\U0001f44d", anna.username, when)
+        ]
+        fake.dialogs.append(anna)
+
     # Spec 029: the scene of `search_windows_world.py` (windows around search results and the
     # folder filter); message 49 of "Trip Group Test" is by "Boris Test", so a temporary list
     # that excludes him shows "a hidden sender". The clock stands still (no search budget end).
@@ -1273,6 +1291,7 @@ def main() -> None:
                 "list_topics",
                 "people_counts",
                 "read_period", "poll_voters",
+                "message_reactions",  # spec 038
                 "waiting_chats",  # spec 028
                 "unanswered_mentions",  # spec 031
                 "folder_digest",  # spec 034

@@ -21,8 +21,6 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
-import keyring.errors
-
 from tg_reader import (
     access,
     analytics,
@@ -111,6 +109,7 @@ CHAT_LIST_TTL_SECONDS = 60.0
 MAX_FIND_RESULTS = 20
 MAX_FALLBACK = 10  # chats the word fallback of find chats lists (spec 033)
 MAX_READ_LIMIT = 100
+MAX_PINNED_PAGES = 5  # pages of 100 pinned messages one call looks at (spec 037)
 MAX_SEARCH_LIMIT = 50
 MAX_SCANNED = 3000  # messages one filtered search looks at
 MAX_ALL_SEARCH_LIMIT = 50
@@ -483,8 +482,8 @@ def reject_stored_keys() -> str:
     """
     try:
         secrets_store.delete()
-    except keyring.errors.KeyringError:
-        return errors.KEYCHAIN_SAVE_FAILED
+    except secrets_store.STORE_ERRORS as exc:
+        return errors.message_for(exc)
     return errors.API_KEYS_STORED_REJECTED
 
 
@@ -677,6 +676,14 @@ class ReadResult:
 
     page: MessagePage
     period: bool
+    # Spec 037: an answer of pinned messages; `before` and `topic` say whether those inputs
+    # were given (they change the empty-answer text).
+    pinned: bool = False
+    before: bool = False
+    topic: bool = False
+    # A pinned answer of a group with an excluded topic: pins without topic information are
+    # not in it, and the answer says so.
+    unlabelled_left_out: bool = False
 
 
 def parse_period(
@@ -684,7 +691,7 @@ def parse_period(
 ) -> datetime.datetime | None:
     """The start of the period as an aware datetime, or `None`. Raises `InvalidInput`.
 
-    `since` is ISO 8601 (a date or a date-time); without an offset it is the Mac's local time.
+    `since` is ISO 8601 (a date or a date-time); without an offset it is the computer's local time.
     """
     if since_hours is not None and since is not None:
         raise InvalidInput(errors.BOTH_PERIOD_ARGUMENTS)
@@ -694,17 +701,17 @@ def parse_period(
         return None
     try:
         return datetime.datetime.fromisoformat(since.strip()).astimezone()
-    except (ValueError, OverflowError) as exc:  # OverflowError: year 9999 east of UTC
+    except (ValueError, OverflowError, OSError) as exc:  # year 9999; before 1970 on Windows
         raise InvalidInput(errors.bad_since(since)) from exc
 
 
 def parse_moment(text: str) -> datetime.datetime:
-    """A date or date-time (ISO 8601) as an aware datetime; no offset means the Mac's local
+    """A date or date-time (ISO 8601) as an aware datetime; no offset means the computer's local
     time and a date alone means local midnight. Raises `InvalidInput` with the "before" text.
     """
     try:
         return datetime.datetime.fromisoformat(text.strip()).astimezone()
-    except (ValueError, OverflowError) as exc:
+    except (ValueError, OverflowError, OSError) as exc:
         raise InvalidInput(errors.BAD_BEFORE) from exc
 
 
@@ -886,6 +893,7 @@ async def read_messages(
     cache: ChatListCache | None = None,
     note: ChatNote | None = None,
     topic: str | int | None = None,
+    pinned_only: bool = False,
 ) -> ReadResult:
     """Newest messages of one chat that is not excluded (functional spec 2.3).
 
@@ -902,26 +910,87 @@ async def read_messages(
         topic_arg: dict[str, int] = {}
         if topic is not None:
             topic_arg["topic"] = await resolve_topic(ctx, waiter, readable, topic)
-        try:
-            page = await waiter.call(
-                lambda: ctx.client.read_messages(
-                    readable,
-                    limit=min(limit, MAX_READ_LIMIT),
-                    before=before_message,
-                    since=start,
-                    **topic_arg,
-                )
+        if pinned_only:
+            page = await _pinned_messages(
+                ctx,
+                waiter,
+                chat,
+                readable,
+                min(limit, MAX_READ_LIMIT),
+                before_message,
+                start,
+                topic_arg.get("topic"),
             )
-        except SessionEnded as exc:
-            secrets_store.clear_session()
-            raise SignInInvalid("SignInInvalid") from exc
-        except TgError as exc:
-            if type(exc) is TgError and exc.error_name == "ChatNotFound":
-                raise ChatNotFound(str(chat).strip()) from exc
-            raise
+        else:
+            try:
+                page = await waiter.call(
+                    lambda: ctx.client.read_messages(
+                        readable,
+                        limit=min(limit, MAX_READ_LIMIT),
+                        before=before_message,
+                        since=start,
+                        **topic_arg,
+                    )
+                )
+            except SessionEnded as exc:
+                secrets_store.clear_session()
+                raise SignInInvalid("SignInInvalid") from exc
+            except TgError as exc:
+                if type(exc) is TgError and exc.error_name == "ChatNotFound":
+                    raise ChatNotFound(str(chat).strip()) from exc
+                raise
         page = _hidden_page(ctx, target.chat_id, page)
         page = replace(page, messages=await label_topics(ctx, waiter, target, page.messages))
-    return ReadResult(page, start is not None)
+    return ReadResult(
+        page,
+        start is not None,
+        pinned=pinned_only,
+        before=before_message is not None,
+        topic=topic is not None,
+        unlabelled_left_out=pinned_only and bool(readable.skip_topics),
+    )
+
+
+async def _pinned_messages(
+    ctx: Context,
+    waiter: FloodWaiter,
+    chat: str | int,
+    readable: Readable,
+    limit: int,
+    before_message: int | None,
+    start: datetime.datetime | None,
+    topic: int | None,
+) -> MessagePage:
+    """Up to `limit` pinned messages, newest first (spec 037): one `waiter.call` per page of
+    the pinned search, at most `MAX_PINNED_PAGES`. The topic is chosen here.
+
+    A group with an excluded topic drops every pin without topic information: it would count
+    as General, and Telegram may have left the topic off a pin of the excluded one."""
+    found: list[MessageInfo] = []
+    offset_id = before_message or 0
+    for _ in range(MAX_PINNED_PAGES):
+        page = await _reader_call(
+            chat,
+            waiter,
+            functools.partial(ctx.client.pinned_page, readable, offset_id=offset_id),
+        )
+        for message in page.messages:
+            if start is not None and message.date < start:
+                return MessagePage(tuple(found), False)
+            if topic is not None and topic_of(readable.chat, message) != topic:
+                continue
+            if not readable.allows(message):  # never a pin of an excluded topic
+                continue
+            if readable.skip_topics and message.topic_id is None:
+                continue
+            if len(found) == limit:
+                return MessagePage(tuple(found), True)
+            found.append(message)
+        if page.next_offset_id is None:
+            return MessagePage(tuple(found), False)
+        offset_id = page.next_offset_id
+    # The cap stopped the loop: the next part starts at the oldest message looked at.
+    return MessagePage(tuple(found), True, scanned_to=offset_id)
 
 
 @dataclass(frozen=True)
@@ -2628,10 +2697,16 @@ MAX_TOPIC_PAGES = 10  # pages of 100 topics one call reads (1,000 topics)
 
 @dataclass(frozen=True)
 class TopicsResult:
-    """`topics`: at most `limit`, newest last message first. `more`: live topics not shown."""
+    """`topics`: at most `limit`, newest last message first. `more`: live topics not shown.
+    Spec 037: `unread_only` (only topics with unread messages or mentions, or unknown counts);
+    `capped`: the group has more topics than one call checks; `not_joined`: `unread_only` in a
+    group the owner is not in, so nothing was asked."""
 
     topics: tuple[TopicInfo, ...]
     more: int
+    unread_only: bool = False
+    capped: bool = False
+    not_joined: bool = False
 
 
 def validate_topics_limit(limit: int | float) -> int:
@@ -2667,6 +2742,7 @@ async def list_topics(
     exclusion_path: Path | None = None,
     cache: ChatListCache | None = None,
     note: ChatNote | None = None,
+    unread_only: bool = False,
 ) -> TopicsResult:
     """The live topics of one forum group that is not excluded, newest last message first."""
     count = validate_topics_limit(limit)
@@ -2678,6 +2754,8 @@ async def list_topics(
         readable = ctx.access.check(target)
         if not readable.chat.forum:
             raise NoTopics("NoTopics")
+        if unread_only and not readable.chat.joined:
+            return TopicsResult((), 0, unread_only=True, not_joined=True)
         found: list[TopicInfo] = []
         cursor: TopicsCursor | None = None
         for _ in range(MAX_TOPIC_PAGES):
@@ -2690,9 +2768,15 @@ async def list_topics(
             cursor = page.next
             if cursor is None:
                 break
+    if not readable.chat.joined:  # no counts of the owner's in a group they are not in
+        found = [replace(topic, unread=0, mentions=0) for topic in found]
     topics = sorted(_open_topics(readable, found), key=_topics_order)
+    if unread_only:  # after the excluded topics, so they are in no number
+        topics = [t for t in topics if t.unread is None or t.unread > 0 or t.mentions]
     shown = tuple(topics[:count])
-    return TopicsResult(shown, len(topics) - len(shown))
+    # A full last page still gives a cursor, so only the total says that topics were not checked.
+    capped = cursor is not None and page.total > MAX_TOPIC_PAGES * 100
+    return TopicsResult(shown, len(topics) - len(shown), unread_only=unread_only, capped=capped)
 
 
 # --- One topic of a forum group (spec 018, tech spec 2.6 "Topic input") --------
@@ -3298,7 +3382,7 @@ def validate_rows(rows: int | float) -> int:
 def _date_argument(text: str) -> datetime.datetime:
     try:
         return datetime.datetime.fromisoformat(text.strip()).astimezone()
-    except (ValueError, OverflowError) as exc:
+    except (ValueError, OverflowError, OSError) as exc:
         raise InvalidInput(errors.bad_since(text)) from exc
 
 
@@ -3757,6 +3841,7 @@ _EXTRACT_NOTICES: tuple[tuple[type[Exception], str], ...] = (
     (attachment_extract.PasswordProtected, errors.PASSWORD),
     (attachment_extract.Damaged, errors.COULD_NOT_READ),
     (attachment_extract.TooBigOpened, errors.TOO_BIG_OPENED),
+    (attachment_extract.NoLimits, errors.NOT_OPENED_NO_LIMITS),
 )
 
 
@@ -3876,6 +3961,7 @@ async def attachment_text(
                 attachment_extract.PasswordProtected,
                 attachment_extract.Damaged,
                 attachment_extract.TooBigOpened,
+                attachment_extract.NoLimits,
             ) as exc:
                 notice = _extract_notice(verdict.kind, exc)
                 outcomes[number] = AttachmentItem(facts.message, notice=notice)

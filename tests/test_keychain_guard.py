@@ -17,7 +17,12 @@ import sys
 from pathlib import Path
 
 import keyring
+import keyring.backend
+import keyring.backends.kwallet
+import keyring.backends.libsecret
 import keyring.backends.macOS
+import keyring.backends.SecretService
+import keyring.backends.Windows
 import pytest
 from conftest import SESSION_BACKEND, MemoryKeyring
 from telethon.crypto import AuthKey
@@ -91,6 +96,34 @@ def test_the_real_backend_is_refused_in_a_test_for_every_operation(operation: ob
     assert real.calls == []
 
 
+# Spec 036 H1: the same guard for the real stores of every system.
+@pytest.mark.parametrize(
+    "store",
+    [
+        keyring.backends.macOS.Keyring,
+        keyring.backends.Windows.WinVaultKeyring,
+        keyring.backends.SecretService.Keyring,
+        keyring.backends.libsecret.Keyring,
+        keyring.backends.kwallet.DBusKeyring,
+    ],
+)
+def test_every_real_store_is_refused_in_a_test_even_when_accepted(
+    monkeypatch: pytest.MonkeyPatch, store: type[keyring.backend.KeyringBackend]
+) -> None:
+    calls: list[str] = []
+
+    class Recording(store):  # type: ignore[valid-type, misc]
+        def get_password(self, service: str, username: str) -> str | None:
+            calls.append("get")
+            return None
+
+    monkeypatch.setattr(secrets_store, "ALLOWED_BACKENDS", (Recording,))
+    keyring.set_keyring(Recording())
+    with pytest.raises(secrets_store.UnsafeKeyringBackend):
+        secrets_store.load()
+    assert calls == []
+
+
 def test_every_test_helper_that_stores_a_sign_in_forbids_the_real_keychain() -> None:
     """A script that imports a helper outside pytest must be a test process too."""
     helpers = [
@@ -155,6 +188,7 @@ class Recording(keyring.backends.macOS.Keyring):
 keyring.set_keyring(Recording())
 case, api_id, api_hash, session = json.loads(sys.argv[1])
 from tg_reader import secrets_store
+secrets_store.ALLOWED_BACKENDS = (Recording,)  # also where the Keychain is not accepted
 before = {"pytest": "pytest" in sys.modules, "test_mode": secrets_store.in_test_process()}
 if case == "helper":
     sys.path.insert(0, sys.argv[2])

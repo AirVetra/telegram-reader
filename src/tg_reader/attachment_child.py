@@ -3,25 +3,27 @@
 A file from outside is opened in a separate short-lived process, so that a file made to
 overload the Mac costs one process that is killed at the deadline. The child cannot write a file
 (`RLIMIT_FSIZE = 0`), leaves no core file and gets an empty environment and no standard error.
+On Windows the child limits itself with a job object instead (spec 036, `windows_job`).
 
 Entry: `python -I -B -m tg_reader.attachment_child`. Standard input holds one header line
 (`<kind> <start>`) and then the file bytes; standard output gets one line of JSON:
 `{"ok": true, "total": N, "pages": N or null, "text": "..."}` (the part of the text from
 `start`, at most one window) or `{"ok": false, "why": "no_text" | "password" | "damaged" |
-"too_big"}`. The parent side is `run_in_child`.
+"too_big" | "no_limits"}`. The parent side is `run_in_child`.
 """
 
 import asyncio
 import contextlib
 import json
 import logging
-import resource
+import os
 import sys
 from typing import cast
 
-from tg_reader import attachment_extract, attachments
+from tg_reader import attachment_extract, attachments, platforms, windows_job
 
 CPU_SECONDS = 35
+MEMORY_BYTES = 1024 * 1024 * 1024  # the job limit on Windows
 MAX_ANSWER = 1024 * 1024  # bytes of the answer line the parent accepts
 BAD_END = "attachment reader ended without an answer"
 
@@ -38,6 +40,7 @@ _RAISE: dict[str, type[Exception]] = {
     "password": attachment_extract.PasswordProtected,
     "damaged": attachment_extract.Damaged,
     "too_big": attachment_extract.TooBigOpened,
+    "no_limits": attachment_extract.NoLimits,  # Windows: written by `main`, before any read
 }
 
 
@@ -45,10 +48,18 @@ _RAISE: dict[str, type[Exception]] = {
 
 
 def set_limits() -> None:
-    """Limits of the child: CPU time, no file written, no core file."""
-    resource.setrlimit(resource.RLIMIT_CPU, (CPU_SECONDS, CPU_SECONDS))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    """Limits of the child. Unix: CPU time, no file written, no core file. Windows: CPU time,
+    memory and no second process (`windows_job`); `NoLimits` if they cannot be set."""
+    if platforms.system() == "windows":
+        windows_job.limit_self(
+            windows_job.kernel32(), cpu_seconds=CPU_SECONDS, memory_bytes=MEMORY_BYTES
+        )
+    elif sys.platform != "win32":
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CPU, (CPU_SECONDS, CPU_SECONDS))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
 def _answer(kind: str, data: bytes, start: int) -> dict[str, object]:
@@ -67,7 +78,12 @@ def _answer(kind: str, data: bytes, start: int) -> dict[str, object]:
 
 
 def main() -> None:
-    set_limits()
+    try:
+        set_limits()
+    except windows_job.NoLimits:  # before the first read: the file is not opened
+        sys.stdout.write(json.dumps({"ok": False, "why": "no_limits"}) + "\n")
+        sys.stdout.flush()
+        return
     header = sys.stdin.buffer.readline().decode("ascii", "replace").split()
     data = sys.stdin.buffer.read()
     try:
@@ -85,6 +101,13 @@ def main() -> None:
 
 def _argv() -> list[str]:
     return [sys.executable, "-I", "-B", "-m", "tg_reader.attachment_child"]
+
+
+def _environment() -> dict[str, str]:
+    """Nothing of ours. Windows needs `SYSTEMROOT` to start a program."""
+    if platforms.system() == "windows":
+        return {"SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows")}
+    return {}
 
 
 def _parse(line: bytes) -> attachment_extract.Extracted:
@@ -127,18 +150,19 @@ async def run_in_child(
     """The text of a PDF, DOCX, XLSX or PPTX, read in a child process within `remaining` seconds.
 
     `Extracted.text` is the part from `start` (at most one window) and `total` the length of
-    the whole text. The four failures of a file come as their exceptions from
-    `attachment_extract`; a child that ends without a valid answer is `Damaged`, with one fixed
-    warning. On a deadline the child is killed and awaited, and `TimeoutError` is raised (the
-    service shows the time notice); on a cancel it is killed too. A failure to start the
-    process (`OSError`) is not caught: it is not the file's fault.
+    the whole text. The four failures of a file, and `NoLimits` when the child could not limit
+    itself, come as their exceptions from `attachment_extract`; a child that ends without a
+    valid answer is `Damaged`, with one fixed warning. On a deadline the child is killed and
+    awaited, and `TimeoutError` is raised (the service shows the time notice); on a cancel it
+    is killed too. A failure to start the process (`OSError`) is not caught: it is not the
+    file's fault.
     """
     proc = await asyncio.create_subprocess_exec(
         *_argv(),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
-        env={},
+        env=_environment(),
         limit=MAX_ANSWER,
     )
     assert proc.stdin is not None and proc.stdout is not None  # noqa: S101 - PIPE was asked

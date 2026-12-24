@@ -1,4 +1,4 @@
-"""The local call log: one line per tool call, in a private folder on this Mac.
+"""The local call log: one line per tool call, in a private folder of the user.
 
 Standard library and the package's own error classes. A line holds the time, the tool name, the
 chat number, a count and the outcome; never message text or a name (technical spec 2.2). The
@@ -10,7 +10,6 @@ import contextlib
 import contextvars
 import datetime
 import errno
-import fcntl
 import logging
 import os
 import re
@@ -22,7 +21,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from tg_reader import errors
+from tg_reader import errors, platforms
 from tg_reader.secrets_store import NotARealSignIn, UnsafeKeyringBackend
 
 LOG_NAME = "calls.log"
@@ -33,6 +32,10 @@ CLEAN_UP_EVERY = datetime.timedelta(hours=24)
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 LOCK_WAIT_SECONDS = 0.2
 LOCK_STEP_SECONDS = 0.01
+# Where the file operations under the lock can be slow (seen on Windows and Linux), a writer
+# that waits can miss every short gap of one that writes again at once: its line was lost
+# after 0.2 s. macOS keeps 0.2 s (spec 020).
+SLOW_LOCK_WAIT_SECONDS = 2.0
 
 # One line of the log (technical spec 2.2). The log command and the clean-up use it too.
 LINE_PATTERN = re.compile(
@@ -48,8 +51,8 @@ _log = logging.getLogger(__name__)
 
 
 def default_folder() -> Path:
-    """The macOS place for per-user logs. Nothing moves it."""
-    return Path.home() / "Library" / "Logs" / "tg-reader"
+    """The system's place for per-user logs (`platforms.log_folder`)."""
+    return platforms.log_folder()
 
 
 def state(folder: Path) -> Literal["ok", "not writable"]:
@@ -63,6 +66,23 @@ def state(folder: Path) -> Literal["ok", "not writable"]:
         return "ok" if os.access(path, os.W_OK) else "not writable"
     place = folder if os.path.lexists(folder) else folder.parent
     return "ok" if os.access(place, os.W_OK | os.X_OK) else "not writable"
+
+
+def _replace(tmp: Path, path: Path) -> None:
+    """`os.replace`, tried again on Windows while another process has the log open."""
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if platforms.system() != "windows" or time.monotonic() >= deadline:
+                raise
+            time.sleep(LOCK_STEP_SECONDS)
+
+
+def _lock_wait() -> float:
+    return LOCK_WAIT_SECONDS if platforms.system() == "macos" else SLOW_LOCK_WAIT_SECONDS
 
 
 def _local_now() -> datetime.datetime:
@@ -118,6 +138,7 @@ REFUSED: frozenset[type[BaseException]] = frozenset(
         errors.AnonymousPoll,
         errors.NoVotesYet,
         errors.NotVoted,
+        errors.ReactionsNotMember,
     }
 )
 ERROR: frozenset[type[BaseException]] = frozenset(
@@ -138,6 +159,9 @@ ERROR: frozenset[type[BaseException]] = frozenset(
         errors.OpenedListProblem,
         errors.RecordProblem,
         errors.ApiKeysRejected,
+        errors.NoSafeStore,
+        errors.StoreLocked,
+        errors.StoreUnreadable,
         UnsafeKeyringBackend,  # a TgError of secrets_store: a reader problem, so an error
     }
 )
@@ -152,6 +176,9 @@ NOT_ON_SERVER: frozenset[type[BaseException]] = frozenset(
         errors.CodeExpired,
         errors.PasswordWrong,
         errors.KeychainSaveFailed,
+        errors.SignInLost,
+        errors.SignInCopyLeft,
+        errors.SignInUnchecked,
         errors.QrExpired,
         errors.QrTimeout,
         NotARealSignIn,  # only a save refuses with it, and the server never saves
@@ -248,8 +275,16 @@ class CallLog:
                     size = 0
                 due = self._now() - self._last_clean_up >= CLEAN_UP_EVERY
                 if due or size + len(data) > self._max_bytes:
-                    self._clean_up_locked(len(data))
-                fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                    try:
+                        self._clean_up_locked(len(data))
+                    except PermissionError:
+                        if platforms.system() != "windows":
+                            raise
+                        # Another program has the log open, so it cannot be replaced. The line
+                        # is still added; a log that is read-only fails at the open below.
+                        _log.warning("Call log not cleaned up: %s", errno.errorcode[errno.EACCES])
+                flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                fd = platforms.open_file(path, flags, 0o600)
                 try:
                     os.write(fd, data)
                 finally:
@@ -276,9 +311,7 @@ class CallLog:
             name = errno.errorcode.get(exc.errno or 0, NO_ERRNO_NAME)
         _log.warning("Call log not writable: %s", name)
         with contextlib.suppress(OSError):  # the warning is already written
-            fd = os.open(
-                self._folder / FAILED_NAME, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600
-            )
+            fd = platforms.open_file(self._folder / FAILED_NAME, os.O_WRONLY | os.O_CREAT, 0o600)
             os.close(fd)
 
     def _drop_failed_flag(self) -> None:
@@ -294,7 +327,7 @@ class CallLog:
             # `os.replace` would make a file the owner made read-only writable again (2.6).
             raise PermissionError(errno.EACCES, "the call log is read-only")
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = platforms.open_file(path, os.O_RDONLY)
         except FileNotFoundError:
             return
         with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
@@ -312,31 +345,34 @@ class CallLog:
             first += 1
         tmp = self._folder / TMP_NAME
         tmp.unlink(missing_ok=True)  # left by a crash
-        tmp_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        tmp_fd = platforms.open_file(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             os.write(tmp_fd, b"".join(kept[first:]))
             os.fsync(tmp_fd)
         finally:
             os.close(tmp_fd)
-        os.replace(tmp, path)
+        _replace(tmp, path)
         path.chmod(0o600)
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
         self._prepare_folder()
-        lock_fd = os.open(self._folder / LOCK_NAME, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock_fd = platforms.open_file(self._folder / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             self._lock(lock_fd)
-            yield
+            try:
+                yield
+            finally:
+                platforms.unlock(lock_fd)
         finally:
-            os.close(lock_fd)  # closing the descriptor releases the lock
+            os.close(lock_fd)
 
     def lines(self, days: int) -> LogLines:
         """The lines of the last `days` days (not older than now() minus `days`), and the count of
         lines that do not match the grammar. Reads without the lock; a missing file is empty."""
         limit = self._now() - datetime.timedelta(days=days)
         try:
-            fd = os.open(self._folder / LOG_NAME, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = platforms.open_file(self._folder / LOG_NAME, os.O_RDONLY)
         except FileNotFoundError:
             return LogLines((), 0)
         with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
@@ -361,12 +397,8 @@ class CallLog:
 
     @staticmethod
     def _lock(fd: int) -> None:
-        deadline = time.monotonic() + LOCK_WAIT_SECONDS
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("the call log lock is busy") from None
-                time.sleep(LOCK_STEP_SECONDS)
+        deadline = time.monotonic() + _lock_wait()
+        while not platforms.try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("the call log lock is busy")
+            time.sleep(LOCK_STEP_SECONDS)

@@ -15,19 +15,19 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 
-import keyring.errors
-
-from tg_reader import errors, secrets_store
+from tg_reader import errors, platforms, secrets_store
 from tg_reader.commands.stored_keys import remove_rejected_stored_keys
 from tg_reader.errors import (
     ApiKeysRejected,
     CodeExpired,
     CodeWrong,
-    KeychainSaveFailed,
     NotInTerminal,
     PasswordWrong,
     QrExpired,
     QrTimeout,
+    SignInCopyLeft,
+    SignInLost,
+    SignInUnchecked,
     StoredSessionDamaged,
     TgError,
     message_for,
@@ -144,18 +144,38 @@ async def _flow(term: Terminal, factory: ClientFactory, state: _State) -> None:
         # The session was ended elsewhere or is damaged: keep the keys, drop only the session.
         try:
             kept = secrets_store.clear_session()
-        except (KeychainSaveFailed, keyring.errors.KeyringError):
-            print(errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT)
+        except secrets_store.STORE_ERRORS as exc:
+            print(_clear_failed(exc, damaged))
             raise _Stopped from None
         print(errors.STORED_SIGN_IN_DAMAGED if damaged else errors.SIGN_IN_INVALID)
         keys = kept or stored.without_session()
     await _sign_in(term, factory, state, keys)
 
 
+def _clear_failed(exc: TgError, damaged: bool) -> str:
+    """The text when the old session could not be removed from the store. Only a session that
+    ended on Telegram may be called signed out."""
+    own = isinstance(exc, SignInCopyLeft | SignInUnchecked) or (
+        isinstance(exc, SignInLost) and damaged
+    )
+    if own:
+        return f"{message_for(exc)} {errors.END_IN_DEVICES}" if damaged else message_for(exc)
+    if isinstance(exc, SignInLost):
+        return errors.SIGN_IN_LOST_AFTER_SIGN_OUT
+    if damaged and platforms.system() != "macos":  # macOS keeps its text (spec 036 F2)
+        return errors.KEYCHAIN_FAILED_DAMAGED
+    return errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT
+
+
 async def _sign_in(
     term: Terminal, factory: ClientFactory, state: _State, keys: Credentials | None
 ) -> None:
     """Sign in with `keys` from the Keychain (no prompts), or ask for them when None."""
+    if not state.use_code and not platforms.console_draws_colour():
+        print(errors.QR_NOT_DRAWN)  # before any question, and no code is asked from Telegram
+        raise _Stopped
+    if platforms.warns_about_the_store():  # before anything that would be stored is asked
+        print(errors.KEYRING_WARNING)
     if keys is None:
         while True:
             raw_id = (await _in_worker(term.ask, errors.PROMPT_API_ID)).strip()

@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from tg_reader import platforms
+
 log = logging.getLogger(__name__)
 
 VERSION = 1
@@ -120,6 +122,8 @@ def _payload(account: int, chat_ids: set[int] | frozenset[int] | list[int], now:
 
 
 def _fsync_folder(folder: Path) -> None:
+    if platforms.system() == "windows":  # a folder cannot be opened there
+        return
     fd = os.open(folder, os.O_RDONLY)
     try:
         os.fsync(fd)

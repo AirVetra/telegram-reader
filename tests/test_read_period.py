@@ -310,7 +310,7 @@ async def test_the_only_file_created_is_the_call_log(tmp_path: Path) -> None:
 
     def tree() -> dict[str, bytes]:
         files = (p for p in tmp_path.rglob("*") if p.is_file())
-        return {str(p.relative_to(tmp_path)): p.read_bytes() for p in files}
+        return {p.relative_to(tmp_path).as_posix(): p.read_bytes() for p in files}
 
     before = tree()
     await read(server, **DAY)

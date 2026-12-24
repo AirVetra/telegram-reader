@@ -1,4 +1,4 @@
-from tg_reader import errors
+from tg_reader import errors, platforms
 from tg_reader.errors import (
     ApiKeysRejected,
     CodeExpired,
@@ -16,6 +16,10 @@ from tg_reader.errors import (
     message_for,
 )
 
+# The words of the running system (spec 036): the same texts as the macOS ones on a Mac.
+_STORE = platforms.store_name()
+_HERE = platforms.this_computer()
+
 
 def test_fixed_messages_match_spec() -> None:
     assert message_for(NotSignedIn()) == "Not signed in. Run the sign-in command first."
@@ -29,7 +33,7 @@ def test_fixed_messages_match_spec() -> None:
     assert message_for(CodeExpired()) == "That code has expired. Send a new code? (y/n)"
     assert message_for(SignInLimited()) == "Telegram is limiting sign-in attempts. Try again later."
     assert message_for(KeychainSaveFailed()) == (
-        "Could not save the sign-in to the Keychain. Nothing was kept."
+        f"Could not save the sign-in to the {_STORE}. Nothing was kept."
     )
     assert message_for(PhoneRejected()).startswith("Telegram did not accept this phone number.")
     assert message_for(PhoneUnregistered()).startswith("This phone number has no Telegram account.")
@@ -39,17 +43,17 @@ def test_fixed_messages_match_spec() -> None:
 
 
 def test_signed_out_keys_kept_text() -> None:
-    assert errors.SIGNED_OUT == (
-        "Signed out. The session has ended on Telegram and was removed from this Mac. "
+    assert (
+        f"Signed out. The session has ended on Telegram and was removed from {_HERE}. "
         "The app keys are kept for the next sign-in; to remove them, run tg-reader logout --all."
-    )
+    ) == errors.SIGNED_OUT
 
 
 def test_signed_out_all_text() -> None:
-    assert errors.SIGNED_OUT_ALL == (
+    assert (
         "Signed out. The session has ended on Telegram, and the sign-in and the app keys "
-        "were removed from this Mac."
-    )
+        f"were removed from {_HERE}."
+    ) == errors.SIGNED_OUT_ALL
 
 
 def test_not_signed_in_keys_kept_text() -> None:
@@ -60,25 +64,25 @@ def test_not_signed_in_keys_kept_text() -> None:
 
 
 def test_keys_removed_text() -> None:
-    assert errors.KEYS_REMOVED == "Not signed in. The app keys were removed from this Mac."
+    assert f"Not signed in. The app keys were removed from {_HERE}." == errors.KEYS_REMOVED
 
 
 def test_keychain_failed_after_sign_out_text() -> None:
-    assert errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT == (
-        "Signed out on Telegram, but the Keychain could not be updated. "
+    assert (
+        f"Signed out on Telegram, but the {_STORE} could not be updated. "
         "Run the sign-out command again."
-    )
+    ) == errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT
 
 
 def test_using_stored_keys_text() -> None:
-    assert errors.USING_STORED_KEYS == "Using the app keys stored in the Keychain."
+    assert f"Using the app keys stored in the {_STORE}." == errors.USING_STORED_KEYS
 
 
 def test_stored_keys_rejected_text() -> None:
-    assert errors.API_KEYS_STORED_REJECTED == (
-        "Telegram did not accept the stored API ID or API hash. They were removed from this Mac. "
+    assert (
+        f"Telegram did not accept the stored API ID or API hash. They were removed from {_HERE}. "
         "Check them at my.telegram.org and run the sign-in command again."
-    )
+    ) == errors.API_KEYS_STORED_REJECTED
 
 
 def test_unknown_error_shows_its_name() -> None:

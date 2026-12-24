@@ -57,9 +57,10 @@ def lists(tmp_path: Path, *, opened: str | None = None, excluded: str | None = N
     (an empty opened list is mode A).
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "opened-chats.txt").write_text(opened or "", encoding="utf-8")
+    # Bytes: a text-mode write would turn "\n" into "\r\n" on Windows.
+    (tmp_path / "opened-chats.txt").write_bytes((opened or "").encode("utf-8"))
     path = tmp_path / "excluded-chats.txt"
-    path.write_text(excluded or "", encoding="utf-8")
+    path.write_bytes((excluded or "").encode("utf-8"))
     return path
 
 

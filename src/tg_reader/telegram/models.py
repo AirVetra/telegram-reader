@@ -322,6 +322,11 @@ class TopicInfo:
     name: str
     locked: bool
     last_date: datetime.datetime | None
+    # The owner's unread messages and mentions in the topic; `None`: Telegram gave no
+    # counts (spec 037).
+    unread: int | None = 0
+    mentions: int | None = 0
+    hidden: bool = False  # only General can be hidden
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,6 +347,14 @@ class TopicsPage:
 
 @dataclass(frozen=True, slots=True)
 class TopicSearchPage:
+    messages: tuple[MessageInfo, ...]
+    next_offset_id: int | None  # None: no more pages
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedPage:
+    """One page of one chat's pinned messages, newest first (spec 037)."""
+
     messages: tuple[MessageInfo, ...]
     next_offset_id: int | None  # None: no more pages
 
@@ -463,4 +476,45 @@ class PollVotesPage:
     """One page of voters as Telegram gave it; `next_offset` is `None` on the last page."""
 
     votes: tuple[PollVote, ...]
+    next_offset: str | None = None
+
+
+@dataclass(frozen=True)
+class ReactionCountFacts:
+    """One reaction of a message (spec 038): `key` is `e:<emoji>`, `c:<document id>` or `p`
+    (paid, where `count` is Stars). `chosen`: the owner put it."""
+
+    key: str
+    count: int
+    chosen: bool = False
+
+
+@dataclass(frozen=True)
+class ReactionFacts:
+    """What `message_reactions` needs about one message (spec 038). `tags`: the reactions are
+    the owner's Saved Messages tags. `can_see_list`: Telegram offers the list of people."""
+
+    counts: tuple[ReactionCountFacts, ...] = ()
+    can_see_list: bool = False
+    tags: bool = False
+    topic_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ReactionEntry:
+    """One person in a message's reaction list (spec 038): number and kind for the hidden test
+    (as `PollVote.source`), then the name, the reaction key and the time."""
+
+    source: ChatInfo
+    name: str
+    key: str
+    username: str | None = None
+    date: datetime.datetime | None = None
+
+
+@dataclass(frozen=True)
+class ReactionListPage:
+    """One page of the list as Telegram gave it; `next_offset` is `None` on the last page."""
+
+    entries: tuple[ReactionEntry, ...]
     next_offset: str | None = None

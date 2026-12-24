@@ -1,6 +1,6 @@
 [project]
 name = "telegram-reader"
-version = "1.3.0"
+version = "1.4.0"
 description = "Unofficial read-only Telegram MCP server for your own account: no send, edit, delete or mark-as-read calls."
 requires-python = ">=3.13"
 readme = "README.md"
@@ -14,6 +14,8 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Topic :: Communications :: Chat",
 ]
 dependencies = [
@@ -57,7 +59,7 @@ strict = true
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["telethon", "telethon.*", "qrcode", "qrcode.*"]
+module = ["telethon", "telethon.*", "qrcode", "qrcode.*", "secretstorage"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

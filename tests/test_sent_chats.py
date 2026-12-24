@@ -1,10 +1,10 @@
 """Service of `sent_chats` (spec 022, tech spec 2.3 steps 3 and 4, 4.1)."""
 
 import datetime
-import time
 from collections.abc import Iterator
 
 import pytest
+from conftest import tzset
 from fakes import FakeTelegram, unread_chat
 
 from tg_reader import errors, secrets_store, service
@@ -21,10 +21,10 @@ NOW = datetime.datetime(2026, 12, 18, 12, 0, tzinfo=datetime.UTC)
 @pytest.fixture(autouse=True)
 def utc_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("TZ", "UTC")
-    time.tzset()
+    tzset()
     yield
     monkeypatch.undo()
-    time.tzset()
+    tzset()
 
 
 def ago(**kw: float) -> datetime.datetime:
@@ -350,7 +350,7 @@ async def test_period_includes_start() -> None:
 
 async def test_since_date_without_offset_is_local_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TZ", "Asia/Tokyo")  # UTC+9, no daylight saving
-    time.tzset()
+    tzset()
     chats = [
         person(1, last=datetime.datetime(2026, 12, 18, 0, 30, tzinfo=datetime.UTC)),
         person(2, last=datetime.datetime(2026, 12, 17, 23, 30, tzinfo=datetime.UTC)),

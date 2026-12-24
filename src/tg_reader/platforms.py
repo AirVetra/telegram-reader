@@ -1,0 +1,145 @@
+"""What differs between macOS, Windows and Linux (spec 036). Standard library only.
+
+`system()` chooses the words and places, so a test can ask for another system's words. The
+calls into the operating system (the file lock) follow the real `sys.platform`.
+"""
+
+import ctypes
+import errno
+import os
+import platform
+import sys
+from pathlib import Path
+from typing import Any, Literal
+
+type System = Literal["macos", "windows", "linux"]
+
+
+def system() -> System:
+    """The running system. Any other Unix counts as Linux."""
+    match sys.platform:
+        case "darwin":
+            return "macos"
+        case "win32":
+            return "windows"
+        case _:
+            return "linux"
+
+
+# --- words -----------------------------------------------------------------------------------
+
+
+def store_name() -> str:
+    """The system's secret store, as a text names it."""
+    return {"macos": "Keychain", "windows": "Credential Manager", "linux": "keyring"}[system()]
+
+
+def this_computer() -> str:
+    return "this Mac" if system() == "macos" else "this computer"
+
+
+def device_model() -> str:
+    """The name of this kind of computer in Telegram's Devices list."""
+    return {"macos": "Mac", "windows": "Windows PC", "linux": "Linux PC"}[system()]
+
+
+def system_version() -> str:
+    version = platform.mac_ver()[0] if system() == "macos" else ""
+    return version or platform.release()
+
+
+def warns_about_the_store() -> bool:
+    """Linux: `login` says what an unlocked or unencrypted keyring gives away."""
+    return system() == "linux"
+
+
+# --- places ----------------------------------------------------------------------------------
+
+
+def log_folder() -> Path:
+    """The per-user place for the call log. Deny rules name these paths, so no variable moves
+    it, except `LOCALAPPDATA`, which is where Windows keeps a user's local data."""
+    match system():
+        case "macos":
+            return Path.home() / "Library" / "Logs" / "tg-reader"
+        case "windows":
+            local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            return Path(local) / "tg-reader" / "Logs"
+        case _:
+            return Path.home() / ".local" / "state" / "tg-reader"
+
+
+# --- the console -----------------------------------------------------------------------------
+
+_STANDARD_OUTPUT = -11
+_PROCESSED_OUTPUT = 0x0001
+_TERMINAL_SEQUENCES = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+
+
+def enable_colour(kernel32: Any) -> bool:
+    """Windows: turn on the colour and cursor codes of the console; False if it cannot."""
+    handle = kernel32.GetStdHandle(_STANDARD_OUTPUT)
+    mode = ctypes.c_uint32()
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        return False  # not a console window
+    wanted = mode.value | _PROCESSED_OUTPUT | _TERMINAL_SEQUENCES
+    return bool(kernel32.SetConsoleMode(handle, wanted))
+
+
+def console_draws_colour() -> bool:
+    """True if the QR code can be drawn. Only Windows has to switch anything on."""
+    if system() != "windows" or sys.platform != "win32":
+        return True
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    return enable_colour(kernel32)
+
+
+# --- files -----------------------------------------------------------------------------------
+
+_NOFOLLOW: int = getattr(os, "O_NOFOLLOW", 0)  # 0 on Windows
+_BINARY: int = getattr(os, "O_BINARY", 0)  # Windows only: no CR LF translation
+
+
+def open_file(path: Path, flags: int, mode: int = 0o777) -> int:
+    """`os.open` that refuses a symbolic link and writes bytes as they are."""
+    if not _NOFOLLOW and os.path.islink(path):
+        raise OSError(errno.ELOOP, "a link is refused")
+    return os.open(path, flags | _NOFOLLOW | _BINARY, mode)
+
+
+def try_lock(fd: int) -> bool:
+    """Take the exclusive lock of an open file without waiting; False if another holds it."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+def unlock(fd: int) -> None:
+    """Release `try_lock`. Closing the file releases it too; Windows asks for this first."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)

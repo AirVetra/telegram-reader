@@ -50,12 +50,14 @@ def _method(name: str) -> ast.AsyncFunctionDef:
 def test_search_request_built_only_in_search_topic_page() -> None:
     # Spec 024's tag search (`search_tagged`) and spec 031's mention search (`mentions_page`)
     # build the other SearchRequests; they have their own pins.
-    # Changed on purpose by spec 031: total 2 -> 3.
+    # Changed on purpose by spec 031: total 2 -> 3. By spec 037 (the pinned
+    # filter): `pinned_page`, total 3 -> 4.
     topic = _search_requests(_method("search_topic_page"))
     tagged = _search_requests(_method("search_tagged"))
     mentions = _search_requests(_method("mentions_page"))
-    assert len(topic) == len(tagged) == len(mentions) == 1
-    assert len(_search_requests(TREE)) == 3
+    pinned = _search_requests(_method("pinned_page"))
+    assert len(topic) == len(tagged) == len(mentions) == len(pinned) == 1
+    assert len(_search_requests(TREE)) == 4
 
 
 def test_search_topic_page_uses_literal_allowed_keywords() -> None:

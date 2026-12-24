@@ -70,9 +70,11 @@ REQUESTS = {
     "GetForumTopicsRequest": "spec 018: forum topic list",
     "GetOutboxReadDateRequest": "spec 022: when the other person read a message",
     "GetSavedReactionTagsRequest": "spec 024: the tags of Saved Messages",
-    "SearchRequest": "specs 010/018/024/031: search in one chat, in a topic, by tag, the "
-    '"mentions me" search (never from_id and saved_peer_id together with a write)',
+    "SearchRequest": "specs 010/018/024/031/037: search in one chat, in a topic, by tag, the "
+    'pinned messages, the "mentions me" search (never from_id and saved_peer_id together '
+    "with a write)",
     "GetPollVotesRequest": "spec 026: poll voters (SendVoteRequest stays forbidden)",
+    "GetMessageReactionsListRequest": "spec 038: who reacted",
 }
 
 # Requests Telethon sends INSIDE an allowed helper. They never appear in `src/`, so no AST
@@ -139,6 +141,7 @@ CALLED_ATTRIBUTES = {
     "get_peer_id",
     "InputMessagesFilterEmpty",
     "InputMessagesFilterMyMentions",  # spec 031: the "mentions me" filter of the group search
+    "InputMessagesFilterPinned",  # spec 037: the pinned filter
     "InputNotifyBroadcasts",
     "InputNotifyChats",
     "InputNotifyUsers",

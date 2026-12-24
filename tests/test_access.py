@@ -213,6 +213,10 @@ def test_lists_folder_expands_home_and_relative_paths(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows expands "~" from USERPROFILE (or HOMEDRIVE+HOMEPATH), not HOME.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOMEDRIVE", "")
+    monkeypatch.setenv("HOMEPATH", str(tmp_path))
     monkeypatch.setenv("TG_READER_LISTS_FOLDER", "~/lists")
     assert access.default_path() == tmp_path / "lists" / "excluded-chats.txt"
     monkeypatch.chdir(tmp_path)

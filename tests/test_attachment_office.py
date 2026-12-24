@@ -7,6 +7,7 @@ spec 2.4 to 2.7).
 import subprocess
 import sys
 import time
+import warnings
 import zipfile
 from io import BytesIO
 
@@ -14,6 +15,7 @@ import attachment_files as files
 import pytest
 from attachment_files import cell, row, text_cell, worksheet
 
+from tg_reader import attachment_child
 from tg_reader import attachment_extract as ex
 from tg_reader import attachment_office as office
 from tg_reader.attachments import WINDOW
@@ -348,32 +350,61 @@ def test_one_shared_string_used_many_times_is_stopped_at_the_text_limit() -> Non
     assert time.monotonic() - started < 10
 
 
+# The child measures itself: on Linux `ru_maxrss` also counts the memory of the parent before
+# the exec, and Windows has no `resource`. The job limit of Windows counts committed memory.
 _PEAK = """
-import resource, sys
+import ctypes, sys
 from tg_reader import attachment_child, attachment_extract
 attachment_child.set_limits()
 got = attachment_extract.extract("xlsx", sys.stdin.buffer.read())
-print(got.total, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+
+if sys.platform == "linux":
+    with open("/proc/self/status") as status:
+        peaks = [int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:")]
+elif sys.platform == "win32":
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS
+        _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t)
+            for name in ("peak_set", "set", "a", "b", "c", "d", "commit", "peak_commit")
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+    info = Counters(cb=ctypes.sizeof(Counters))
+    if not kernel32.K32GetProcessMemoryInfo(
+        kernel32.GetCurrentProcess(), ctypes.byref(info), info.cb
+    ):
+        raise OSError(ctypes.get_last_error())
+    peaks = [info.peak_set, info.peak_commit]
+else:
+    import resource
+
+    peaks = [resource.getrusage(resource.RUSAGE_SELF).ru_maxrss]  # bytes on macOS
+print(got.total, *peaks)
 """
 
 
 def test_peak_memory_of_the_child_with_large_shared_strings() -> None:
     """The worst case found: one shared string of 99 million characters that Python holds in
-    4 bytes each (it has one emoji). Measured: about 570 MiB."""
+    4 bytes each (it has one emoji). Measured on macOS: about 570 MiB."""
     word = "\U0001f600" + "a" * (99 * 1024 * 1024)
     data = one_sheet(row(1, cell("A1", "0", t="s")), shared=[f"<t>{word}</t>"])
     done = subprocess.run(  # noqa: S603 - our own interpreter and our own script
         [sys.executable, "-I", "-B", "-c", _PEAK],
         input=data,
         capture_output=True,
-        env={},
-        timeout=60,
+        env=attachment_child._environment(),
+        timeout=120,
     )
     assert done.returncode == 0, done.stderr
-    total, peak = map(int, done.stdout.split())
+    total, *peaks = map(int, done.stdout.split())
     assert total == len("[sheet: S]\nRow 1: A=") + len(word)
-    bytes_per_unit = 1 if sys.platform == "darwin" else 1024
-    assert peak * bytes_per_unit < 900 * 1024 * 1024
+    mib = [peak // (1024 * 1024) for peak in peaks]
+    warnings.warn(f"peak memory of the reading child on {sys.platform}: {mib} MiB", stacklevel=1)
+    assert peaks and max(mib) < 900
 
 
 # --- PPTX ------------------------------------------------------------------------------------

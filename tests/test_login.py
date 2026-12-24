@@ -188,7 +188,7 @@ def test_ended_session_but_clearing_it_fails_stops_with_the_keychain_text(
     def refuse(*args: object) -> None:
         raise keyring.errors.PasswordSetError("refused")
 
-    monkeypatch.setattr(keyring, "set_password", refuse)
+    monkeypatch.setattr(keyring.get_keyring(), "set_password", refuse)
 
     assert login.run(scripted([], []), factory_for(fake), use_code=True) == 1
 
@@ -669,13 +669,11 @@ def test_keychain_save_failure_logs_out_and_keeps_nothing(
     def refuse(*args: object) -> None:
         raise keyring.errors.PasswordSetError("refused")
 
-    monkeypatch.setattr(keyring, "set_password", refuse)
+    monkeypatch.setattr(keyring.get_keyring(), "set_password", refuse)
 
     assert login.run(scripted([*HEAD, "55555"], []), factory_for(fake), use_code=True) == 1
 
-    assert capsys.readouterr().out.endswith(
-        "Could not save the sign-in to the Keychain. Nothing was kept.\n"
-    )
+    assert capsys.readouterr().out.endswith(errors.KEYCHAIN_SAVE_FAILED + "\n")
     assert [n for n, _ in fake.calls].count("log_out") == 1
     assert keyring.get_password(*KEY) is None
 

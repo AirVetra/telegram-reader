@@ -210,6 +210,8 @@ _CLIENT_ALLOWED = {
 _REQUESTS_ALLOWED = {
     "GetCommonChatsRequest",
     "GetPollVotesRequest",
+    # Changed on purpose by spec 038: who reacted.
+    "GetMessageReactionsListRequest",
     # Changed on purpose by spec 022: the read time request.
     "GetOutboxReadDateRequest",
     # Changed on purpose by spec 018: + GetForumTopicsByIDRequest.
@@ -500,7 +502,14 @@ def test_search_request_keywords_are_pinned() -> None:
     found = _search_keyword_sets(Path(reader.__file__).read_text(encoding="utf-8"))
     # Changed on purpose by spec 031: the mention search is the second SearchRequest, between
     # the topic search and the tag search. Old value: [_TOPIC_SEARCH_KEYWORDS, _TAG_SEARCH_KEYWORDS]
-    assert found == [_TOPIC_SEARCH_KEYWORDS, _MENTION_SEARCH_KEYWORDS, _TAG_SEARCH_KEYWORDS]
+    # Changed on purpose by spec 037: the pinned search follows the
+    # topic search, with the keyword set of the mention search.
+    assert found == [
+        _TOPIC_SEARCH_KEYWORDS,
+        _MENTION_SEARCH_KEYWORDS,
+        _MENTION_SEARCH_KEYWORDS,
+        _TAG_SEARCH_KEYWORDS,
+    ]
 
 
 def test_search_request_check_sees_from_id_and_saved_peer_id() -> None:
@@ -548,6 +557,18 @@ def test_poll_votes_check_sees_an_extra_keyword_and_a_dict_of_arguments() -> Non
     ]
 
 
+# Spec 038: who reacted sends `GetMessageReactionsListRequest` with exactly these keywords
+# (no `reaction` filter). Before spec 038 no such call existed.
+def test_reaction_list_request_keywords_are_pinned() -> None:
+    source = Path(reader.__file__).read_text(encoding="utf-8")
+    found = [
+        {kw.arg for kw in node.keywords}
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and _called_name(node) == "GetMessageReactionsListRequest"
+    ]
+    assert found == [{"peer", "id", "limit", "offset"}]
+
+
 def test_forbidden_request_words_catch_the_real_vote_request() -> None:
     # Spec 026: casting a vote is a write. It is caught by its own word, not only by "Send".
     from telethon.tl import functions
@@ -562,7 +583,12 @@ def test_forbidden_request_words_catch_the_real_vote_request() -> None:
 # Spec 031 (technical spec 2.2): the mention search is a `SearchRequest` like the topic and
 # tag searches; only its filter differs. Every such call uses one of these two filters, and
 # the "mentions me" call never carries words (an empty query, so no paid word search).
-_SEARCH_FILTERS = {"InputMessagesFilterEmpty", "InputMessagesFilterMyMentions"}
+# Spec 037: plus the pinned filter.
+_SEARCH_FILTERS = {
+    "InputMessagesFilterEmpty",
+    "InputMessagesFilterMyMentions",
+    "InputMessagesFilterPinned",
+}
 
 
 def _search_request_calls(source: str) -> list[ast.Call]:

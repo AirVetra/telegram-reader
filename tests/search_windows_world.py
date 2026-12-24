@@ -180,9 +180,10 @@ def scene() -> WindowFake:
 def lists(tmp_path: Path, *, excluded: str = "", opened: str = "") -> Path:
     """Write the temporary lists (both files must exist); returns the exclusion list path."""
     tmp_path.mkdir(parents=True, exist_ok=True)
-    (tmp_path / "opened-chats.txt").write_text(opened, encoding="utf-8")
+    # Bytes: a text-mode write would turn "\n" into "\r\n" on Windows.
+    (tmp_path / "opened-chats.txt").write_bytes(opened.encode("utf-8"))
     path = tmp_path / "excluded-chats.txt"
-    path.write_text(excluded, encoding="utf-8")
+    path.write_bytes(excluded.encode("utf-8"))
     return path
 
 

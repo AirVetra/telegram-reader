@@ -2,7 +2,6 @@
 
 import datetime
 import errno
-import fcntl
 import logging
 import multiprocessing
 import os
@@ -12,8 +11,10 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import is_root, unix_only
 
 import tg_reader.call_log as call_log_module
+from tg_reader import platforms
 from tg_reader.call_log import LINE_PATTERN, CallLog, Line, Outcome, parse
 
 NOW = datetime.datetime(2026, 12, 18, 14, 3, 22)
@@ -67,6 +68,7 @@ def mode(path: Path) -> int:
     return stat.S_IMODE(path.lstat().st_mode)
 
 
+@unix_only
 def test_modes_are_700_and_600(tmp_path: Path) -> None:
     folder = tmp_path / "log"
     make(folder).write(line())
@@ -75,6 +77,7 @@ def test_modes_are_700_and_600(tmp_path: Path) -> None:
     assert mode(folder / "calls.lock") == 0o600
 
 
+@unix_only
 def test_an_existing_wide_folder_is_tightened(tmp_path: Path) -> None:
     folder = tmp_path / "log"
     folder.mkdir()
@@ -188,6 +191,7 @@ def test_clean_up_removes_a_stale_tmp_file(tmp_path: Path) -> None:
     assert counts(path) == [3]
 
 
+@unix_only
 def test_clean_up_leaves_mode_600(tmp_path: Path) -> None:
     path = seed(tmp_path, at(NOW, 3).render())
     path.chmod(0o644)
@@ -315,7 +319,7 @@ def test_two_processes_lose_no_line(tmp_path: Path) -> None:
 # --- a log that cannot be written (technical spec 2.6 and 2.7) ---
 
 not_root = pytest.mark.skipif(
-    os.geteuid() == 0, reason="root ignores file modes, so a read-only file would stay writable"
+    is_root(), reason="root ignores file modes, so a read-only file would stay writable"
 )
 PREFIX = "Call log not writable: "
 
@@ -375,13 +379,15 @@ def test_warning_holds_no_path_or_chat(
 
 
 def test_held_lock_fails_within_200_ms(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """Row v: another process holding the lock costs this call 0.2 s at most, then ELOCKED."""
+    """Row v: another process holding the lock costs this call 0.2 s at most on macOS (2 s on
+    Windows and Linux, spec 036), then ELOCKED. The name keeps the number of spec 020."""
+    wait = 0.2 if platforms.system() == "macos" else 2.0
     folder = tmp_path / "log"
     make(folder).write(line())
     fd = os.open(folder / "calls.lock", os.O_RDWR)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    # The holder lets go after 1 s, so a write that waits (the mutation) ends instead of hanging.
-    releaser = threading.Timer(1.0, os.close, args=(fd,))
+    assert platforms.try_lock(fd)
+    # The holder lets go later, so a write that waits (the mutation) ends instead of hanging.
+    releaser = threading.Timer(wait + 0.8, os.close, args=(fd,))
     releaser.start()
     try:
         started = time.monotonic()
@@ -390,12 +396,13 @@ def test_held_lock_fails_within_200_ms(tmp_path: Path, caplog: pytest.LogCapture
         elapsed = time.monotonic() - started
     finally:
         releaser.join()
-    assert elapsed < 0.5
+    assert wait <= elapsed < wait + 0.3
     assert warnings_of(caplog) == [PREFIX + "ELOCKED"]
     assert (folder / "calls.failed").exists()
     assert "find_chats" not in (folder / "calls.log").read_text()
 
 
+@unix_only
 def test_failed_marker_is_set_then_cleared_by_the_next_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -410,6 +417,7 @@ def test_failed_marker_is_set_then_cleared_by_the_next_line(
     assert not (folder / "calls.failed").exists()
 
 
+@unix_only
 def test_the_start_clean_up_failure_is_a_failed_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -417,7 +425,7 @@ def test_the_start_clean_up_failure_is_a_failed_write(
     log = make(folder)
     log.write(line())
     (folder / "calls.log").chmod(0o400)
-    if os.geteuid() == 0:
+    if is_root():
         pytest.skip("root ignores file modes")
     with caplog.at_level(logging.WARNING):
         log.clean_up()  # nothing is raised
@@ -425,6 +433,7 @@ def test_the_start_clean_up_failure_is_a_failed_write(
     assert (folder / "calls.failed").exists()
 
 
+@unix_only
 @not_root
 def test_clean_up_leaves_read_only_log_alone(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -463,6 +472,7 @@ def test_state_not_writable_by_marker(tmp_path: Path) -> None:
     assert call_log_module.state(folder) == "not writable"
 
 
+@unix_only
 @not_root
 @pytest.mark.parametrize("case", ["file", "folder", "parent"])
 def test_state_not_writable_by_access(case: str, tmp_path: Path) -> None:

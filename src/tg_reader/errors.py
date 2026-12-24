@@ -8,6 +8,12 @@ import datetime
 import re
 from collections.abc import Iterable
 
+from tg_reader import platforms
+
+# The words of the running system (spec 036). On macOS every text reads as before.
+_STORE = platforms.store_name()
+_HERE = platforms.this_computer()
+
 # --- Prompts (sign-in) -----------------------------------------------------
 
 PROMPT_API_ID = "API ID: "
@@ -53,28 +59,34 @@ QR_INSTRUCTION = (
     "Link Desktop Device. Never show this QR code to anyone else."
 )
 QR_TIMEOUT = "The QR code was not scanned in time. Sign-in stopped. Run the sign-in command again."
-KEYCHAIN_SAVE_FAILED = "Could not save the sign-in to the Keychain. Nothing was kept."
-USING_STORED_KEYS = "Using the app keys stored in the Keychain."
+KEYCHAIN_SAVE_FAILED = f"Could not save the sign-in to the {_STORE}. Nothing was kept."
+USING_STORED_KEYS = f"Using the app keys stored in the {_STORE}."
+# Spec 036 C2, printed by `login` on Linux only.
+KEYRING_WARNING = (
+    "Note: other programs of your user can read an unlocked keyring, and a keyring without a "
+    "password is not encrypted on disk."
+)
 API_KEYS_STORED_REJECTED = (
-    "Telegram did not accept the stored API ID or API hash. They were removed from this Mac. "
+    f"Telegram did not accept the stored API ID or API hash. They were removed from {_HERE}. "
     "Check them at my.telegram.org and run the sign-in command again."
 )
 SIGNED_OUT = (
-    "Signed out. The session has ended on Telegram and was removed from this Mac. "
+    f"Signed out. The session has ended on Telegram and was removed from {_HERE}. "
     "The app keys are kept for the next sign-in; to remove them, run tg-reader logout --all."
 )
 SIGNED_OUT_ALL = (
     "Signed out. The session has ended on Telegram, and the sign-in and the app keys "
-    "were removed from this Mac."
+    f"were removed from {_HERE}."
 )
 NOT_SIGNED_IN_SIGN_OUT = "Not signed in. Nothing to sign out."
 NOT_SIGNED_IN_SIGN_OUT_KEYS_KEPT = (
     "Not signed in. Nothing to sign out. "
     "The app keys are kept; to remove them, run tg-reader logout --all."
 )
-KEYS_REMOVED = "Not signed in. The app keys were removed from this Mac."
+KEYS_REMOVED = f"Not signed in. The app keys were removed from {_HERE}."
 KEYCHAIN_FAILED_AFTER_SIGN_OUT = (
-    "Signed out on Telegram, but the Keychain could not be updated. Run the sign-out command again."
+    f"Signed out on Telegram, but the {_STORE} could not be updated. "
+    "Run the sign-out command again."
 )
 NOT_SIGNED_IN = "Not signed in. Run the sign-in command first."
 SIGN_IN_INVALID = (
@@ -82,18 +94,56 @@ SIGN_IN_INVALID = (
     "Run the sign-in command to sign in again."
 )
 STORED_SIGN_IN_DAMAGED = (
-    "The sign-in stored on this Mac is damaged and cannot be used. "
+    f"The sign-in stored on {_HERE} is damaged and cannot be used. "
     "Run the sign-in command to sign in again."
 )
 SIGN_OUT_SESSION_DAMAGED = (
-    "The sign-in stored on this Mac was damaged, so it could not be used to sign out on "
-    "Telegram. It was removed from this Mac; the app keys are kept. If this Mac still shows "
+    f"The sign-in stored on {_HERE} was damaged, so it could not be used to sign out on "
+    f"Telegram. It was removed from {_HERE}; the app keys are kept. If {_HERE} still shows "
     "in Telegram → Settings → Devices, end it there."
 )
 SIGN_OUT_SESSION_DAMAGED_ALL = (
-    "The sign-in stored on this Mac was damaged, so it could not be used to sign out on "
-    "Telegram. It was removed from this Mac with the app keys. If this Mac still shows "
+    f"The sign-in stored on {_HERE} was damaged, so it could not be used to sign out on "
+    f"Telegram. It was removed from {_HERE} with the app keys. If {_HERE} still shows "
     "in Telegram → Settings → Devices, end it there."
+)
+# Spec 036: what a user can do when no store is accepted.
+_STORE_ADVICE = {
+    "macos": "Check that PYTHON_KEYRING_BACKEND and keyringrc.cfg name no other store.",
+    "windows": "Check that PYTHON_KEYRING_BACKEND and keyringrc.cfg name no other store.",
+    "linux": (
+        "Use a desktop with GNOME Keyring, or KWallet with its Secret Service. "
+        "Servers, WSL and containers without one are not supported."
+    ),
+}[platforms.system()]
+NO_SAFE_STORE = f"No safe place for the sign-in was found, so nothing was stored. {_STORE_ADVICE}"
+STORE_LOCKED = f"The {_STORE} is locked, so the sign-in was not read. Unlock it and try again."
+STORE_UNREADABLE = f"Could not read the sign-in from the {_STORE}. Nothing was changed."
+# Spec 036, Windows: a save there deletes the item and writes it again.
+SIGN_IN_LOST = (
+    f"Could not save the sign-in to the {_STORE}, and the app keys stored there were removed. "
+    "Run tg-reader login and type the API ID and API hash again."
+)
+SIGN_IN_LOST_AFTER_SIGN_OUT = (
+    f"Signed out on Telegram, but the app keys could not be kept in the {_STORE}. "
+    "Run tg-reader login and type the API ID and API hash again."
+)
+SIGN_IN_COPY_LEFT = (
+    f"An old copy of the sign-in could not be removed from the {_STORE}. Remove the entry "
+    "named default@Telegram Reader by hand, then run the command again."
+)
+SIGN_IN_UNCHECKED = (
+    f"The {_STORE} may have been changed, but the change could not be checked. "
+    "Run tg-reader status; if in doubt, run tg-reader logout --all."
+)
+# A damaged session cannot end anything on Telegram, so no text may say "signed out" then.
+END_IN_DEVICES = f"If {_HERE} still shows in Telegram → Settings → Devices, end it there."
+KEYCHAIN_FAILED_DAMAGED = (
+    f"The sign-in stored on {_HERE} is damaged and the {_STORE} could not be updated. "
+    f"Run the command again. {END_IN_DEVICES}"
+)
+QR_NOT_DRAWN = (
+    "This window cannot draw the QR code. Use Windows Terminal, or run tg-reader login --code."
 )
 STATUS_SIGNED_IN_YES = "Signed in: yes"
 STATUS_SIGNED_IN_NO = "Signed in: no"
@@ -137,7 +187,7 @@ MCP_SIGN_IN_INVALID = (
     "Ask the owner to run the sign-in command in their own terminal."
 )
 MCP_STORED_SIGN_IN_DAMAGED = (
-    "The Telegram sign-in stored on this Mac is damaged and cannot be used. "
+    f"The Telegram sign-in stored on {_HERE} is damaged and cannot be used. "
     "Ask the owner to run the sign-in command in their own terminal."
 )
 MCP_OFFLINE = "Could not reach Telegram. Check the internet connection and try again."
@@ -324,6 +374,18 @@ def muted_left_out(n: int) -> str:
     return f"{n} muted chats with unread messages were left out; ask to include muted chats."
 
 
+# Spec 037 (functional A2): the empty answers of a read of pinned messages.
+NO_PINNED = "No pinned messages in this chat."
+NO_PINNED_IN_TOPIC = "No pinned messages in this topic."
+NO_PINNED_IN_PERIOD = "No pinned messages in this period."
+NO_OLDER_PINNED = "No older pinned messages."
+# A pin of an excluded topic that Telegram gave no topic must not pass as General.
+PINNED_UNLABELLED_LEFT_OUT = (
+    "Pinned messages without topic information are left out, "
+    "because this group has an excluded topic."
+)
+
+
 def more_messages_exist(message_id: int) -> str:
     return f"More messages exist; ask for messages before {message_id}."
 
@@ -434,6 +496,22 @@ GIVE_ONE_HASHTAG = "Give one hashtag to search for, for example #AI."
 ASK_ROWS = "Ask for between 1 and 100 rows."
 NOT_MEMBER = "People counts and poll voters are only for chats the owner is a member of."
 ASK_DAYS = "Ask for between 1 and 366 days."
+# Spec 038, who reacted (functional 2.3 and 2.4).
+REACTIONS_NOT_MEMBER = "Who reacted is only for chats the owner is a member of."
+NO_REACTIONS = "This message has no reactions."
+TAGS_NOT_REACTIONS = "These are Saved Messages tags, not reactions. Use saved_tags to read them."
+NUMBERS_ONLY_CHANNEL = (
+    "Telegram does not show who reacted in a channel. These are only the numbers; "
+    "it does not mean that nobody reacted."
+)
+NUMBERS_ONLY = (
+    "Telegram does not show who reacted to this message. These are only the numbers; "
+    "it does not mean that nobody reacted."
+)
+LIST_NOT_READ = (
+    "The list of people was not read to the end. These are only the numbers; "
+    "it does not mean that nobody reacted."
+)
 BOTH_PERIOD_FORMS = "Give either a number of days or a start and an end, not both."
 PERIOD_TOO_LONG = "Ask for a period of at most 366 days."
 START_NOT_BEFORE_END = "The start of the period must be before its end."
@@ -493,6 +571,16 @@ ASK_FOR_ONE_TOPIC = "Ask for at least 1 topic."
 
 def more_topics(count: int) -> str:
     return f"{count} more topics."
+
+
+# Spec 037 (functional B2): the topic list limited to unread topics.
+NO_UNREAD_TOPICS = "No topics with unread messages."
+UNREAD_ONLY_JOINED = "Unread counts are available only for groups you are in."
+TOPICS_CAPPED = "Only the first 1,000 topics were checked."
+
+
+def more_unread_topics(count: int) -> str:
+    return f"{count} more topics have unread messages."
 
 
 NO_SUCH_TOPIC = "No topic with this number in this chat."
@@ -739,6 +827,30 @@ class KeychainSaveFailed(TgError):
     """The Keychain refused to save the sign-in."""
 
 
+class SignInLost(KeychainSaveFailed):
+    """The stored item was removed and the new one was not written (spec 036, Windows)."""
+
+
+class SignInCopyLeft(KeychainSaveFailed):
+    """An old copy of the sign-in could not be removed (spec 036, Windows)."""
+
+
+class SignInUnchecked(KeychainSaveFailed):
+    """The store may have been changed, but it could not be checked (spec 036)."""
+
+
+class NoSafeStore(TgError):
+    """There is no accepted secret store (spec 036)."""
+
+
+class StoreLocked(TgError):
+    """The secret store is locked and was not unlocked (spec 036)."""
+
+
+class StoreUnreadable(TgError):
+    """The secret store failed on a read (spec 036)."""
+
+
 class QrExpired(TgError):
     """The QR token expired unscanned. Internal: the login command draws a new QR code."""
 
@@ -795,6 +907,10 @@ class NotMember(TgError):
     """People counts and poll voters need a chat the owner is a member of (spec 026)."""
 
 
+class ReactionsNotMember(TgError):
+    """Who reacted needs a chat the owner is a member of (spec 038)."""
+
+
 class NoMoreAfter(TgError):
     """A part of a period was asked for after a message and nothing follows (spec 026)."""
 
@@ -843,6 +959,11 @@ _FIXED: dict[type[TgError], str] = {
     PhoneUnregistered: PHONE_UNREGISTERED,
     CodeExpired: CODE_EXPIRED_ASK,
     KeychainSaveFailed: KEYCHAIN_SAVE_FAILED,
+    SignInLost: SIGN_IN_LOST,
+    SignInCopyLeft: SIGN_IN_COPY_LEFT,
+    SignInUnchecked: SIGN_IN_UNCHECKED,
+    StoreLocked: STORE_LOCKED,
+    StoreUnreadable: STORE_UNREADABLE,
     QrTimeout: QR_TIMEOUT,
     MessageNotFound: NO_MESSAGE_NUMBER,
     NotAReply: NOT_A_REPLY,
@@ -874,6 +995,8 @@ def message_for(error: TgError) -> str:
         return record_problem(error.reason)
     if isinstance(error, LongWait):
         return wait_long(error.time_text)
+    if isinstance(error, NoSafeStore):  # with its subclass in `secrets_store`
+        return NO_SAFE_STORE
     text = _FIXED.get(type(error))
     if text is not None:
         return text
@@ -903,6 +1026,7 @@ _MCP_FIXED: dict[type[TgError], str] = {
     TopicExcluded: TOPIC_EXCLUDED,
     TopicsUnchecked: TOPICS_UNCHECKED,
     NotMember: NOT_MEMBER,
+    ReactionsNotMember: REACTIONS_NOT_MEMBER,
     ChannelPoll: CHANNEL_POLL,
     AnonymousPoll: ANONYMOUS_POLL,
     NoVotesYet: NO_VOTES_YET,
@@ -911,6 +1035,11 @@ _MCP_FIXED: dict[type[TgError], str] = {
     # "no longer valid" text: the next sign-in clears the session again, and the owner's
     # terminal shows the Keychain text if it still fails.
     KeychainSaveFailed: MCP_SIGN_IN_INVALID,
+    SignInLost: MCP_SIGN_IN_INVALID,
+    SignInCopyLeft: MCP_SIGN_IN_INVALID,
+    SignInUnchecked: MCP_SIGN_IN_INVALID,
+    StoreLocked: STORE_LOCKED,
+    StoreUnreadable: STORE_UNREADABLE,
 }
 
 
@@ -929,6 +1058,8 @@ def mcp_message_for(error: TgError) -> str:
         return record_problem(error.reason)
     if isinstance(error, LongWait):
         return mcp_wait_long(error.time_text)
+    if isinstance(error, NoSafeStore):
+        return NO_SAFE_STORE
     if isinstance(error, InvalidInput):
         return error.text
     if isinstance(error, NoMoreAfter):
@@ -967,6 +1098,10 @@ NO_TEXT_OFFICE = "This file has no text the reader can read."
 PASSWORD = "This file is protected by a password, so it cannot be read."  # noqa: S105
 COULD_NOT_READ = "This file could not be read. It may be damaged or not of the type its name says."
 TOO_BIG_OPENED = "This file is too large to read once opened. The limit is 100 MB of content."
+# Spec 036 D6: the reading process could not limit its time and memory (Windows).
+NOT_OPENED_NO_LIMITS = (
+    "This file was not opened, because the reader could not set its safety limits on this computer."
+)
 FILE_NOT_DELIVERED = "Telegram could not deliver this file. Try again later."
 NOT_READ_TIME = "Not read, because the time ran out. Ask again for this message."
 

@@ -26,12 +26,16 @@ from tg_reader.telegram.models import (
     MessagePage,
     NotifyDefaults,
     OutboxRead,
+    PinnedPage,
     PollFacts,
     PollVote,
     PollVotesPage,
     PostsCursor,
     PostsPage,
     QrToken,
+    ReactionEntry,
+    ReactionFacts,
+    ReactionListPage,
     SavedTag,
     SearchCursor,
     TopicInfo,
@@ -118,6 +122,9 @@ class FakeTopic:
     locked: bool = False
     last_date: datetime.datetime | None = None
     deleted: bool = False
+    unread: int | None = 0  # spec 037; None: Telegram gave no counts
+    mentions: int | None = 0
+    hidden: bool = False
 
 
 class FakeTelegram:
@@ -188,6 +195,9 @@ class FakeTelegram:
         self.activity: dict[int, list[ActivityItem]] = {}
         # Polls by (chat number, message number); a message with no entry is not found (spec 026).
         self.polls: dict[tuple[int, int], PollFacts] = {}
+        # Pinned messages per chat number, newest first (spec 037): the fake's answer to the
+        # pinned search. It does not drop excluded topics: the service must do that itself.
+        self.pinned: dict[int, list[MessageInfo]] = {}
         # "Messages that mention me" hits per chat number, newest first (spec 031): the fake's
         # answer to one group's mention search; an unscripted chat has none. `min_date` is not
         # applied here: the service filters the period itself, as it must when Telegram
@@ -198,6 +208,10 @@ class FakeTelegram:
         # Script `BroadcastForbidden` or `PollVoteRequired` with `errors["poll_votes_page"]`.
         # Each page call is recorded in `calls`; the fake has no method that votes.
         self.poll_voters: dict[tuple[int, int], list[tuple[bytes, PollVote]]] = {}
+        # Spec 038: reaction facts by (chat number, message number); no entry is no message.
+        self.reactions: dict[tuple[int, int], ReactionFacts] = {}
+        # Spec 038: the people of each message, in Telegram's order, paged by a number offset.
+        self.reaction_lists: dict[tuple[int, int], list[ReactionEntry]] = {}
 
     def add_chat(self, chat: ChatInfo) -> None:
         """A chat appears between two calls (a new dialog)."""
@@ -453,11 +467,20 @@ class FakeTelegram:
         raw = order[start : start + 100]
         live = [n for n in raw if not table[n].deleted]
         topics = tuple(
-            TopicInfo(n, table[n].name, table[n].locked, table[n].last_date) for n in live
+            TopicInfo(
+                n,
+                table[n].name,
+                table[n].locked,
+                table[n].last_date,
+                table[n].unread,
+                table[n].mentions,
+                table[n].hidden,
+            )
+            for n in live
         )
         total = sum(1 for t in table.values() if not t.deleted)
         following = None
-        if len(raw) == 100 and start + len(raw) < len(order) and live:
+        if len(raw) == 100 and len(raw) < total and live:  # as the real reader
             last = table[live[-1]]
             following = TopicsCursor(last.last_date, 0, live[-1])
         return TopicsPage(topics, total, following)
@@ -493,6 +516,15 @@ class FakeTelegram:
         ]
         page = found[:100]
         return TopicSearchPage(tuple(page), page[-1].id if len(found) > 100 else None)
+
+    async def pinned_page(self, chat: Readable, *, offset_id: int) -> PinnedPage:
+        """Pages of 100 pinned messages, newest first, older than `offset_id` (spec 037)."""
+        self._record("pinned_page", chat.chat.chat_id, offset_id)
+        found = [
+            m for m in self.pinned.get(chat.chat.chat_id, []) if offset_id == 0 or m.id < offset_id
+        ]
+        page = found[:100]
+        return PinnedPage(tuple(page), page[-1].id if len(page) == 100 else None)
 
     async def mentions_page(
         self,
@@ -586,6 +618,23 @@ class FakeTelegram:
         if facts is not None and (facts.topic_id or 1) in chat.skip_topics:
             return None  # as the reader: a poll in an excluded topic does not exist
         return facts
+
+    async def reaction_facts(self, chat: Readable, *, message: int) -> ReactionFacts | None:
+        self._record("reaction_facts", chat.chat.chat_id, message)
+        facts = self.reactions.get((chat.chat.chat_id, message))
+        if facts is not None and (facts.topic_id or 1) in chat.skip_topics:
+            return None  # as the reader
+        return facts
+
+    async def reaction_list_page(
+        self, chat: Readable, *, message: int, offset: str | None, limit: int
+    ) -> ReactionListPage:
+        self._record("reaction_list_page", chat.chat.chat_id, message, offset, limit)
+        rows = self.reaction_lists.get((chat.chat.chat_id, message), [])
+        start = int(offset) if offset else 0
+        end = start + limit
+        shown = tuple(e for e in rows[start:end] if e.key != "p")  # as the reader
+        return ReactionListPage(shown, str(end) if end < len(rows) else None)
 
     async def poll_votes_page(
         self, chat: Readable, *, message: int, option: bytes | None, offset: str | None, limit: int

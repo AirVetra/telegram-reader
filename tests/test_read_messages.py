@@ -1,11 +1,11 @@
 """`read_messages` through the in-process MCP server with a fake Telegram (functional spec 2.3)."""
 
 import datetime
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from conftest import tzset
 from fakes import FakeTelegram
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent
@@ -25,10 +25,10 @@ EXCLUDED = "This chat is excluded by the owner, so it cannot be read."
 @pytest.fixture(autouse=True)
 def utc_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("TZ", "UTC")
-    time.tzset()
+    tzset()
     yield
     monkeypatch.undo()
-    time.tzset()
+    tzset()
 
 
 @pytest.fixture(autouse=True)
@@ -405,7 +405,7 @@ async def test_an_extreme_since_gives_the_date_text(
     fake: FakeTelegram, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TZ", "Etc/GMT-14")
-    time.tzset()
+    tzset()
     extreme = "9999-12-31T23:59:59+00:00"
     assert text_of(await read(make(fake), chat=-1, since=extreme)) == (
         f'Could not read the date "{extreme}". Use a date and time such as 2026-11-20 14:05.'
