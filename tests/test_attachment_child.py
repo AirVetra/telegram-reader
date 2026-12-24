@@ -22,6 +22,10 @@ from attachment_files import (
     ole_password_file,
     rc4_locked_pdf,
     report_docx,
+    row,
+    text_cell,
+    worksheet,
+    xlsx,
 )
 
 from tg_reader import attachment_child, attachment_extract, attachments
@@ -128,6 +132,23 @@ async def test_child_environment_is_empty(monkeypatch: pytest.MonkeyPatch) -> No
     got = await attachment_child.run_in_child("pdf", b"", 1, 30)
     # Python itself and macOS add these two; nothing of ours (no HOME, PATH or canary) comes in.
     assert got.text == "LC_CTYPE,__CF_USER_TEXT_ENCODING"
+
+
+async def test_a_very_deep_xml_part_gets_an_answer_or_a_refusal() -> None:
+    """200,000 nested elements in one part: the child ends with an answer or a refusal, and
+    the parent does not fail (a crashed child already comes back as `Damaged`)."""
+    deep = "<x>" * 200_000 + "</x>" * 200_000
+    data = xlsx([("S", "", worksheet(row(1, text_cell("A1", "x")), extra=deep))])
+    try:
+        got = await attachment_child.run_in_child("xlsx", data, 1, 60)
+    except (
+        attachment_extract.NoText,
+        attachment_extract.PasswordProtected,
+        attachment_extract.Damaged,
+        attachment_extract.TooBigOpened,
+    ):
+        return
+    assert got.text.startswith("[sheet: S]")
 
 
 # --- the deadline ------------------------------------------------------------------------------

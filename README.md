@@ -203,19 +203,52 @@ lists folder to Cowork.
 
 ## Tools
 
-The server exposes these read-only tools:
+The server exposes twenty-three read-only tools:
 
 - `find_chats`, `read_messages`, `read_around`, `read_replies`
 - `search_chat`, `search_all_chats`, `search_public_posts`
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
+- `folder_digest`: the latest messages of every chat of one Telegram folder
 - `status`: call it first when another tool fails. It reports whether a sign-in
   is stored, whether the lists were found, and the server version, and says what
   to fix. It never contacts Telegram and never shows chat names, numbers, paths
   or keys.
 
 The command line also provides `status`, `dialogs`, `calls`, and `logout`.
+
+### Finding chats by name
+
+`find_chats` takes a part of a chat name or @name. A word written in Cyrillic
+letters also matches the same word written in Latin letters, and the other way
+round, in the spellings that names commonly use (for example "Кино" finds "Kino",
+and "Dmitry" finds "Дмитрий"). Chats whose whole name equals the text come first.
+
+When no chat matches the whole text and the text has two or more words, the
+answer says so and then lists chats that hold at least one of its words of 4 or
+more letters: at most 10, with the most matching words first.
+
+### Unread count of one chat
+
+`unread_chats` has an optional `chat` input: a chat number, an @name of a chat
+you are in, or a part of a chat name, matched like `find_chats` (without the
+search by single words). The answer is then only the unread state of the matching
+chats, at most 20. A chat with nothing unread shows "unread 0", muted chats are
+also shown, and the other inputs do not apply.
+
+### Folder digest
+
+`folder_digest` returns the latest messages of every chat of one Telegram folder
+for a period, so that your AI app can write a summary. Input `folder` is the
+folder name as `chat_folders` shows it. Optional inputs are `since_hours` or
+`since` (the last 24 hours by default), `per_chat` (1 to 10 messages per chat,
+5 by default) and `after_chat`, which reads the next part of a cut answer.
+
+One call reads at most 30 chats and takes at most 60 seconds, not counting the
+waits that Telegram asks for. When the number of chats, the time, the size of the
+answer or a long wait stops the answer early, the last lines say so. Excluded
+chats and chats that are not opened are left out.
 
 ## Limits
 
@@ -225,9 +258,14 @@ on the tool. `unanswered_mentions` returns 20 mentions by default and at most
 50, checks at most 30 groups per call, and stops after 15 seconds; groups not
 reached are counted in the last line of the answer. Messages are shortened when
 needed and responses are capped at about 40,000 characters. Public-post search
-is limited to hashtag searches and never joins a channel. Attachments are
-limited to supported PDF, DOCX, and text files; they are read in memory and are
-not retained.
+is limited to hashtag searches and never joins a channel.
+
+`attachment_text` reads the text of PDF, DOCX, XLSX, PPTX and plain text files
+(txt, md, csv, tsv, json, log). Old formats (XLS, PPT, DOC), macro-enabled files
+and the strict Open XML format are not read. In XLSX and PPTX files, charts,
+pictures, SmartArt and comments are not read, and a hidden sheet or slide is only
+named. A file can be at most 20 MB, and one request returns at most 15,000
+characters of each file. Files are read in memory and are not retained.
 
 ## Tests and development
 

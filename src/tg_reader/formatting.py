@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from tg_reader import errors, readable
 from tg_reader import tags as tag_rules
 from tg_reader.analytics import Counts
-from tg_reader.attachments import count_words, page_words, size_words, type_word
+from tg_reader.attachments import count_words, count_words_for, size_words, type_word
 from tg_reader.names import (
     BIDI,
     LINE_BREAKS,
@@ -47,6 +47,7 @@ from tg_reader.service import (
     TaggedResult,
     TopicsResult,
     UnansweredResult,
+    UnreadChatResult,
     UnreadResult,
     is_muted,
 )
@@ -169,6 +170,40 @@ def unread_chats_answer(result: UnreadResult) -> Answer:
         parts.append(errors.more_unread_chats(left))
     if muted is not None:
         parts.append(muted)
+    return Answer("\n".join(parts), shown)
+
+
+def unread_chat_answer(result: UnreadChatResult, text: str) -> Answer:
+    """The `unread_chats(chat=…)` answer (spec 033): the no-match text without a header —
+    the same text find chats gives — or the header plus one overview line per matched
+    chat ("unread 0" for a read chat, "marked unread" for a hand-marked one, "muted" and
+    "archived" as they apply, the excluded-topic note) and the more line. The same
+    40,000-character whole-line cutting as the overview."""
+    if not result.chats:
+        return Answer(errors.no_chat_matches(text), 0)
+    lines = [
+        overview_line(
+            chat,
+            result.defaults,
+            show_zero=True,
+            topic_note=chat.chat_id in result.topic_notes,
+        )
+        for chat in result.chats
+    ]
+    worst = errors.more_chats_match(result.more + len(lines))
+    reserve = 1 + len(worst) + _CLOSING_MARGIN
+    parts = [header()]
+    size = len(parts[0])
+    shown = 0
+    for line in lines:
+        if shown and size + 1 + len(line) + reserve > MAX_ANSWER:
+            break
+        parts.append(line)
+        size += 1 + len(line)
+        shown += 1
+    left = result.more + len(lines) - shown
+    if left:
+        parts.append(errors.more_chats_match(left))
     return Answer("\n".join(parts), shown)
 
 
@@ -327,7 +362,19 @@ def find_chats_text(result: FindResult, text: str) -> str:
 
 
 def find_chats_answer(result: FindResult, text: str) -> Answer:
-    """The `find_chats` answer: header and lines, or the no-match text without a header."""
+    """The `find_chats` answer: header and lines, or the no-match text without a header.
+    With `by_words` (spec 033) the no-match line stays and the chats that hold some of the
+    words follow it, under their own line."""
+    if result.by_words:
+        lines = [
+            header(),
+            errors.no_chat_matches(text),
+            errors.words_match_intro(),
+            *(chat_line(chat) for chat in result.chats),
+        ]
+        if result.more:
+            lines.append(errors.more_words_match(result.more))
+        return Answer("\n".join(lines), len(result.chats))
     if not result.chats:
         return Answer(errors.no_chat_matches(text), 0)
     lines = [header(), *(chat_line(chat) for chat in result.chats)]
@@ -1039,7 +1086,7 @@ def _attachment_block(item: AttachmentItem, part: AttachmentPart | None) -> str:
     if part is not None:
         file_line = [type_word(part.kind)]
         if part.pages is not None:
-            file_line.append(page_words(part.pages))
+            file_line.append(count_words_for(part.kind, part.pages))
         file_line.append(size_words(part.size))
         lines.append(f"{INDENT}File: {', '.join(file_line)}")
         lines.append(

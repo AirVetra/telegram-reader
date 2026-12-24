@@ -133,6 +133,7 @@ async def test_every_tool_answers_the_text_and_reaches_no_telegram(tmp_path: Pat
         "saved_by_tag": {"tag": "x"},
         "chat_folders": {},
         "folder_chats": {"folder": "Work"},
+        "folder_digest": {"folder": "Work"},  # changed on purpose by spec 034
         # changed on purpose by spec 023: the new tool needs a row; old text ended above
         "attachment_text": {"chat": -4, "messages": [1]},
         "list_topics": {"chat": -4},  # changed on purpose by spec 018: one more tool

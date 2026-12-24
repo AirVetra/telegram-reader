@@ -250,6 +250,23 @@ def dtd_docx() -> bytes:
     return docx(para("Hello"), doctype='<!DOCTYPE w:document [<!ENTITY x "boom">]>')
 
 
+def entity_docx(encoding: str) -> bytes:
+    """A DOCX whose `word/document.xml` has a DTD with an entity, written in `encoding`."""
+    name = "UTF-32" if encoding.startswith("utf-32") else "UTF-16"
+    xml = (
+        f'<?xml version="1.0" encoding="{name}"?>'
+        '<!DOCTYPE w:document [<!ENTITY x "boom">]>'
+        f"<w:document {_NS}><w:body>{para('&x;')}</w:body></w:document>"
+    )
+    data = xml.encode(encoding)
+    if encoding in ("utf-16-le", "utf-16-be"):  # these two write no byte order mark
+        data = (codecs.BOM_UTF16_LE if encoding.endswith("le") else codecs.BOM_UTF16_BE) + data
+    out = BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/document.xml", data)
+    return out.getvalue()
+
+
 def ole_password_file() -> bytes:
     """What Word saves for a DOCX with a password: an OLE container with "EncryptedPackage"."""
     return bytes.fromhex("D0CF11E0A1B11AE1") + b"\x00" * 64 + "EncryptedPackage".encode("utf-16-le")
@@ -272,4 +289,244 @@ def bomb_docx() -> bytes:
         for _ in range(MAX_EXPANDED_BYTES // len(piece) + 1):
             member.write(piece)
         member.write(b"</w:t></w:r></w:p></w:body></w:document>")
+    return out.getvalue()
+
+
+# --- XLSX and PPTX (spec 035) -----------------------------------------------------------------
+
+
+def package(parts: dict[str, bytes | str]) -> bytes:
+    """A ZIP of the given parts."""
+    out = BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+    return out.getvalue()
+
+
+_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PKG = "http://schemas.openxmlformats.org/package/2006/relationships"
+_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
+
+def _rels(*items: tuple[str, str, str]) -> str:
+    """A relationships part from (id, type ending, target)."""
+    return (
+        f'<Relationships xmlns="{_PKG}">'
+        + "".join(
+            f'<Relationship Id="{rid}" Type="{_REL}/{kind}" Target="{target}"/>'
+            for rid, kind, target in items
+        )
+        + "</Relationships>"
+    )
+
+
+def cell(ref: str, value: str = "", *, t: str = "", s: int = 0, f: str | None = None) -> str:
+    """One `c` element; `value` goes into `v` (into `is` for `t="inlineStr"`)."""
+    attrs = f' r="{ref}"' if ref else ""
+    attrs += f' t="{t}"' if t else ""
+    attrs += f' s="{s}"' if s else ""
+    inner = "" if f is None else f"<f>{f}</f>"
+    if t == "inlineStr":
+        inner += f"<is><t>{value}</t></is>"
+    elif value:
+        inner += f"<v>{value}</v>"
+    return f"<c{attrs}>{inner}</c>"
+
+
+def text_cell(ref: str, text: str) -> str:
+    return cell(ref, text, t="inlineStr")
+
+
+def row(number: int, *cells: str) -> str:
+    return f'<row r="{number}">{"".join(cells)}</row>'
+
+
+def worksheet(*rows: str, extra: str = "") -> str:
+    return f'<worksheet xmlns="{_MAIN}"><sheetData>{"".join(rows)}</sheetData>{extra}</worksheet>'
+
+
+def xlsx(
+    sheets: list[tuple[str, str, str]],
+    *,
+    shared: list[str] | None = None,
+    formats: dict[int, str] | None = None,
+    xfs: list[int] | None = None,
+    date1904: bool = False,
+    extra: dict[str, str | bytes] | None = None,
+) -> bytes:
+    """A workbook of `sheets`, each (name, state or "", worksheet XML). `shared` is a list of
+    `si` bodies; `formats` the custom number formats; `xfs` the `numFmtId` of each style."""
+    listed = "".join(
+        f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"'
+        + (f' state="{state}"' if state else "")
+        + "/>"
+        for i, (name, state, _) in enumerate(sheets, start=1)
+    )
+    pr = '<workbookPr date1904="1"/>' if date1904 else ""
+    rels = [(f"rId{i}", "worksheet", f"worksheets/sheet{i}.xml") for i in range(1, len(sheets) + 1)]
+    parts: dict[str, str | bytes] = {
+        "xl/workbook.xml": f'<workbook xmlns="{_MAIN}" xmlns:r="{_REL}">{pr}'
+        f"<sheets>{listed}</sheets></workbook>",
+    }
+    for i, (_, _, xml) in enumerate(sheets, start=1):
+        parts[f"xl/worksheets/sheet{i}.xml"] = xml
+    if shared is not None:
+        rels.append(("rIdS", "sharedStrings", "sharedStrings.xml"))
+        items = "".join(f"<si>{body}</si>" for body in shared)
+        parts["xl/sharedStrings.xml"] = f'<sst xmlns="{_MAIN}">{items}</sst>'
+    if xfs is not None:
+        rels.append(("rIdT", "styles", "/xl/styles.xml"))
+        codes = "".join(
+            f'<numFmt numFmtId="{i}" formatCode="{code.replace(chr(34), "&quot;")}"/>'
+            for i, code in (formats or {}).items()
+        )
+        styles = "".join(f'<xf numFmtId="{i}"/>' for i in xfs)
+        parts["xl/styles.xml"] = (
+            f'<styleSheet xmlns="{_MAIN}"><numFmts>{codes}</numFmts>'
+            f'<cellStyleXfs><xf numFmtId="14"/></cellStyleXfs><cellXfs>{styles}</cellXfs>'
+            "</styleSheet>"
+        )
+    parts["xl/_rels/workbook.xml.rels"] = _rels(*rels)
+    parts.update(extra or {})
+    return package(parts)
+
+
+def budget_xlsx() -> bytes:
+    """The file of message 101 (functional 1): sheet "Q1" and the hidden sheet "Q2"."""
+    q1 = worksheet(
+        row(1, cell("A1", "0", t="s"), cell("B1", "1", t="s")),
+        row(2, cell("A2", "2", t="s"), cell("B2", "1200")),
+        row(3, cell("A3", "3", t="s"), cell("B3", "1200", f="SUM(B2:B2)")),
+        row(4, cell("C4", "46374", s=1)),
+        row(5, cell("A5", "4", t="s"), cell("B5")),
+        extra='<mergeCells count="1"><mergeCell ref="A5:B5"/></mergeCells>',
+    )
+    return xlsx(
+        [("Q1", "", q1), ("Q2", "hidden", worksheet(row(1, text_cell("A1", "HIDDEN-WORDS"))))],
+        shared=[f"<t>{w}</t>" for w in ("Item", "Cost", "Rent", "Total", "Notes")],
+        xfs=[0, 14],
+    )
+
+
+def shape(*paragraphs: str, ph: str = "") -> str:
+    """A `p:sp` with the paragraphs; `ph` is the placeholder type."""
+    props = f'<p:nvPr><p:ph type="{ph}"/></p:nvPr>' if ph else "<p:nvPr/>"
+    body = "".join(f"<a:p><a:r><a:t>{p}</a:t></a:r></a:p>" for p in paragraphs)
+    return f"<p:sp><p:nvSpPr>{props}</p:nvSpPr><p:txBody>{body}</p:txBody></p:sp>"
+
+
+def slide_table(*rows: list[str]) -> str:
+    body = "".join(
+        "<a:tr>"
+        + "".join(
+            f"<a:tc><a:txBody><a:p><a:r><a:t>{c}</a:t></a:r></a:p></a:txBody></a:tc>" for c in r
+        )
+        + "</a:tr>"
+        for r in rows
+    )
+    return f"<p:graphicFrame><a:graphic><a:tbl>{body}</a:tbl></a:graphic></p:graphicFrame>"
+
+
+def group(*shapes: str) -> str:
+    return f"<p:grpSp>{''.join(shapes)}</p:grpSp>"
+
+
+def slide(*shapes: str, show: str = "", root: str = "sld") -> str:
+    attr = f' show="{show}"' if show else ""
+    return (
+        f'<p:{root} xmlns:p="{_P}" xmlns:a="{_A}" xmlns:mc="{_MC}"{attr}>'
+        f"<p:cSld><p:spTree>{''.join(shapes)}</p:spTree></p:cSld></p:{root}>"
+    )
+
+
+def notes(*paragraphs: str) -> str:
+    return slide(shape("7", ph="sldNum"), shape(*paragraphs, ph="body"), root="notes")
+
+
+def pptx(
+    slides: dict[int, str],
+    *,
+    order: list[int] | None = None,
+    note_parts: dict[int, str] | None = None,
+    extra: dict[str, str | bytes] | None = None,
+) -> bytes:
+    """A presentation: `slides` by file number, shown in `order` (default: by number);
+    `note_parts` gives the notes of a slide file number."""
+    ids = order or sorted(slides)
+    listed = "".join(f'<p:sldId id="{256 + i}" r:id="rId{n}"/>' for i, n in enumerate(ids))
+    parts: dict[str, str | bytes] = {
+        "ppt/presentation.xml": f'<p:presentation xmlns:p="{_P}" xmlns:r="{_REL}">'
+        f"<p:sldIdLst>{listed}</p:sldIdLst></p:presentation>",
+        "ppt/_rels/presentation.xml.rels": _rels(
+            *((f"rId{n}", "slide", f"slides/slide{n}.xml") for n in slides)
+        ),
+    }
+    for n, xml in slides.items():
+        parts[f"ppt/slides/slide{n}.xml"] = xml
+    for n, xml in (note_parts or {}).items():
+        parts[f"ppt/notesSlides/notesSlide{n}.xml"] = xml
+        parts[f"ppt/slides/_rels/slide{n}.xml.rels"] = _rels(
+            ("rId1", "notesSlide", f"../notesSlides/notesSlide{n}.xml")
+        )
+    parts.update(extra or {})
+    return package(parts)
+
+
+def deck_pptx() -> bytes:
+    """The file of message 102 (functional 1): three slides, the second hidden."""
+    return pptx(
+        {
+            1: slide(shape("First step", "Second step"), shape("Plan", ph="title")),
+            2: slide(shape("HIDDEN-WORDS"), show="0"),
+            3: slide(shape("End", ph="ctrTitle"), slide_table(["A", "B"])),
+        },
+        note_parts={3: notes("Remember the demo")},
+    )
+
+
+def bomb_xlsx() -> bytes:
+    """Under 1 MB packed; the shared strings and the sheet hold over 100 MB together."""
+    return _bomb_office(
+        xlsx([("S", "", "")], shared=[]),
+        {
+            "xl/sharedStrings.xml": (f'<sst xmlns="{_MAIN}"><si><t>', "</t></si></sst>"),
+            "xl/worksheets/sheet1.xml": (
+                f'<worksheet xmlns="{_MAIN}"><sheetData><row><c t="str"><v>',
+                "</v></c></row></sheetData></worksheet>",
+            ),
+        },
+    )
+
+
+def bomb_pptx() -> bytes:
+    """Under 1 MB packed; two slides hold over 100 MB together."""
+    head = f'<p:sld xmlns:p="{_P}" xmlns:a="{_A}"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>'
+    tail = "</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+    return _bomb_office(
+        pptx({1: "", 2: ""}),
+        {"ppt/slides/slide1.xml": (head, tail), "ppt/slides/slide2.xml": (head, tail)},
+    )
+
+
+def _bomb_office(base: bytes, big: dict[str, tuple[str, str]]) -> bytes:
+    """`base` with the parts of `big` replaced, each holding its share of just over the limit."""
+    piece = b"a" * (1024 * 1024)
+    out = BytesIO()
+    with (
+        zipfile.ZipFile(BytesIO(base)) as source,
+        zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive,
+    ):
+        for name in source.namelist():
+            if name not in big:
+                archive.writestr(name, source.read(name))
+        for name, (head, tail) in big.items():
+            with archive.open(name, "w") as member:
+                member.write(head.encode())
+                for _ in range(MAX_EXPANDED_BYTES // len(piece) // len(big) + 1):
+                    member.write(piece)
+                member.write(tail.encode())
     return out.getvalue()

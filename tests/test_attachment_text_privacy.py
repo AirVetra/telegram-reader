@@ -10,23 +10,34 @@ Telegram. Synthetic names only; the lists, the home and the temporary folder liv
 import ast
 from pathlib import Path
 
+import attachment_files as files
 import pytest
 from attachment_scene import (
     ANNA_SCENE,
     BORIS_SCENE,
     NEW_CLIENT_Y,
+    TEST_CHANNEL_SCENE,
     TRIP_GROUP,
+    TRIP_PROTECTED,
+    add_office_file,
+    add_office_scene,
     add_privacy_scene,
     add_scene,
 )
 from default_access_world import CREDS, call, lists, serve
 from fakes import FakeTelegram, unread_chat
 
-from tg_reader import errors, secrets_store
+from tg_reader import errors, formatting, secrets_store
 from tg_reader.telegram import reader
+from tg_reader.telegram.models import ChatInfo, ChatKind
 
 SRC = Path(reader.__file__).resolve().parents[1]
-FEATURE_MODULES = ("attachments.py", "attachment_extract.py", "attachment_child.py")
+FEATURE_MODULES = (  # spec 035 added the last module
+    "attachments.py",
+    "attachment_extract.py",
+    "attachment_child.py",
+    "attachment_office.py",
+)
 WRITE_NAMES = {"NamedTemporaryFile", "mkstemp", "write_bytes", "write_text", "tempfile"}
 
 
@@ -228,6 +239,7 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
     "saved_by_tag": {"tag": "x"},
     "chat_folders": {},
     "folder_chats": {"folder": "Family"},
+    "folder_digest": {"folder": "Family"},  # changed on purpose by spec 034
     # Changed on purpose by spec 018: one more tool, `list_topics` (a person chat has no topics).
     "list_topics": {"chat": ANNA_SCENE.chat_id},
     # Changed on purpose by spec 026: one more tool, `people_counts` (old text ended above).
@@ -247,3 +259,169 @@ async def test_every_other_tool_sends_no_download(fake: FakeTelegram, tmp_path: 
     for name, args in OTHER_TOOL_ARGS.items():
         await call(server, name, **args)
     assert downloads(fake) == []
+
+
+# --- spec 035: the same rules for XLSX and PPTX --------------------------------------------------
+# @spec: 035-spreadsheets-and-presentations
+
+CLIENT_X = ChatInfo(-1001, ChatKind.GROUP, "Client Project X", None, False)
+
+
+def office_world(*, trip_protected: bool = False) -> FakeTelegram:
+    """The scene of functional 035 section 1 and the chats of its criteria 2.6."""
+    secrets_store.save(CREDS)
+    fake = FakeTelegram()
+    add_scene(fake)
+    add_office_scene(fake)
+    add_privacy_scene(fake, trip_protected=trip_protected)
+    budget = files.budget_xlsx()
+    deck = files.deck_pptx()
+    add_office_file(fake, 13, "secret.xlsx", budget, protected=True)
+    add_office_file(fake, 15, "timer.pptx", deck, timer=True)
+    fake.messages[NEW_CLIENT_Y.chat_id] = []
+    add_office_file(fake, 3, "y.pptx", deck, chat=NEW_CLIENT_Y)
+    fake.messages[TEST_CHANNEL_SCENE.chat_id] = []
+    add_office_file(
+        fake, 10, "news.xlsx", budget, chat=TEST_CHANNEL_SCENE, sender=TEST_CHANNEL_SCENE
+    )
+    trip = TRIP_PROTECTED if trip_protected else TRIP_GROUP
+    fake.messages[trip.chat_id] = []
+    if trip_protected:
+        add_office_file(fake, 14, "trip.xlsx", budget, chat=trip)
+    else:
+        add_office_file(fake, 12, "plan.xlsx", budget, chat=trip, sender=BORIS_SCENE)
+    fake.dialogs.append(CLIENT_X)
+    add_office_file(fake, 5, "x.xlsx", budget, chat=CLIENT_X)
+    return fake
+
+
+async def ask_office(
+    fake: FakeTelegram, tmp_path: Path, chat: int | str, message: int, **kwargs: str
+) -> tuple[bool, str]:
+    server = serve(fake, lists(tmp_path, **kwargs))
+    return await call(server, "attachment_text", chat=chat, messages=[message])
+
+
+def no_request(fake: FakeTelegram) -> bool:
+    return downloads(fake) == []
+
+
+async def test_035_excluded_chat(tmp_path: Path) -> None:
+    """AC6.1"""
+    fake = office_world()
+    excluded = f"{CLIENT_X.chat_id} Client Project X\n"
+    answer = await ask_office(fake, tmp_path, CLIENT_X.chat_id, 5, excluded=excluded)
+    assert answer == (True, errors.CHAT_EXCLUDED)
+    assert no_request(fake)
+
+
+async def test_035_closed_chat(tmp_path: Path) -> None:
+    """AC6.2"""
+    fake = office_world()
+    fake.dialogs.remove(NEW_CLIENT_Y)
+    server = serve(fake, lists(tmp_path, opened="mode: review\n"))
+    assert not (await call(server, "read_messages", chat=ANNA_SCENE.chat_id))[0]  # review day
+    fake.add_chat(NEW_CLIENT_Y)
+    answer = await call(server, "attachment_text", chat=NEW_CLIENT_Y.chat_id, messages=[3])
+    assert answer == (True, errors.CHAT_NOT_OPEN)
+    assert no_request(fake)
+
+
+async def test_035_chat_not_found(tmp_path: Path) -> None:
+    """AC6.3"""
+    fake = office_world()
+    answer = await ask_office(fake, tmp_path, "@no_such_chat_test", 1)
+    assert answer == (True, "Chat not found: @no_such_chat_test.")
+    assert no_request(fake)
+
+
+async def test_035_public_channel_not_joined(tmp_path: Path) -> None:
+    """AC6.4"""
+    fake = office_world()
+    is_error, text = await ask_office(fake, tmp_path, "@test_channel", 10)
+    assert not is_error and "Row 2: A=Rent | B=1200" in text
+    assert fake.public["test_channel"].joined is False
+    assert not any(word in name for name, _ in fake.calls for word in ("join", "leave", "send"))
+
+
+@pytest.mark.parametrize(
+    ("number", "chat", "protected_group", "notice"),
+    [
+        (14, TRIP_GROUP.chat_id, True, errors.PROTECTED_MESSAGE),
+        (13, ANNA_SCENE.chat_id, False, errors.PROTECTED_MESSAGE),
+    ],
+    ids=["chat", "message"],
+)
+async def test_035_protected(
+    tmp_path: Path, number: int, chat: int, protected_group: bool, notice: str
+) -> None:
+    """AC6.5 and AC6.6"""
+    fake = office_world(trip_protected=protected_group)
+    is_error, text = await ask_office(fake, tmp_path, chat, number)
+    assert not is_error and f"  {notice}" in text.split("\n")
+    assert "Rent" not in text
+    assert [n for n, _ in fake.calls if n == "fetch_file"] == []
+
+
+async def test_035_timer(tmp_path: Path) -> None:
+    """AC6.7"""
+    fake = office_world()
+    is_error, text = await ask_office(fake, tmp_path, ANNA_SCENE.chat_id, 15)
+    assert not is_error and f"  {errors.HAS_TIMER}" in text.split("\n")
+    assert [n for n, _ in fake.calls if n == "fetch_file"] == []
+
+
+async def test_035_hidden_sender(tmp_path: Path) -> None:
+    """AC6.8"""
+    fake = office_world()
+    excluded = f"{BORIS_SCENE.chat_id} Boris Test\n"
+    is_error, text = await ask_office(fake, tmp_path, TRIP_GROUP.chat_id, 12, excluded=excluded)
+    assert not is_error and "Row 2: A=Rent | B=1200" in text
+    assert "a hidden sender" in text and "Boris Test" not in text
+    assert formatting.HEADER in text
+
+
+async def test_035_nothing_on_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC7.1: with a temporary home and temporary folder, the listing stays equal."""
+    home, temp, folder = tmp_path / "home", tmp_path / "tmp", tmp_path / "lists"
+    for path in (home, temp):
+        path.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TMPDIR", str(temp))
+    server = serve(office_world(), lists(folder))
+    before = listing(tmp_path)
+    is_error, text = await call(
+        server, "attachment_text", chat=ANNA_SCENE.chat_id, messages=[101, 102]
+    )
+    assert not is_error and "A=Rent" in text and "Remember the demo" in text
+    assert listing(tmp_path) == before
+    for path in (home, temp, folder):
+        for item in path.rglob("*"):
+            if item.is_file():
+                data = item.read_bytes()
+                for word in (b"Rent", b"Remember the demo", b"budget.xlsx", b"deck.pptx"):
+                    assert word not in data
+
+
+async def test_035_second_download(tmp_path: Path) -> None:
+    """AC7.2"""
+    fake = office_world()
+    server = serve(fake, lists(tmp_path))
+    for _ in range(2):
+        answer = await call(server, "attachment_text", chat=ANNA_SCENE.chat_id, messages=[101])
+        assert not answer[0]
+    assert [n for n, _ in fake.calls if n == "fetch_file"] == ["fetch_file", "fetch_file"]
+
+
+async def test_035_request_kinds(tmp_path: Path) -> None:
+    """AC7.3"""
+    fake = office_world()
+    unread = unread_chat(ANNA_SCENE.chat_id, ANNA_SCENE.kind, "Anna Test", count=3)
+    fake.dialogs = [unread if c.chat_id == ANNA_SCENE.chat_id else c for c in fake.dialogs]
+    is_error, text = await ask_office(fake, tmp_path, ANNA_SCENE.chat_id, 101)
+    assert not is_error and "A=Rent" in text
+    kinds = {name for name, _ in fake.calls}
+    assert "fetch_file" in kinds
+    assert kinds <= READING_KINDS | {"attachment_facts", "fetch_file"}, kinds
+    assert not [k for k in kinds if any(w in k for w in BANNED_WORDS)]
+    assert fake.write_requests == []

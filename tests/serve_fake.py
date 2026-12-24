@@ -828,11 +828,98 @@ def main() -> None:
             ]
         elif folders_scene == "shared":
             fake.folders = [FolderRule("Family", frozenset({-62}), is_chatlist=True)]
+    # Spec 034 scene for `folder_digest`, only when TG_FAKE_DIGEST_SCENE is set. Folder
+    # "Channels" holds "Trip Group Test" (active), "Family Group" (silent: its last message
+    # is 30 hours old), "Muted Archived Test" (muted and archived) and "Work Forum" (a
+    # forum whose topic 2 the test's exclusion list closes with a `topic:` line); folder
+    # "Work" holds "Anna Test", who is outside "Channels" — the test's list excludes
+    # "folder: Work", so she is closed too. Times are relative to the real clock.
+    if os.environ.get("TG_FAKE_DIGEST_SCENE") == "1":
+        now = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
+
+        def _ago(hours: float) -> datetime.datetime:
+            return now - datetime.timedelta(hours=hours)
+
+        person, group, supergroup = ChatKind.PERSON, ChatKind.GROUP, ChatKind.SUPERGROUP
+        anna = unread_chat(4301, person, "Anna Test", last=_ago(1), last_out=False, last_id=5)
+        trip = unread_chat(-1301, group, "Trip Group Test", last=_ago(1), last_out=False, last_id=9)
+        family = unread_chat(-1302, group, "Family Group", last=_ago(30), last_out=False, last_id=4)
+        muted_archived = unread_chat(
+            -1303,
+            group,
+            "Muted Archived Test",
+            last=_ago(2),
+            last_out=False,
+            mute=True,
+            archived=True,
+            last_id=3,
+        )
+        forum_chat = unread_chat(
+            -1304, supergroup, "Work Forum", last=_ago(1), last_out=False, last_id=6
+        )
+        forum = replace(forum_chat, forum=True)
+        fake.dialogs = [anna, trip, family, muted_archived, forum]
+        fake.folders = [
+            FolderRule(
+                "Channels",
+                frozenset({trip.chat_id, family.chat_id, muted_archived.chat_id, forum.chat_id}),
+            ),
+            FolderRule("Work", frozenset({anna.chat_id})),
+        ]
+        fake.errors.clear()
+        fake.messages[trip.chat_id] = [
+            MessageInfo(
+                9, _ago(1), "Boris Test", None, "the cabin is booked", link="https://t.me/c/1301/9"
+            ),
+            MessageInfo(
+                8, _ago(3), "Anna Test", None, "which weekend?", link="https://t.me/c/1301/8"
+            ),
+            MessageInfo(7, _ago(5), "Boris Test", None, "older plan", link="https://t.me/c/1301/7"),
+            MessageInfo(6, _ago(7), "Anna Test", None, "oldest plan", link="https://t.me/c/1301/6"),
+        ]
+        fake.messages[muted_archived.chat_id] = [
+            MessageInfo(
+                3, _ago(2), "Anna Test", None, "archived hello", link="https://t.me/c/1303/3"
+            ),
+        ]
+        fake.messages[forum.chat_id] = [
+            MessageInfo(
+                6,
+                _ago(1),
+                "Anna Test",
+                None,
+                "agenda for monday",
+                topic_id=1,
+                link="https://t.me/c/1304/6",
+            ),
+            MessageInfo(
+                5,
+                _ago(2),
+                "Boris Test",
+                None,
+                "secret topic words",
+                topic_id=2,
+                link="https://t.me/c/1304/5",
+            ),
+        ]
+        from fakes import FakeTopic
+
+        fake.topics[forum.chat_id] = {
+            1: FakeTopic("General"),
+            2: FakeTopic("Secret"),
+        }
+
     # Spec 023 (extended on purpose by spec 023): "Anna Test" (4200) with the file messages 70, 71,
     # 74 to 78 of functional spec 023 section 1; message 500 does not exist.
     from attachment_scene import add_scene
 
     add_scene(fake)
+
+    # Spec 035 verify (additive, default off): messages 101 to 104 (XLSX, PPTX, old formats).
+    if os.environ.get("TG_FAKE_ATT_OFFICE"):
+        from attachment_scene import add_office_scene
+
+        add_office_scene(fake)
 
     # Spec 023 verify (additive, default off): the privacy scene of slice 5. TG_FAKE_ATT_PRIVACY=1
     # adds it with "Trip Group Test" (-1100) holding message 12 by "Boris Test"; "protected" makes
@@ -1111,6 +1198,27 @@ def main() -> None:
         fake.errors.clear()
         fake.notify_defaults_value = NotifyDefaults(users=False, groups=False, channels=False)
 
+    # Spec 033 stdio scene: chats for the `unread_chats(chat=…)` checks. -901 stays closed
+    # by the review gate (the record written below knows every other dialog chat), -902 is
+    # put on the temporary exclusion list by the driver. Synthetic names only.
+    if os.environ.get("TG_FAKE_UNREAD_NAMED_SCENE") == "1":
+        _last = _utc(2026, 12, 24, 9, 0)
+        fake.dialogs += [
+            unread_chat(9101, ChatKind.PERSON, "Kino Market Test", count=4, mentions=1,
+                        last=_last, username="kino_market"),
+            unread_chat(9102, ChatKind.PERSON, "Read Chat Test", count=0, last=_last),
+            unread_chat(9103, ChatKind.PERSON, "Marked Test", count=0, marked_unread=True,
+                        last=_last),
+            unread_chat(9104, ChatKind.PERSON, "Muted Test", count=2, last=_last, mute=True),
+            unread_chat(9105, ChatKind.PERSON, "Kino Маркет", count=1, last=_last),
+            unread_chat(9106, ChatKind.PERSON, "777777", count=3, last=_last),
+            unread_chat(-901, ChatKind.PERSON, "Waiting Test", count=5, last=_last),
+            unread_chat(-902, ChatKind.PERSON, "Hidden Test", count=5, last=_last),
+        ] + [
+            unread_chat(9200 + n, ChatKind.PERSON, f"Spec0 Chat {n}", count=1, last=_last)
+            for n in range(25)
+        ]  # fmt: skip
+
     # Never read a real excluded-chats.txt: use the test's temporary list, or an
     # empty one in a new temporary folder, next to an empty opened-chats.txt (a missing file of
     # either fails closed).
@@ -1124,6 +1232,24 @@ def main() -> None:
         list_path = Path(tempfile.mkdtemp()) / "excluded-chats.txt"
         list_path.touch()
         (list_path.parent / "opened-chats.txt").touch()
+
+    if os.environ.get("TG_FAKE_UNREAD_NAMED_SCENE") == "1":
+        # Review mode opens every dialog chat but -901; the record is its baseline.
+        import json
+
+        known = sorted({c.chat_id for c in fake.dialogs} - {-901})
+        (list_path.parent / "opened-chats.txt").write_text("mode: review\n", encoding="utf-8")
+        (list_path.parent / "known-chats.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "account": 123456789,
+                    "review_day": "2026-12-24T00:00:00Z",
+                    "chats": known,
+                }
+            ),
+            encoding="utf-8",
+        )
 
     # Spec 020: always an explicit CallLog; the default folder must never be used in this process.
     import tempfile
@@ -1149,6 +1275,7 @@ def main() -> None:
                 "read_period", "poll_voters",
                 "waiting_chats",  # spec 028
                 "unanswered_mentions",  # spec 031
+                "folder_digest",  # spec 034
             }
         ),
     )  # fmt: skip

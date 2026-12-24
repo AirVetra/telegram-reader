@@ -21,6 +21,7 @@ from call_log_world import (
 )
 from fakes import unread_chat
 
+from tg_reader.access import FolderRule
 from tg_reader.call_log import LINE_PATTERN
 from tg_reader.telegram.models import ChatKind, GlobalPage, Hit, PostHit, PostsPage
 
@@ -73,6 +74,7 @@ async def run_every_action(server: object, fake: object) -> None:
         ("read_replies", {"chat": GROUP.chat_id, "message": 20}),
         ("unanswered_mentions", {}),  # changed on purpose by spec 031
         ("unanswered_mentions", {"chat": GROUP.chat_id, "limit": 51}),  # spec 031
+        ("folder_digest", {"folder": "Family", "since": "2019-03-04"}),  # spec 034
     ]
     for tool, args in calls:
         await call(server, tool, **args)  # type: ignore[arg-type]
@@ -105,6 +107,7 @@ async def test_log_holds_no_planted_text(tmp_path: Path, caplog: pytest.LogCaptu
     fake.senders["walter_hidden"] = ANNA.__class__(
         99, ChatKind.PERSON, "Walter Hidden", "walter_hidden", False
     )
+    fake.folders = [FolderRule("Family", frozenset({GROUP.chat_id, ANNA.chat_id}))]  # spec 034
     caplog.set_level(logging.DEBUG)
     server, folder = logged_server(
         fake, tmp_path, excluded=f"{SECRET.chat_id}\n", opened="mode: review\n"
@@ -114,7 +117,7 @@ async def test_log_holds_no_planted_text(tmp_path: Path, caplog: pytest.LogCaptu
     await run_every_action(server, fake)
 
     lines = read_log(folder)
-    assert len(lines) == 18  # changed on purpose by spec 031: two unanswered_mentions rows
+    assert len(lines) == 19  # changed on purpose by spec 034: one folder_digest row
     assert all(LINE_PATTERN.match(text) for text in lines), lines
     haystacks = {
         "the log file": (folder / "calls.log").read_text(encoding="utf-8"),

@@ -283,6 +283,14 @@ def more_chats_match(n: int) -> str:
     return f"{n} more chats match; use a more exact text."
 
 
+def words_match_intro() -> str:
+    return "These chats match some of its words:"
+
+
+def more_words_match(n: int) -> str:
+    return f"{n} more chats match some of the words; use a more exact text."
+
+
 def more_unread_chats(n: int) -> str:
     return (
         f"{n} more chats have unread messages; "
@@ -944,7 +952,7 @@ HAS_TIMER = "This file has a timer, so the reader does not open it."
 NO_FILE = "This message has no file to read."
 TYPE_NOT_SUPPORTED = (
     "This file type is not supported. "
-    "The reader can read PDF, DOCX and text files (txt, md, csv, tsv, json, log)."
+    "The reader can read PDF, DOCX, XLSX, PPTX and text files (txt, md, csv, tsv, json, log)."
 )
 TOO_BIG = "This file is too large to read. The limit is 20 MB."
 GIVE_MESSAGE_NUMBERS = "Give between 1 and 3 message numbers."
@@ -954,6 +962,8 @@ NO_TEXT = (
     "This PDF has no text the reader can read. "
     "It may be a scan. Reading text from pictures is not supported."
 )
+# Spec 035: the "no text" line of XLSX and PPTX (the line above names a PDF and a scan).
+NO_TEXT_OFFICE = "This file has no text the reader can read."
 PASSWORD = "This file is protected by a password, so it cannot be read."  # noqa: S105
 COULD_NOT_READ = "This file could not be read. It may be damaged or not of the type its name says."
 TOO_BIG_OPENED = "This file is too large to read once opened. The limit is 100 MB of content."

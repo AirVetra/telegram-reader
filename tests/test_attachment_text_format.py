@@ -91,12 +91,13 @@ def test_one_page_pdf_and_big_sizes() -> None:
     assert "  File: PDF, 1 page, 20,480 KB" in text.split("\n")
 
 
+# Changed on purpose by spec 035: the unsupported file was "data.xlsx".
 def test_notice_block_has_no_file_line_and_keeps_label_and_link() -> None:
-    item = AttachmentItem(message(74, 30, "[file: data.xlsx]"), notice=errors.TYPE_NOT_SUPPORTED)
+    item = AttachmentItem(message(74, 30, "[file: data.xls]"), notice=errors.TYPE_NOT_SUPPORTED)
     answer = formatting.attachment_text_answer(AttachmentResult((item,), ()))
     assert answer.text.split("\n")[2:] == [
         "#74  2026-12-18 09:30  Anna Test",
-        "  [file: data.xlsx]",
+        "  [file: data.xls]",
         f"  {errors.TYPE_NOT_SUPPORTED}",
         link(74),
     ]

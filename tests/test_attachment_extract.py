@@ -211,3 +211,80 @@ def test_docx_stream_cap_stops_a_stream_with_a_small_declared_size() -> None:
     with pytest.raises(ex.TooBigOpened):
         while capped.read(1 << 20):
             pass
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32"])
+def test_docx_dtd_in_a_wide_encoding_is_damaged(encoding: str) -> None:
+    """The byte search for a DTD cannot see a UTF-16 or UTF-32 part, so it is refused."""
+    with pytest.raises(ex.Damaged):
+        ex.read_docx(files.entity_docx(encoding))
+
+
+def test_docx_utf8_with_non_ascii_text_reads_as_before() -> None:
+    assert ex.read_docx(files.docx(files.para("Zoë — 1 €"))).text == "Zoë — 1 €"
+
+
+# --- spec 035, slice 2: the shared guard of XLSX and PPTX ------------------------------------
+
+
+def _read_part(package: ex.OfficePackage, name: str) -> int:
+    with package.part(name) as stream:
+        total = 0
+        while chunk := stream.read(1 << 20):
+            total += len(chunk)
+    return total
+
+
+def test_two_parts_that_pass_alone_fail_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ex, "MAX_EXPANDED_BYTES", 1000)
+    data = files.package({"a.xml": b"a" * 600, "b.xml": b"b" * 600})
+    assert _read_part(ex.OfficePackage(data), "a.xml") == 600
+    assert _read_part(ex.OfficePackage(data), "b.xml") == 600
+    package = ex.OfficePackage(data)
+    _read_part(package, "a.xml")
+    with pytest.raises(ex.TooBigOpened):
+        _read_part(package, "b.xml")
+
+
+def test_a_part_read_twice_counts_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ex, "MAX_EXPANDED_BYTES", 1000)
+    package = ex.OfficePackage(files.package({"a.xml": b"a" * 600}))
+    _read_part(package, "a.xml")
+    with pytest.raises(ex.TooBigOpened):
+        _read_part(package, "a.xml")
+
+
+def test_more_than_10_000_members_is_too_big() -> None:
+    assert ex.MAX_MEMBERS == 10_000
+    ex.OfficePackage(files.package({f"m{i}": b"" for i in range(10_000)}))
+    with pytest.raises(ex.TooBigOpened):
+        ex.OfficePackage(files.package({f"m{i}": b"" for i in range(10_001)}))
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_a_dtd_in_a_part_is_damaged_in_utf8_and_utf16(encoding: str) -> None:
+    xml = '<!DOCTYPE a [<!ENTITY x "boom">]><a>&x;</a>'.encode(encoding)
+    package = ex.OfficePackage(files.package({"a.xml": xml}))
+    with pytest.raises(ex.Damaged):
+        _read_part(package, "a.xml")
+
+
+def test_two_parts_with_the_same_name_are_damaged() -> None:
+    """Open XML part names are equal whatever their case; a ZIP with two of them is damaged
+    (the last one must not win)."""
+    import zipfile
+
+    for names in (("a.xml", "a.xml"), ("a.xml", "A.XML")):
+        out = BytesIO()
+        with zipfile.ZipFile(out, "w") as archive:
+            for name in names:
+                archive.writestr(name, b"<a/>")
+        with pytest.raises(ex.Damaged):
+            ex.OfficePackage(out.getvalue())
+
+
+def test_ole_with_an_encrypted_package_is_password_and_any_other_ole_is_damaged() -> None:
+    with pytest.raises(ex.PasswordProtected):
+        ex.OfficePackage(files.ole_password_file())
+    with pytest.raises(ex.Damaged):
+        ex.OfficePackage(files.ole_other_file())

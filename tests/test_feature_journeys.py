@@ -203,8 +203,17 @@ async def test_number_and_folder_exclusion_close_the_chat_in_find_read_and_searc
         "-3  group  Test Group 3",
         "-4  group  Test Group 4",
     ]
-    assert text_of(await call(server, "find_chats", text="Test Group 2")) == (
-        'No chat matches "Test Group 2".'
+    # Spec 033: the excluded chat -2 stays invisible; the word fallback lists the open
+    # chats that hold "test" and "group" (two words before one).
+    assert text_of(await call(server, "find_chats", text="Test Group 2")) == "\n".join(
+        [
+            formatting.HEADER,
+            'No chat matches "Test Group 2".',
+            "These chats match some of its words:",
+            "-3  group  Test Group 3",
+            "-4  group  Test Group 4",
+            "-1001  channel  Test Channel  @test_channel_1",
+        ]
     )
     for chat_id in (-1, -2):
         for tool, extra in (("read_messages", {}), ("search_chat", {"words": "budget"})):

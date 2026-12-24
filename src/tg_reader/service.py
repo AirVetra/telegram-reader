@@ -74,7 +74,7 @@ from tg_reader.errors import (
     TopicExcluded,
     TopicNameNotUnique,
 )
-from tg_reader.names import SAVED_MESSAGES, display_name
+from tg_reader.names import SAVED_MESSAGES, display_name, fold_variants, folds
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import (
     HIDDEN_FORWARD,
@@ -109,6 +109,7 @@ type ClientFactory = Callable[[Credentials], TelegramPort]
 
 CHAT_LIST_TTL_SECONDS = 60.0
 MAX_FIND_RESULTS = 20
+MAX_FALLBACK = 10  # chats the word fallback of find chats lists (spec 033)
 MAX_READ_LIMIT = 100
 MAX_SEARCH_LIMIT = 50
 MAX_SCANNED = 3000  # messages one filtered search looks at
@@ -546,19 +547,76 @@ async def call_context(
 
 @dataclass(frozen=True)
 class FindResult:
-    """`chats`: at most 20, in Telegram order. `more`: matches beyond them."""
+    """`chats`: at most 20, in Telegram order. `more`: matches beyond them.
+    `by_words` (spec 033): the whole text matched nothing and `chats` hold some of its
+    words instead; `more` counts the chats beyond the fallback cap."""
 
     chats: list[ChatInfo]
     more: int
+    by_words: bool = False
 
 
-def _matches(chat: ChatInfo, needle: str) -> bool:
+def _shown(chat: ChatInfo) -> str:
     # The name shown in the answer: Saved Messages has the owner's own name in Telegram.
-    shown = SAVED_MESSAGES if chat.kind is ChatKind.SAVED_MESSAGES else display_name(chat.name)
+    return SAVED_MESSAGES if chat.kind is ChatKind.SAVED_MESSAGES else display_name(chat.name)
+
+
+def _matches(chat: ChatInfo, needle: str, forms: frozenset[str]) -> bool:
+    """Today's comparison OR the folded one (spec 033): nothing that matched before is lost."""
+    shown = _shown(chat)
     handle = needle.removeprefix("@")
     if needle in shown.casefold():
         return True
-    return bool(handle) and chat.username is not None and handle in chat.username.casefold()
+    if handle and chat.username is not None and handle in chat.username.casefold():
+        return True
+    return any(n in f for n in forms for f in folds(shown))
+
+
+def _exact(chat: ChatInfo, forms: frozenset[str]) -> bool:
+    """A folded form of the chat name equals a folded form of the whole text (spec 033)."""
+    return bool(forms & folds(_shown(chat)))
+
+
+_FALLBACK_EDGE = re.compile(r"^[^a-z0-9]+|[^a-z0-9]+$")
+_FALLBACK_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz")
+
+
+def _fallback_words(needle: str) -> list[tuple[str, ...]]:
+    """The folded variants of each word of `needle` that has 4 or more folded letters.
+
+    A word is a part between spaces; its edges are stripped of what is not a letter or a
+    digit, so "кино," still gives "kino". Each entry is the variant tuple of one distinct
+    word, primary first.
+    """
+    words: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = set()
+    for word in needle.split():
+        variants = fold_variants(word)
+        if not variants:
+            continue
+        stripped = tuple(_FALLBACK_EDGE.sub("", form) for form in variants)
+        if not stripped[0] or sum(ch in _FALLBACK_LETTERS for ch in stripped[0]) < 4:
+            continue
+        if stripped not in seen:
+            seen.add(stripped)
+            words.append(stripped)
+    return words
+
+
+def _word_scores(pool: list[ChatInfo], needle: str) -> list[tuple[ChatInfo, int]]:
+    """The access-filtered chats holding at least one fallback word, with the count of
+    their matching words (spec 033). The same folded comparison as `_matches`, variants
+    included; the @username test does not apply to words."""
+    words = _fallback_words(needle)
+    if not words:
+        return []
+    scored = []
+    for chat in pool:
+        name_forms = folds(_shown(chat))
+        count = sum(1 for variants in words if any(n in f for n in variants for f in name_forms))
+        if count:
+            scored.append((chat, count))
+    return scored
 
 
 async def find_chats(
@@ -574,12 +632,27 @@ async def find_chats(
     """
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         needle = display_name(text).casefold()
+        forms = folds(text)
         # A text empty after the rule matches no chat (`"" in name` would match every chat).
-        matches = (
-            [chat for chat in ctx.access.filter(ctx.chats) if _matches(chat, needle)]
-            if needle
-            else []
-        )
+        pool = ctx.access.filter(ctx.chats)
+        matches = [chat for chat in pool if _matches(chat, needle, forms)] if needle else []
+        # Exact folded matches first; the sort is stable, so the chat-list order stays inside
+        # each group (spec 033).
+        if forms:
+            matches.sort(key=lambda chat: not _exact(chat, forms))
+        # The word fallback (spec 033): only when the whole text matched nothing, the text
+        # holds two or more words and is not an @name.
+        by_words = False
+        fallback_more = 0
+        if not matches and needle and not text.startswith("@") and len(needle.split()) >= 2:
+            scored = _word_scores(pool, needle)
+            if scored:
+                # More matching words first; the sort is stable, so the chat-list order
+                # stays inside each count.
+                scored.sort(key=lambda item: -item[1])
+                by_words = True
+                fallback_more = max(0, len(scored) - MAX_FALLBACK)
+                matches = [chat for chat, _count in scored[:MAX_FALLBACK]]
         handle = text.removeprefix("@")
         known = {chat.username.casefold() for chat in ctx.chats if chat.username}
         if (
@@ -593,6 +666,8 @@ async def find_chats(
                 fresh = await refresh_context(ctx)  # it may be a chat joined a moment ago
                 joined = {chat.chat_id: chat for chat in fresh.chats}
                 matches.extend(fresh.access.filter([joined.get(public.chat_id, public)]))
+    if by_words:
+        return FindResult(matches, fallback_more, by_words=True)
     return FindResult(matches[:MAX_FIND_RESULTS], max(0, len(matches) - MAX_FIND_RESULTS))
 
 
@@ -2046,6 +2121,7 @@ class UnreadQuery:
     kinds: frozenset[ChatKind] | None
     start: datetime.datetime | None
     include_muted: bool = False
+    chat: str | int | None = None  # spec 033: the other inputs do not apply then
 
 
 @dataclass(frozen=True)
@@ -2065,6 +2141,17 @@ class UnreadResult:
     topic_notes: frozenset[int] = frozenset()
 
 
+@dataclass(frozen=True)
+class UnreadChatResult:
+    """`unread_chats(chat=…)` (spec 033): the matched chats, `more` beyond 20, `defaults`
+    for the muted word and `topic_notes` for the excluded-topic note."""
+
+    chats: tuple[ChatInfo, ...]
+    more: int
+    defaults: NotifyDefaults
+    topic_notes: frozenset[int] = frozenset()
+
+
 def validate_unread(
     limit: int,
     chat_type: str | None,
@@ -2073,8 +2160,15 @@ def validate_unread(
     now: datetime.datetime | None = None,
     *,
     include_muted: bool = False,
+    chat: str | int | None = None,
 ) -> UnreadQuery:
-    """Check the arguments before any connection, in the order of functional spec 2.4."""
+    """Check the arguments before any connection, in the order of functional spec 2.4.
+
+    With `chat` (spec 033) the overview inputs do not apply — functional 2.3 says they are
+    ignored, not refused — so their checks are skipped and only `chat` is kept.
+    """
+    if chat is not None:
+        return UnreadQuery(min(limit, MAX_UNREAD_LIMIT), None, None, include_muted, chat)
     if limit < 1:
         raise InvalidInput(errors.ASK_FOR_ONE_CHAT)
     if chat_type is not None and chat_type not in SEARCH_CHAT_TYPES:
@@ -2085,7 +2179,7 @@ def validate_unread(
         raise InvalidInput(errors.BAD_HOURS)
     start = parse_period(since_hours, since, now)  # an unreadable `since` fails here
     kinds = None if chat_type is None else SEARCH_CHAT_TYPES[chat_type]
-    return UnreadQuery(min(limit, MAX_UNREAD_LIMIT), kinds, start, include_muted)
+    return UnreadQuery(min(limit, MAX_UNREAD_LIMIT), kinds, start, include_muted, chat)
 
 
 def is_muted(chat: ChatInfo, defaults: NotifyDefaults) -> bool:
@@ -2138,6 +2232,43 @@ def _overview_order(chat: ChatInfo) -> tuple[int, bool, float, int]:
     )
 
 
+async def _named_unread(ctx: Context, waiter: FloodWaiter, chat: str | int) -> UnreadChatResult:
+    """The unread state of the chats `chat` names (spec 033).
+
+    Matching runs inside the access filter only, so an excluded or closed chat gives the
+    same no-match as an unknown text — the answer never shows that it exists. There is no
+    word fallback here: the answer names only the chats Claude asked about.
+    """
+    defaults = await waiter.call(ctx.client.notify_defaults)
+    pool = ctx.access.filter(ctx.chats)
+    text = str(chat).strip()
+    needle = display_name(text).casefold()
+    forms = folds(text) if needle else frozenset()
+    matched: list[tuple[ChatInfo, bool]] = []
+    if re.fullmatch(r"-?[0-9]+", text):
+        number = int(text)
+        found = next((c for c in pool if c.chat_id == number), None)
+        if found is not None:
+            matched.append((found, True))
+        elif needle:  # the digits are also a name: a chat named "777777" is still found
+            matched = [(c, _exact(c, forms)) for c in pool if _matches(c, needle, forms)]
+    elif text.startswith("@"):
+        handle = text[1:].casefold()
+        matched = [
+            (c, True) for c in pool if c.username is not None and c.username.casefold() == handle
+        ]
+    elif needle:
+        matched = [(c, _exact(c, forms)) for c in pool if _matches(c, needle, forms)]
+    # Exact matches first; the overview order inside each group (spec 033).
+    matched.sort(key=lambda item: (not item[1], _overview_order(item[0])))
+    chats = [chat for chat, _exact_flag in matched]
+    shown = chats[:MAX_FIND_RESULTS]
+    topic_notes = frozenset(c.chat_id for c in shown if ctx.access.excluded_topics(c))
+    return UnreadChatResult(
+        tuple(shown), max(0, len(chats) - MAX_FIND_RESULTS), defaults, topic_notes
+    )
+
+
 async def unread_chats(
     limit: int,
     client_factory: ClientFactory,
@@ -2150,18 +2281,28 @@ async def unread_chats(
     now: datetime.datetime | None = None,
     include_muted: bool = False,
     folder: str | None = None,
-) -> UnreadResult:
+    chat: str | int | None = None,
+) -> UnreadResult | UnreadChatResult:
     """The owner's chats with unread messages, newest last message first (tech spec 2.5).
 
     Excluded chats are removed first, by number and folder, so they are neither listed nor
     counted in `more`. Nothing here creates a `Readable` or sends a message request.
     With a `folder` (spec 029) only that folder's chats (the rule of spec 024, its own settings
-    included) are listed and counted, before the muted split.
+    included) are listed and counted, before the muted split. With `chat` (spec 033) the
+    answer is the unread state of the named chats only; the other inputs do not apply.
     """
-    query = validate_unread(limit, chat_type, since_hours, since, now, include_muted=include_muted)
+    query = validate_unread(
+        limit, chat_type, since_hours, since, now, include_muted=include_muted, chat=chat
+    )
     async with call_context(
-        client_factory, waiter, exclusion_path, cache, read_folders=folder is not None
+        client_factory,
+        waiter,
+        exclusion_path,
+        cache,
+        read_folders=folder is not None and chat is None,
     ) as ctx:
+        if chat is not None:
+            return await _named_unread(ctx, waiter, chat)
         # The folder after the list checks; without `read_folders`, `ctx.rules` is empty, so
         # the members are computed only when a folder is given (spec 029).
         rule = None if folder is None else _pick_folder(ctx, folder)
@@ -3619,6 +3760,14 @@ _EXTRACT_NOTICES: tuple[tuple[type[Exception], str], ...] = (
 )
 
 
+def _extract_notice(kind: attachments.Kind, error: Exception) -> str:
+    """The line for a file that could not be read; "no text" differs for XLSX and PPTX, because
+    the PDF and DOCX line names a PDF and a scan (spec 035)."""
+    if isinstance(error, attachment_extract.NoText) and kind in ("xlsx", "pptx"):
+        return errors.NO_TEXT_OFFICE
+    return next(text for type_, text in _EXTRACT_NOTICES if isinstance(error, type_))
+
+
 async def _read_file(
     kind: attachments.Kind,
     data: bytes,
@@ -3626,7 +3775,7 @@ async def _read_file(
     extractor: Extractor | None,
     remaining: float,
 ) -> attachment_extract.Extracted:
-    """The text of the bytes. Plain text is decoded here, off the event loop; PDF and DOCX go
+    """The text of the bytes. Plain text is decoded here, off the event loop; the other kinds go
     to the `extractor`, by default the child process (`attachment_child.run_in_child`); a
     `TimeoutError` at its deadline is for the caller (the time notice comes with the budget)."""
     if kind == "text":
@@ -3728,7 +3877,7 @@ async def attachment_text(
                 attachment_extract.Damaged,
                 attachment_extract.TooBigOpened,
             ) as exc:
-                notice = next(text for kind, text in _EXTRACT_NOTICES if isinstance(exc, kind))
+                notice = _extract_notice(verdict.kind, exc)
                 outcomes[number] = AttachmentItem(facts.message, notice=notice)
                 continue
             except TgError:

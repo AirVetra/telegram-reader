@@ -19,11 +19,13 @@ MAX_MESSAGES = 3
 ATTACHMENT_BUDGET = 30.0  # seconds
 STOP_TOLERANCE = 5.0  # seconds allowed for stopping
 
-type Kind = Literal["pdf", "docx", "text"]
+type Kind = Literal["pdf", "docx", "xlsx", "pptx", "text"]
 
 _KINDS: dict[str, Kind] = {
     "pdf": "pdf",
     "docx": "docx",
+    "xlsx": "xlsx",
+    "pptx": "pptx",
     "txt": "text",
     "md": "text",
     "csv": "text",
@@ -31,7 +33,14 @@ _KINDS: dict[str, Kind] = {
     "json": "text",
     "log": "text",
 }
-_TYPE_WORDS: dict[Kind, str] = {"pdf": "PDF", "docx": "DOCX", "text": "text"}
+_TYPE_WORDS: dict[Kind, str] = {
+    "pdf": "PDF",
+    "docx": "DOCX",
+    "xlsx": "XLSX",
+    "pptx": "PPTX",
+    "text": "text",
+}
+_COUNT_UNITS: dict[Kind, str] = {"xlsx": "sheet", "pptx": "slide"}  # other kinds count pages
 _KEPT_JOINERS = "\u200c\u200d"  # emoji and Persian text need them
 
 
@@ -136,3 +145,12 @@ def size_words(size_bytes: int) -> str:
 
 def page_words(pages: int) -> str:
     return "1 page" if pages == 1 else f"{count_words(pages)} pages"
+
+
+def count_words_for(kind: Kind, number: int) -> str:
+    """The count of the "File:" line: sheets of a spreadsheet, slides of a presentation, pages
+    otherwise (spec 035)."""
+    unit = _COUNT_UNITS.get(kind)
+    if unit is None:
+        return page_words(number)
+    return f"1 {unit}" if number == 1 else f"{count_words(number)} {unit}s"
