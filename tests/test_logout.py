@@ -8,7 +8,7 @@ from fakes import FakeTelegram
 
 from tg_reader import cli, errors, secrets_store
 from tg_reader.commands import logout
-from tg_reader.errors import Offline, TgError
+from tg_reader.errors import NotAnswering, Offline, TgError
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.reader import TelegramPort
 
@@ -76,12 +76,13 @@ def test_session_already_ended_is_cleaned(
 
 
 @BOTH
+@pytest.mark.parametrize("error", [Offline("ConnectionError"), NotAnswering("NotAnswering")])
 @pytest.mark.parametrize("method", ["connect", "get_me", "log_out"])
 def test_offline_removes_nothing(
-    remove_keys: bool, method: str, capsys: pytest.CaptureFixture[str]
+    remove_keys: bool, method: str, error: Offline, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fake = FakeTelegram()
-    fake.errors[method] = Offline("ConnectionError")
+    fake.errors[method] = error
     assert run(fake, remove_keys=remove_keys) == 1
     assert capsys.readouterr().out == errors.OFFLINE_SIGN_OUT + "\n"
     assert stored() == KEYS_AND_SESSION

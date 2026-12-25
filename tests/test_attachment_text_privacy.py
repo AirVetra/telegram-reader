@@ -251,6 +251,8 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
     "waiting_chats": {},  # changed on purpose by spec 028
     "unanswered_mentions": {},  # changed on purpose by spec 031
     "status": {},
+    # changed on purpose by spec 044: no voice extra here, so it answers before any fetch
+    "voice_text": {"chat": ANNA_SCENE.chat_id, "messages": [70]},
 }
 
 

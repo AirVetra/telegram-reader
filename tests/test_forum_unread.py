@@ -13,7 +13,7 @@ from catchup_world import ago, ask, chat, history, person, world
 from default_access_world import call, lists
 from fakes import FakeTelegram, FakeTopic
 
-from tg_reader.errors import FloodWait, Offline, TgError
+from tg_reader.errors import FloodWait, NotAnswering, Offline, TgError
 from tg_reader.server import build_server
 from tg_reader.telegram.models import ChatInfo, ChatKind
 
@@ -219,8 +219,8 @@ async def test_per_chat_stopped_by_a_long_wait_asks_nothing_and_labels_the_group
 # --- Telethon gives up after its own retries ---------------------------------
 
 
-def gave_up() -> ValueError:
-    return ValueError("Request was unsuccessful 6 time(s)")
+def gave_up() -> NotAnswering:
+    return NotAnswering("NotAnswering")
 
 
 async def test_a_request_telethon_gave_up_on_stops_the_topic_requests(
@@ -228,13 +228,13 @@ async def test_a_request_telethon_gave_up_on_stops_the_topic_requests(
 ) -> None:
     first, second = forum(-1001, "One Test", hours=1), forum(-1002, "Two Test", hours=2)
     fake = world(first, second)
-    fake.errors["forum_topics"] = gave_up()  # type: ignore[assignment]
+    fake.errors["forum_topics"] = gave_up()
     is_error, text = await ask(fake, tmp_path)
     assert not is_error
     for group in (first, second):
         assert "topic counts not available" in line(text, group)
     assert len(topic_calls(fake)) == 1
-    assert "topic count request given up (ValueError)" in caplog.text
+    assert "topic counts stopped (NotAnswering)" in caplog.text
     assert "One Test" not in caplog.text
 
 
@@ -244,7 +244,7 @@ async def test_a_request_telethon_gave_up_on_keeps_the_messages_of_per_chat(
     group = forum(hours=2)
     fake = world(person(1, count=1, hours=1), group)
     fake.messages = {1: history(1)}
-    fake.errors["forum_topics"] = gave_up()  # type: ignore[assignment]
+    fake.errors["forum_topics"] = gave_up()
     is_error, text = await ask(fake, tmp_path, per_chat=1)
     assert not is_error
     assert "text 1" in text

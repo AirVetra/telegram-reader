@@ -455,7 +455,9 @@ class FakeTelegram:
             )
             if by_sender and chat.allows(m):  # the reader skips excluded topics (spec 018)
                 if len(found) == limit:
-                    return MessagePage(tuple(found), True)
+                    second = m.date.replace(microsecond=0)
+                    split = bool(found) and found[-1].date.replace(microsecond=0) == second
+                    return MessagePage(tuple(found), True, not_shown_at=second if split else None)
                 found.append(m)
             if self.on_scan is not None:
                 self.on_scan()

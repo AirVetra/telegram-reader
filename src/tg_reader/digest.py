@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from tg_reader import errors, secrets_store
+from tg_reader import errors
 from tg_reader.errors import InvalidInput, LongWait, SessionEnded, SignInInvalid, TgError
 from tg_reader.formatting import (
     MAX_ANSWER,
@@ -252,7 +252,6 @@ async def folder_digest(
                 labelled = await label_topics(ctx, waiter, chat, hidden.messages)
                 entries.append(DigestEntry(chat, labelled, page.more, hidden.scanned_to))
         except SessionEnded as exc:
-            secrets_store.clear_session()
             raise SignInInvalid("SignInInvalid") from exc
     return DigestResult(tuple(entries), not_covered, query.start, wait_stop, defaults, gone=gone)
 

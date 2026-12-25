@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from tg_reader import secrets_store
 from tg_reader.errors import LongWait, Offline, SessionEnded, SignInInvalid, TgError
 from tg_reader.telegram.models import ChatInfo, TopicInfo, TopicsCursor
 from tg_reader.waits import FloodWaiter
@@ -29,14 +28,8 @@ MAX_FORUM_PAGES = 2
 # No new topic request starts later than this many seconds after the step began; the waits
 # Telegram asks for do not count.
 FORUM_BUDGET = 20.0
-# The words of Telethon's `ValueError` when its own retries of a server error are used up.
-_GAVE_UP = "Request was unsuccessful"
 
 _log = logging.getLogger(__name__)
-
-
-class _GaveUp(Exception):
-    """Telethon gave up on a topic request after its retries."""
 
 
 class _OutOfTime(Exception):
@@ -115,15 +108,11 @@ async def forum_unread(
         except _OutOfTime:
             out = True
             result[chat.chat_id] = ForumUnread(None, Gap.NOT_CHECKED)
-        except _GaveUp:
-            # Asking about the next group would cost the same retries again.
-            _log.warning("topic count request given up (ValueError)")
-            stopped = True
-            result[chat.chat_id] = ForumUnread(None, Gap.UNAVAILABLE)
         except SessionEnded as exc:
-            secrets_store.clear_session()
             raise SignInInvalid("SignInInvalid") from exc
-        except (LongWait, Offline):
+        except (LongWait, Offline) as exc:
+            # Asking about the next group would cost the same wait or the same retries again.
+            _log.warning("topic counts stopped (%s)", exc.error_name)
             stopped = True
             result[chat.chat_id] = ForumUnread(None, Gap.UNAVAILABLE)
         except TgError:
@@ -144,14 +133,7 @@ async def _topic_sum(
     for _ in range(MAX_FORUM_PAGES):
         if out_of_time():
             raise _OutOfTime
-        try:
-            page = await waiter.call(
-                functools.partial(ctx.client.forum_topics, chat_id, cursor=cursor)
-            )
-        except ValueError as exc:
-            if not str(exc).startswith(_GAVE_UP):
-                raise
-            raise _GaveUp from exc
+        page = await waiter.call(functools.partial(ctx.client.forum_topics, chat_id, cursor=cursor))
         found.update((topic.number, topic) for topic in page.topics)
         total = page.total
         cursor = page.next

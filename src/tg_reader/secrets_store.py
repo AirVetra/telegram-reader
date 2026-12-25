@@ -505,8 +505,12 @@ def save(creds: Credentials) -> None:
         _write(backend, creds)
 
 
-def clear_session() -> Credentials | None:
+def clear_session(failed: str | None = None) -> Credentials | None:
     """Set the session to null with one write; return the kept keys, or None if nothing is stored.
+
+    `failed` is the session Telegram refused or that cannot be read. A different session in the
+    store was saved after that one was loaded (a new sign-in): it stays, nothing is written, and
+    the stored sign-in is returned with it. Without `failed` the stored session is cleared.
 
     Raises KeychainSaveFailed if the store refuses the write.
     """
@@ -519,13 +523,29 @@ def clear_session() -> Credentials | None:
         if creds is None:
             _remove(backend)
             return None
+        if failed is not None and creds.session not in (None, failed):
+            return creds
         kept = creds.without_session()
         _write(backend, kept)
         return kept
 
 
-def delete() -> None:
-    """Remove the item. No error if nothing is stored."""
+def delete(rejected: Credentials | None = None) -> Credentials | None:
+    """Remove the item. No error if nothing is stored.
+
+    `rejected` holds app keys Telegram rejected. An item with another API ID or API hash was
+    saved after those were loaded (a new sign-in): it stays and is returned. Without `rejected`
+    the item is removed whatever it holds. Returns None unless an item was kept.
+    """
     backend = _check_backend()
-    with _locked(backend):
+    with _locked(backend):  # the read too: another process must not write in between
+        if rejected is not None:
+            raw = _read(backend)
+            creds = None if raw is None else _parse(raw)
+            if creds is not None and (creds.api_id, creds.api_hash) != (
+                rejected.api_id,
+                rejected.api_hash,
+            ):
+                return creds
         _remove(backend)
+    return None

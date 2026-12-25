@@ -53,6 +53,8 @@ from tg_reader.service import (
     UnansweredResult,
     UnreadChatResult,
     UnreadResult,
+    VoiceItem,
+    VoiceResult,
     is_muted,
 )
 from tg_reader.telegram.models import (
@@ -63,6 +65,7 @@ from tg_reader.telegram.models import (
     MessageInfo,
     NotifyDefaults,
     PollVote,
+    ReactionCountFacts,
     TopicInfo,
 )
 
@@ -74,6 +77,8 @@ INDENT = "  "
 MAX_TEXT = 2000
 MAX_ANSWER = 40_000
 _MAX_RICH_BLOCK = MAX_ANSWER - 1000  # room for the header and the lines around one block
+_MAX_KINDS = 8  # reaction kinds on the line of a message block (spec 045)
+_MAX_EMOJI = 16  # code points of one emoji; the longest sequences have about ten
 MAX_MESSAGE_ID = 2_147_483_647  # the widest number a closing line can name
 _MORE_RESERVE = 100  # room for the "More messages exist…" line
 _CLOSING_MARGIN = 30  # the mark may grow a little with the position
@@ -431,6 +436,50 @@ def _forward_line(text: str) -> str:
     return f"{line} {NO_NAME}" if line == FORWARDED_FROM else line
 
 
+# One emoji (spec 045): a flag, a keycap, or visible symbols, each with at most one style sign
+# and one skin tone, joined by U+200D. The invisible signs pass only in their own place, and the
+# tag characters only in the flags of England, Scotland and Wales. Emoji newer than this
+# Python's tables pass too.
+_SYMBOL = (
+    "[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u21ff\u2300-\u23ff\u24c2\u25a0-\u27bf"
+    "\u2934\u2935\u2b00-\u2bff\u3030\u303d\u3297\u3299"
+    "\U0001f004\U0001f0cf\U0001f170\U0001f171\U0001f17e\U0001f17f\U0001f18e"
+    "\U0001f191-\U0001f19a\U0001f201\U0001f202\U0001f21a\U0001f22f"
+    "\U0001f232-\U0001f23a\U0001f250\U0001f251\U0001f300-\U0001faff]"
+)
+_PART = rf"{_SYMBOL}\ufe0f?[\U0001f3fb-\U0001f3ff]?"
+_EMOJI = re.compile(
+    r"[\U0001f1e6-\U0001f1ff]{2}"
+    r"|[0-9#*]\ufe0f?\u20e3"
+    r"|\U0001f3f4\U000e0067\U000e0062(?:\U000e0065\U000e006e\U000e0067"  # England,
+    r"|\U000e0073\U000e0063\U000e0074|\U000e0077\U000e006c\U000e0073)\U000e007f"  # Scotland, Wales
+    rf"|{_PART}(?:\u200d{_PART})*"
+)
+
+
+def _shown_emoji(value: str) -> bool:
+    """True when `value` is one short emoji (spec 045), so it holds nothing invisible that is
+    not part of it, and no letter, space, comma or control character."""
+    return len(value) <= _MAX_EMOJI and _EMOJI.fullmatch(value) is not None
+
+
+def _reactions_line(reactions: Sequence[ReactionCountFacts]) -> str:
+    """One entry for each shown kind, in Telegram's order. All custom emoji are one kind, and
+    so are all strings that are not an emoji."""
+    totals: dict[str, int] = {}
+    for reaction in reactions:
+        if reaction.key == "p":
+            label = "Stars"
+        elif reaction.key.startswith("c:"):
+            label = "custom emoji"
+        else:
+            emoji = reaction.key.removeprefix("e:")
+            label = emoji if _shown_emoji(emoji) else "other emoji"
+        totals[label] = totals.get(label, 0) + reaction.count
+    kinds = [f"{label} {count}" for label, count in totals.items()]
+    return errors.reactions_line(kinds[:_MAX_KINDS], len(kinds[_MAX_KINDS:]))
+
+
 def message_block(
     msg: MessageInfo,
     *,
@@ -476,6 +525,8 @@ def message_block(
     if msg.tags:  # only the tag search fills them (spec 024)
         lines.append(INDENT + "Tags: " + ", ".join(msg.tags))
     lines.extend(_rich_notes(msg, empty=not text and not label, cut=cut, comment=comment))
+    if msg.reactions:  # spec 045
+        lines.append(_reactions_line(msg.reactions))
     if msg.comments_shown and msg.comments:  # spec 043: only above 0, group not hidden
         lines.append(errors.comments_line(msg.comments))
     lines.extend(link_lines(msg.links, cut=_cut_addresses(msg) if cut and cut_links else ()))
@@ -585,7 +636,7 @@ def _content_counted(
     reserve: int,
     tail: str | None = None,
 ) -> Answer:
-    """`_answer_counted` for a search by type (spec 042, 2.6): a cut by the answer's size does
+    """`_answer_counted` for the searches (spec 042, 2.6): a cut by the answer's size does
     not end the part inside one second. The next part gets that second whole; when all of this
     part is in that second, a line names it."""
     answer = _answer_counted(blocks, more, closing, reserve, tail)
@@ -820,10 +871,8 @@ def search_chat_answer(result: SearchResult) -> Answer:
 
     blocks = [message_block(msg, cut_links=cut_links) for msg in messages]
     reserve = _MORE_RESERVE + (0 if note is None else len(note) + 1)
-    if result.content is not None:
-        dates = [m.date for m in messages]
-        return _content_counted(blocks, dates, page.more, closing, reserve)
-    return _answer_counted(blocks, page.more, closing, reserve)
+    dates = [m.date for m in messages]
+    return _content_counted(blocks, dates, page.more, closing, reserve)
 
 
 def _in_line(chat: ChatInfo) -> str:
@@ -975,6 +1024,10 @@ def search_all_answer(result: SearchAllResult) -> Answer:
                 text = errors.no_messages_found_in_time(moment_text(resume))
                 note = _second_notes(result.not_looked_at, None, False)
                 return Answer(_after_line(note, text), 0)
+            if result.not_searched:  # not every chat was read: no claim that there is none
+                text = errors.no_content_in_part(result.content, limits=result.limited)
+                text += "\n" + errors.not_searched(result.not_searched)
+                return Answer(text, 0)
             text = errors.no_content(
                 result.content,
                 everywhere=True,
@@ -982,17 +1035,16 @@ def search_all_answer(result: SearchAllResult) -> Answer:
                 limits=result.limited,
                 sender=result.has_sender,
             )
-            if result.not_searched:
-                text += "\n" + errors.not_searched(result.not_searched)
             return Answer(text, 0)
         if result.words is None:  # a sender with no words (spec 014)
+            if result.not_searched:  # as above: no claim that there is none
+                text = errors.no_content_in_part("messages", limits=result.limited)
+                return Answer(text + "\n" + errors.not_searched(result.not_searched), 0)
             text = (
                 errors.NO_MESSAGES_FROM_SENDER_IN_CHATS_WITH_LIMITS
                 if result.limited
                 else errors.NO_MESSAGES_FROM_SENDER_IN_CHATS
             )
-            if result.not_searched:
-                text += "\n" + errors.not_searched(result.not_searched)
             return Answer(text, 0)
         if result.more and resume is not None:
             return Answer(errors.no_messages_found_in_time(moment_text(resume)), 0)
@@ -1029,10 +1081,8 @@ def search_all_answer(result: SearchAllResult) -> Answer:
     tail = errors.not_searched(result.not_searched) if result.not_searched else None
     if tail is not None:
         reserve += 2 + len(tail)
-    if result.content is not None:
-        dates = [item.message.date for item in items]
-        return _content_counted(blocks, dates, result.more, closing, reserve, tail)
-    return _answer_counted(blocks, result.more, closing, reserve, tail)
+    dates = [item.message.date for item in items]
+    return _content_counted(blocks, dates, result.more, closing, reserve, tail)
 
 
 def post_channel_line(chat: ChatInfo) -> str:
@@ -1394,16 +1444,25 @@ def attachment_text_answer(result: AttachmentResult) -> Answer:
         part = _capped(item, room)
         blocks.append(_attachment_block(item, part))
         counted.append(part is not None)
+    return _assemble_blocks(blocks, counted, numbers, missing)
+
+
+def _assemble_blocks(
+    blocks: list[str], counted: list[bool], numbers: list[int], missing: str
+) -> Answer:
+    """Header, whole blocks (newest first, the oldest left out first when the answer would pass
+    40,000 characters), the missing lines and the "Not shown" line. `shown` counts the kept
+    blocks marked in `counted`."""
 
     def total(count: int) -> int:
         size = len(header()) + sum(2 + len(block) for block in blocks[:count])
         if missing:
             size += 2 + len(missing)
-        if count < len(items):
+        if count < len(blocks):
             size += 2 + len(errors.not_shown_full(numbers[count:]))
         return size
 
-    count = len(items)
+    count = len(blocks)
     while count > 0 and total(count) >= MAX_ANSWER:
         count -= 1
     parts: list[str] = []
@@ -1415,6 +1474,32 @@ def attachment_text_answer(result: AttachmentResult) -> Answer:
         if parts:
             parts.append("")
         parts.append(missing)
-    if count < len(items):
+    if count < len(blocks):
         parts.extend(("", errors.not_shown_full(numbers[count:])))
     return Answer("\n".join(parts), sum(counted[:count]))
+
+
+def _voice_block(item: VoiceItem) -> str:
+    """The message block with the voice text (indented by four spaces) and any line about it
+    before the link."""
+    head, link = message_block(item.message).rsplit("\n", 1)
+    lines = [head]
+    if item.text is not None:
+        lines.append(INDENT + errors.VOICE_TEXT_LABEL)
+        lines.extend(f"{INDENT * 2}{line}" for line in item.text.split("\n"))
+    if item.notice is not None:
+        lines.append(INDENT + item.notice)
+    if item.cut:
+        lines.append(INDENT + errors.VOICE_CUT)
+    lines.append(link)
+    return "\n".join(lines)
+
+
+def voice_text_answer(result: VoiceResult) -> Answer:
+    """The `voice_text` answer (spec 044, functional 2.2), built like the attachment answer."""
+    return _assemble_blocks(
+        [_voice_block(item) for item in result.items],
+        [item.text is not None for item in result.items],
+        [item.message.id for item in result.items],
+        "\n".join(errors.no_message_in_chat(number) for number in result.missing),
+    )

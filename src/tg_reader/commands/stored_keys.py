@@ -5,12 +5,14 @@ Keychain are rejected, the item is removed (it can never work) and the owner is 
 """
 
 from tg_reader import service
+from tg_reader.secrets_store import Credentials
 
 
-def remove_rejected_stored_keys() -> None:
-    """Delete the whole Keychain item and print the stored-keys-rejected text.
+def remove_rejected_stored_keys(rejected: Credentials) -> None:
+    """Delete the Keychain item that holds the `rejected` keys and print what happened.
 
-    The caller ends its command with exit 1. If the Keychain refuses the delete, the
-    Keychain-failure text is printed instead and the item stays.
+    The caller ends its command with exit 1. An item with other keys stays and the text says
+    so. If the Keychain refuses the delete, the Keychain-failure text is printed instead and
+    the item stays.
     """
-    print(service.reject_stored_keys())
+    print(service.reject_stored_keys(rejected))

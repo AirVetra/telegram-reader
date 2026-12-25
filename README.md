@@ -222,13 +222,15 @@ lists folder to Cowork.
 
 ## Tools
 
-The server exposes twenty-four read-only tools:
+The server exposes twenty-five read-only tools:
 
 - `find_chats`, `read_messages`, `read_around`, `read_replies`
 - `search_chat`, `search_all_chats`, `search_public_posts`
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
+- `voice_text`: the words of voice messages and round video messages, off until you
+  switch it on (see "Voice text")
 - `message_reactions`: who reacted to one message, with which reaction and when
 - `folder_digest`: the latest messages of every chat of one Telegram folder
 - `status`: call it first when another tool fails. It reports whether a sign-in
@@ -236,7 +238,7 @@ The server exposes twenty-four read-only tools:
   to fix. It never contacts Telegram and never shows chat names, numbers, paths
   or keys.
 
-The command line also provides `status`, `dialogs`, `calls`, and `logout`.
+The command line also provides `status`, `dialogs`, `calls`, `voice`, and `logout`.
 
 ### Finding chats by name
 
@@ -342,6 +344,79 @@ for a public group that you have not joined.
 the reaction and the time. In channels, and in some large groups, Telegram gives
 only the numbers, and the answer says so. Excluded people are counted and never
 named. The people who reacted get no sign that their reaction was read.
+
+### Reaction counts
+
+A message with reactions has a line with the counts wherever the reader shows the
+message, for example "reactions: 👍 12, ❤ 3". The counts come with the message, so no
+extra request is sent. The line shows no names; for names use `message_reactions`.
+Other kinds show as "custom emoji \<n>", "Stars \<n>" (paid reactions) and
+"other emoji \<n>". A line has at most 8 kinds. The numbers are those at the moment of
+the answer.
+
+### Voice text
+
+`voice_text` gives the words of 1 to 3 voice messages or round video messages. A speech
+model on your computer makes the text, so you do not need Telegram Premium, and the
+audio does not go to a speech service. The audio is held in memory only. The text goes
+to your AI app, like every message the reader shows. Limits: 5 minutes and 20 MB for
+each message, and 90 seconds for one call. A longer message is refused. If the sound is
+longer than Telegram states, only the first 5 minutes are read, and the answer says:
+"Only the first 5 minutes of this message were read."
+
+The reader refuses excluded and closed chats, excluded topics, protected messages, and
+messages that can be played once or have a timer. In a check on a real account on macOS,
+one voice message and one round video still showed as not played after the call.
+
+It is off by default. To switch it on, do this once on each computer:
+
+1. In your own terminal, download the speech model. The command names the source and the
+   size (about 672 MB) and checks every file:
+
+   ```text
+   uvx --from "telegram-reader[voice]" telegram-reader voice setup
+   ```
+
+2. Let your AI app start the reader with the `voice` extra. In the server entry, replace
+   `uvx telegram-reader serve` with:
+
+   ```text
+   uvx --from "telegram-reader[voice]" telegram-reader serve
+   ```
+
+   In the desktop app, the `args` are
+   `["--from", "telegram-reader[voice]", "telegram-reader", "serve"]`.
+3. Quit the app fully and open it again.
+
+From a copy of the source code, run `uv sync --extra voice` and then
+`uv run --extra voice tg-reader voice setup`, and add `"--extra", "voice"` before
+`"tg-reader"` in the `args`.
+
+`tg-reader voice status` shows whether everything is ready, and `tg-reader voice remove`
+deletes the model. With `uvx`, write `telegram-reader` in place of `tg-reader`, as in
+step 1. The tools never download the model.
+
+What to expect:
+
+- The text can contain errors. The model knows 25 European languages, English and
+  Russian included. In another language the text is wrong, without a warning.
+- A recording of up to about 2 seconds (rarely 3) with only a breath or a soft noise can
+  show an invented word, for example "Yeah.". A single very quiet word can be missed.
+- It needs up to about 1.5 GB of memory while it works. On a Mac with an M4 Pro,
+  5 minutes of sound take about 7 seconds.
+- Accuracy was measured only with synthetic (computer) voices. Windows and Linux are not tested
+  with the real speech model.
+- A separate short-lived process opens the audio. On macOS and Linux the helper process cannot write files.
+  On Windows no limit does that. It is not a full sandbox on any system, so keep the
+  packages up to date.
+
+Licenses: the speech model
+[Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA is
+under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) (used here as the int8
+ONNX export of the sherpa-onnx project), and the voice detector
+[Silero VAD](https://github.com/snakers4/silero-vad) is under MIT. The extra installs
+`sherpa-onnx` (Apache-2.0), `numpy` (BSD-3-Clause) and `av` (BSD-3-Clause); the `av`
+package carries FFmpeg with GPL parts. This project does not ship any of them.
 
 ### Folder digest
 

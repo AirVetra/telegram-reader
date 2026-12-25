@@ -209,7 +209,7 @@ async def test_session_ended_clears_session_and_raises_sign_in_invalid() -> None
     secrets_store.save(CREDS)
     fake = fake_with(FORUM)
     fake.errors["topic_titles"] = SessionEnded("SessionEnded")
-    with pytest.raises(SignInInvalid):
+    with pytest.raises(SignInInvalid), service.clearing_ended_session(CREDS.session):
         await build(fake, f"topic: {FORUM.chat_id} 3\n")
     assert secrets_store.load() == CREDS.without_session()
 

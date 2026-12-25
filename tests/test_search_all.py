@@ -261,7 +261,8 @@ async def test_excluded_hits_at_start_middle_and_end_of_pages_do_not_take_places
     )
     result = await run(fake, list_file(tmp_path, "-5\n"), limit=4)
     assert shown_ids(result) == [(-1, 2), (-1, 4), (-1, 7), (-1, 9)]
-    assert len(page_calls(fake)) == 3
+    # One page more: one result past the limit tells whether the last second is whole.
+    assert len(page_calls(fake)) == 4
 
 
 async def test_twenty_newest_excluded_and_five_older_shown_with_no_more_flag(

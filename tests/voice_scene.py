@@ -1,0 +1,126 @@
+"""Spec 044: a scripted speech engine and the scene of the voice tests. Synthetic only."""
+
+import datetime
+from dataclasses import dataclass, field
+
+from fakes import FakeFile, FakeTelegram
+
+from tg_reader import voice
+from tg_reader.telegram.models import AttachmentFacts, ChatInfo, ChatKind, MessageInfo
+
+ANNA = ChatInfo(4200, ChatKind.PERSON, "Anna Test", "anna_test", False)
+
+
+@dataclass
+class Spoken:
+    """What the fake engine says for one audio: `text` after `cost` seconds; when the cost is
+    more than the time left, only `part` is done, up to `done` of `total` seconds."""
+
+    text: str = ""
+    cost: float = 0.0
+    part: str = ""
+    done: float = 0.0
+    total: float = 0.0
+    fail: Exception | None = None
+    cut: bool = False
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@dataclass
+class FakeEngine:
+    spoken: dict[bytes, Spoken] = field(default_factory=dict)
+    broken: str | None = None
+    clock: Clock = field(default_factory=Clock)
+    heard: list[bytes] = field(default_factory=list)
+    sessions: int = 0
+    closed: int = 0
+
+    def problem(self) -> str | None:
+        return self.broken
+
+    def session(self) -> "FakeSession":
+        self.sessions += 1
+        return FakeSession(self)
+
+
+class FakeSession:
+    def __init__(self, engine: FakeEngine) -> None:
+        self.engine = engine
+
+    async def read(self, audio: bytes, remaining: float) -> voice.Heard:
+        engine = self.engine
+        engine.heard.append(audio)
+        script = engine.spoken[audio]
+        if script.fail is not None:
+            raise script.fail
+        if script.cost > remaining:
+            engine.clock.now += remaining
+            return voice.Heard(script.part, script.done, script.total, False, script.cut)
+        engine.clock.now += script.cost
+        return voice.Heard(script.text, script.total, script.total, True, script.cut)
+
+    async def close(self) -> None:
+        self.engine.closed += 1
+
+
+def add_speech(
+    fake: FakeTelegram,
+    number: int,
+    audio: bytes,
+    *,
+    chat: ChatInfo = ANNA,
+    speech: str | None = "voice",
+    duration: float | None = 42,
+    size: int | None = 1000,
+    protected: bool = False,
+    timer: bool = False,
+    caption: str = "",
+    sender: ChatInfo | None = None,
+    topic: int | None = None,
+) -> None:
+    """One message with its facts and, for a fetch, its bytes."""
+    words = {"voice": "voice", "round": "video"}.get(speech or "")
+    length = voice.clock_words(duration or 0)
+    message = MessageInfo(
+        number,
+        datetime.datetime(2026, 12, 25, 9, number % 60).astimezone(),
+        sender.name if sender else chat.name,
+        None,
+        caption,
+        media_label=f"[{words} message: {length}]" if words else "[photo]",
+        sender_source=sender,
+        topic_id=topic,
+        link=f"https://t.me/c/4200/{number}",
+    )
+    held = fake.messages.setdefault(chat.chat_id, [])
+    held.append(message)
+    held.sort(key=lambda m: m.id, reverse=True)
+    fake.facts[(chat.chat_id, number)] = AttachmentFacts(
+        message, False, None, None, protected, timer, speech, duration, size
+    )
+    fake.files[(chat.chat_id, number)] = FakeFile(audio)
+
+
+def scene() -> FakeTelegram:
+    """ "Anna Test" with voice message 57 and round video 58 (functional 2.2)."""
+    fake = FakeTelegram()
+    fake.dialogs = [ANNA]
+    add_speech(fake, 57, b"audio-57")
+    add_speech(fake, 58, b"audio-58", speech="round", duration=12)
+    return fake
+
+
+def engine_for_scene() -> FakeEngine:
+    return FakeEngine(
+        {
+            b"audio-57": Spoken("See you at the station at six", total=42),
+            b"audio-58": Spoken("I am on the way", total=12),
+        }
+    )

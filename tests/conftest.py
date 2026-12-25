@@ -117,6 +117,15 @@ def no_real_exclusion_list(
 
 
 @pytest.fixture(autouse=True)
+def no_real_speech_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """No test reads or writes the owner's speech model (spec 044): an empty temp folder."""
+    folder = tmp_path_factory.mktemp("speech_model")
+    monkeypatch.setattr(platforms, "model_folder", lambda: folder)
+
+
+@pytest.fixture(autouse=True)
 def no_real_call_log(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:

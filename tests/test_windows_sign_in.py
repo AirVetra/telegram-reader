@@ -239,7 +239,7 @@ def test_status_and_dialogs_keep_the_windows_texts(
     """A sign-in ended elsewhere is cleared during the check, and that clear fails."""
     secrets_store.save(CREDS)
 
-    def fail() -> None:
+    def fail(failed: str | None = None) -> None:
         raise error(error.__name__)
 
     monkeypatch.setattr(secrets_store, "clear_session", fail)

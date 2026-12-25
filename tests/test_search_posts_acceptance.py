@@ -716,3 +716,6 @@ async def test_a_wait_of_5_minutes_ends_the_search_with_the_wait_text() -> None:
     assert text_of(result) == (
         "Telegram asks to wait 5 minutes before the next request. Try again after that."
     )
+
+
+# Changed on purpose by spec 044: "twenty-five tools" (was "twenty-four"), `voice_text` added.

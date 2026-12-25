@@ -1,0 +1,151 @@
+"""The rules of voice text on plain data (spec 044, technical spec 2.3).
+
+A leaf module: no Telegram client, no third-party package and no input or output. The child
+process and the service both use it, and every rule can be tested without the speech engine.
+"""
+
+from dataclasses import dataclass
+from itertools import pairwise
+from typing import Protocol
+
+from tg_reader import attachments, errors
+from tg_reader.telegram.models import AttachmentFacts
+
+MAX_SECONDS = 300  # the length Telegram states
+DECODE_SECONDS = MAX_SECONDS + 5  # sound longer than stated is not decoded past this
+MAX_AUDIO_BYTES = attachments.MAX_FILE_BYTES  # exactly 20 MB is read
+MAX_TEXT = 10_000  # characters of one message
+VOICE_BUDGET = 90.0  # seconds for download and recognition of one call
+RATE = 16_000  # samples per second the engine gets
+MAX_PIECE_SECONDS = 30
+MIN_TAIL_SECONDS = 5
+SHORTENED = "… [shortened]"
+STOP_TOLERANCE = attachments.STOP_TOLERANCE
+MIN_SILENCE = 0.15  # seconds of quiet the voice detector counts as a pause
+# A frame outside these bounds is refused before it is resampled: a tiny file with a rate of a
+# few hertz would grow to gigabytes, and macOS and Linux set no memory limit.
+MIN_SAMPLE_RATE = 8_000
+MAX_FRAME_SECONDS = 10
+# The files of the speech model, in one folder.
+ENCODER_FILE = "encoder.int8.onnx"
+DECODER_FILE = "decoder.int8.onnx"
+JOINER_FILE = "joiner.int8.onnx"
+TOKENS_FILE = "tokens.txt"
+VAD_FILE = "silero_vad.onnx"
+OPTIONS_FILE = "ort.config"  # the option that saves about 0.5 GB of memory
+
+
+def classify(facts: AttachmentFacts, chat_protected: bool) -> str | None:
+    """`None` if the audio may be fetched, else the line shown in place of the text: protected,
+    timer or view-once, not a voice message or round video, too long, too large. An unknown
+    length or size passes; the download cap and the decoder limit apply then."""
+    if facts.protected or chat_protected:
+        return errors.VOICE_PROTECTED
+    if facts.timer:
+        return errors.VOICE_TIMER
+    if facts.speech is None:
+        return errors.NOT_SPEECH
+    if facts.duration is not None and facts.duration > MAX_SECONDS:
+        return errors.VOICE_TOO_LONG
+    if facts.speech_size is not None and facts.speech_size > MAX_AUDIO_BYTES:
+        return errors.VOICE_TOO_LARGE
+    return None
+
+
+def cut_ranges(speech: list[tuple[int, int]], total: int) -> list[tuple[int, int]]:
+    """Where to cut `total` samples into pieces for the engine. `speech`: the (start, end) of
+    the parts the voice detector found, in order; they only show where the pauses are. The whole
+    sound is kept: cuts fall in the middle of a pause (the longest in reach), else at the longest
+    piece allowed; a piece is at most 30 s and the last at least 5 s. No speech gives no piece,
+    because the engine invents text from silence (technical spec 1.6)."""
+    if not speech:
+        return []
+    longest, tail = MAX_PIECE_SECONDS * RATE, MIN_TAIL_SECONDS * RATE
+    pauses = [
+        (after[0] - before[1], (before[1] + after[0]) // 2) for before, after in pairwise(speech)
+    ]
+    starts = [0]
+    while total - starts[-1] > longest:
+        low = starts[-1] + longest * 2 // 5
+        high = min(starts[-1] + longest, total - tail)
+        within = [pause for pause in pauses if low <= pause[1] <= high]
+        starts.append(max(within)[1] if within else high)
+    return list(zip(starts, [*starts[1:], total], strict=True))
+
+
+def container_format(data: bytes) -> str | None:
+    """The FFmpeg demuxer of the audio by its first bytes; `None` for anything else."""
+    if data.startswith(b"OggS"):
+        return "ogg"
+    if data[4:8] == b"ftyp":
+        return "mp4"
+    if data.startswith(b"ID3") or (data[:1] == b"\xff" and len(data) > 1 and data[1] >= 0xE0):
+        return "mp3"
+    return None
+
+
+def frame_allowed(sample_rate: int, samples: int) -> bool:
+    """May a decoded frame be resampled? One frame then adds at most `MAX_FRAME_SECONDS`."""
+    return sample_rate >= MIN_SAMPLE_RATE and samples <= sample_rate * MAX_FRAME_SECONDS
+
+
+def clean(text: str) -> str:
+    """The text as shown: the cleaning of attachment text, and no empty lines."""
+    lines = (line.strip() for line in attachments.normalize_text(text).split("\n"))
+    return "\n".join(line for line in lines if line)
+
+
+def shorten(text: str) -> str:
+    return text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + SHORTENED
+
+
+def clock_words(seconds: float) -> str:
+    """ "m:ss"."""
+    minutes, rest = divmod(int(seconds), 60)
+    return f"{minutes}:{rest:02d}"
+
+
+# --- the speech engine, as the service sees it ------------------------------------------------
+
+
+class Unreadable(Exception):
+    """The sound of the message could not be read (no sound, or damaged)."""
+
+
+class EngineStopped(Exception):
+    """The process of the engine ended before it finished."""
+
+
+class NoLimits(Exception):
+    """The process could not limit itself, so the audio was not opened."""
+
+
+@dataclass(frozen=True)
+class Heard:
+    """What the engine made of one message: the text of the pieces done, how far that goes and
+    how long the sound is (both in seconds). `complete` is false when the time ran out."""
+
+    text: str
+    done: float
+    total: float
+    complete: bool
+    cut: bool = False  # sound past `DECODE_SECONDS` was not decoded
+
+
+class Session(Protocol):
+    async def read(self, audio: bytes, remaining: float) -> Heard:
+        """The words of one message within `remaining` seconds. Raises `Unreadable`,
+        `EngineStopped` or `NoLimits`."""
+        ...
+
+    async def close(self) -> None: ...
+
+
+class Engine(Protocol):
+    def problem(self) -> str | None:
+        """The answer when the engine cannot be used (not installed, no model), else `None`."""
+        ...
+
+    def session(self) -> Session:
+        """One session for the messages of one call; nothing is started before the first read."""
+        ...

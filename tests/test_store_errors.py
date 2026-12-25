@@ -85,6 +85,7 @@ ARGUMENTS: dict[str, dict[str, Any]] = {
     "folder_chats": {"folder": "a"},
     "folder_digest": {"folder": "a"},
     "attachment_text": {"chat": -1, "messages": [1]},
+    "voice_text": {"chat": -1, "messages": [1]},  # changed on purpose by spec 044
     "list_topics": {"chat": -1},
     "people_counts": {"chat": -1},
     "read_period": {"chat": -1},
@@ -138,8 +139,9 @@ class DeleteFails(MemoryKeyring):
 def test_rejected_stored_keys_with_a_store_that_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     from tg_reader import service
 
+    keys = secrets_store.Credentials(api_id=1, api_hash="h" * 32)
     keyring.set_keyring(DeleteFails())
-    assert service.reject_stored_keys() == errors.KEYCHAIN_SAVE_FAILED
-    assert service.reject_stored_keys() == errors.KEYCHAIN_SAVE_FAILED
+    assert service.reject_stored_keys(keys) == errors.KEYCHAIN_SAVE_FAILED
+    assert service.reject_stored_keys(keys) == errors.KEYCHAIN_SAVE_FAILED
     monkeypatch.setattr(secrets_store, "ALLOWED_BACKENDS", ())
-    assert service.reject_stored_keys() == errors.NO_SAFE_STORE
+    assert service.reject_stored_keys(keys) == errors.NO_SAFE_STORE

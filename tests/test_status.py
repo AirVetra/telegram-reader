@@ -8,7 +8,14 @@ from fakes import FakeTelegram
 from tg_reader import cli, errors, secrets_store
 from tg_reader.access import FolderRule
 from tg_reader.commands import status
-from tg_reader.errors import ApiKeysRejected, FloodWait, KeychainSaveFailed, Offline, TgError
+from tg_reader.errors import (
+    ApiKeysRejected,
+    FloodWait,
+    KeychainSaveFailed,
+    NotAnswering,
+    Offline,
+    TgError,
+)
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import ChatInfo, ChatKind
 from tg_reader.telegram.reader import TelegramPort
@@ -103,7 +110,7 @@ def test_session_ended_clears_session_keeps_keys(capsys: pytest.CaptureFixture[s
 def test_session_ended_and_keychain_refuses_clear(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def refuse() -> Credentials | None:
+    def refuse(failed: str | None = None) -> Credentials | None:
         raise KeychainSaveFailed("KeychainSaveFailed")
 
     monkeypatch.setattr(secrets_store, "clear_session", refuse)
@@ -111,6 +118,15 @@ def test_session_ended_and_keychain_refuses_clear(
     fake.me = None
     assert run(fake) == 1
     assert capsys.readouterr().out == errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT + "\n"
+
+
+@pytest.mark.parametrize("where", ["connect", "get_me", "count_sessions"])
+def test_a_failing_telegram_keeps_item(where: str, capsys: pytest.CaptureFixture[str]) -> None:
+    fake = FakeTelegram()
+    fake.errors[where] = NotAnswering("NotAnswering")
+    assert run(fake) == 1
+    assert capsys.readouterr().out == errors.NOT_ANSWERING + "\n"
+    assert secrets_store.load() == SIGNED
 
 
 @pytest.mark.parametrize("where", ["connect", "get_me", "count_sessions"])
