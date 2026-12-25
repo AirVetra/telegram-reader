@@ -58,6 +58,10 @@ MAX_SHAPES = 32  # changes of rate or channels in one file, as in files joined t
 DECODE_GROWTH = 384 * 1024**2
 MEMORY_CEILING = 2560 * 1024**2  # with the model; the peak seen is 1.6 GB
 WATCH_EVERY = 0.02  # seconds between two looks
+MAX_ZERO_TAIL = 64 * 1024  # bytes of zeros at the end of a stream that may be no sound
+# Seconds by which the clock of a file may run ahead of the sound before a part is called
+# missing. FFmpeg drops some damaged parts itself; only the times of the frames after show it.
+MAX_CLOCK_JUMP = 0.1
 BAD_END = "speech engine ended without an answer"
 
 _log = logging.getLogger(__name__)
@@ -92,6 +96,9 @@ class SherpaParts:
     def decode(self, data: bytes) -> Any:
         self.gaps = False
         data, demuxer = voice_check.prepare(data)
+        # FFmpeg skips a long run of zeros at the end of a stream without a word.
+        if demuxer in ("mp3", "aac") and _zeros_at_end(data) > MAX_ZERO_TAIL:
+            self.gaps = True
         av: Any = importlib.import_module("av")
         np: Any = importlib.import_module("numpy")
         cap = voice.DECODE_SECONDS * voice.RATE
@@ -122,6 +129,8 @@ class SherpaParts:
         shape: tuple[object, ...] = ()
         count = bad = shapes = 0
         tail = False  # a packet that is no sound was skipped; more sound makes it a gap
+        zeros = 0  # of those packets
+        clock: float | None = None  # where the last frame ended, in the times of the file
 
         def take(frames: list[Any]) -> None:
             nonlocal count
@@ -135,8 +144,11 @@ class SherpaParts:
             except av.error.MemoryError:
                 raise
             except av.error.FFmpegError:
-                if _is_no_sound(bytes(packet)):
+                skipped = bytes(packet)
+                if _is_no_sound(skipped):
                     tail = True
+                    zeros += skipped.count(0)
+                    self.gaps |= zeros > MAX_ZERO_TAIL
                 else:
                     self.gaps = True
                 bad += 1
@@ -148,6 +160,14 @@ class SherpaParts:
                     self.gaps = True  # left out; a file of only such frames gives no sound
                     continue
                 self.gaps |= tail
+                length = frame.samples / frame.sample_rate
+                if frame.pts is not None and frame.time_base is not None:
+                    start = float(frame.pts * frame.time_base)
+                    # Back is no gap: joined files start their clocks again.
+                    self.gaps |= clock is not None and start - clock > MAX_CLOCK_JUMP
+                    clock = start + length
+                elif clock is not None:
+                    clock += length
                 found = (frame.sample_rate, frame.format.name, frame.layout.name)
                 if found != shape:  # one resampler takes one shape only
                     shapes += 1
@@ -218,6 +238,13 @@ class SherpaParts:
 def _is_no_sound(packet: bytes) -> bool:
     """Zeros or a tag of the APE kind, as they can stand at the end of an MP3 file."""
     return not packet.strip(b"\0") or b"APETAGEX" in packet
+
+
+def _zeros_at_end(data: bytes) -> int:
+    """How many zero bytes end the stream, before an old MP3 tag of 128 bytes if there is one."""
+    end = len(data) - 128 if data[-128:-125] == b"TAG" else len(data)
+    sound = data[:end].rstrip(b"\0")
+    return end - len(sound)
 
 
 def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
@@ -321,12 +348,19 @@ class _Watch:
         self.limit = MEMORY_CEILING
 
     async def _look(self) -> None:
+        over = False  # at the last look
         while (used := platforms.memory_of(self._proc.pid)) is not None:
-            if used > self.limit:
+            if used <= self.limit:
+                over = False
+            elif over:
                 self.over = True
                 with contextlib.suppress(ProcessLookupError):
                     self._proc.kill()
                 return
+            else:
+                # The child loads the model right after it says so. If the event loop was
+                # blocked, that line may still wait: the reading task takes it first.
+                over = True
             await asyncio.sleep(WATCH_EVERY)
 
     def stop(self) -> None:

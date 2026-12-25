@@ -375,7 +375,8 @@ one voice message and one round video still showed as not played after the call.
 **Audio files** are files that Telegram marks as audio, for example a recorded call or a
 lecture. Such a message shows "[audio: ...]". The reader reads mp3, m4a, aac, ogg, opus,
 wav, flac and amr. It does not read webm, wma, aiff, caf or video files. The limits are
-those of voice messages. Music gives no useful text. For any other message the answer is:
+those of voice messages. If a file has more than one sound track, only the first is read.
+Music gives no useful text. For any other message the answer is:
 "This message is not a voice message, a round video or an audio file."
 
 #### The speech model
@@ -431,8 +432,9 @@ can make Claude start the download. The worst case is this one download of the f
 files. Nothing is sent, and nothing changes in Telegram.
 
 **Where voice text is not available:** on a Mac with an Apple chip and macOS 13 or older,
-the reader installs without the speech packages, and every other tool works. On Alpine
-Linux (musl) the install fails, because one speech package has no build for it.
+the reader installs without the speech packages, and every other tool works. The install
+fails where the speech packages have no build: Alpine Linux (musl), 32-bit Python, and
+Linux with glibc older than 2.28. Version 1.7.0 still installs there.
 
 What to expect:
 
@@ -444,7 +446,8 @@ What to expect:
   whole way from the question to the text in the Claude desktop app; on GitHub's Windows and
   Ubuntu computers, the download through the new tool and the real model with sample
   recordings in English, German, Spanish and French. Voice text was not tried through a real client on Windows and Linux.
-- A damaged part of a recording is left out, and the answer says so.
+- If a damaged part of a recording is left out, the answer says so where the reader can
+  see it.
 - A file that is built to take much memory is refused before it is opened, where the reader
   can see that. The process that opens the audio is also stopped above a memory limit.
 - A separate short-lived process opens the audio. On macOS and Linux the helper process cannot write files.

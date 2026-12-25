@@ -15,6 +15,7 @@ from hostile_files import (
     cmov_movie,
     id3,
     movie,
+    movie_with_a_handler_in_minf,
     movie_with_many_runs,
     movie_with_many_tag_values,
     movie_with_overlapped_tables,
@@ -23,6 +24,7 @@ from hostile_files import (
     tables,
     title_frame,
     video_movie,
+    wav_with_a_hidden_tag_chunk,
 )
 
 if any(importlib.util.find_spec(name) is None for name in ("av", "numpy")):
@@ -121,6 +123,12 @@ HOSTILE: dict[str, Callable[[], bytes]] = {
     "mp4-20-mb-of-tracks": lambda: (
         movie(*tables(10), extra=b"") + box(b"moov", box(b"trak") * 2_400_000)
     ),
+    "wav-hidden-tag-chunk": lambda: wav_with_a_hidden_tag_chunk(
+        tagged(4, b"PRIV", 100, 3), bytes(1000)
+    ),
+    "mp4-video-handler-in-minf": lambda: movie_with_a_handler_in_minf(
+        movie(*tables(19_000_000, delta=1), pad=19_000_100), b"vide"
+    ),
     "mp3-20-mb-of-chance-tags": lambda: mp3() + b"ID3\x91\0\0\0\0\0\0" * 2_000_000,
 }
 
@@ -186,7 +194,9 @@ def test_joined_mp3_files_are_read_to_the_end(rate: int, second: int) -> None:
     first = audio_file(tone(2.0, rate), rate, "mp3", "libmp3lame")
     other = audio_file(tone(2.0, second), second, "mp3", "libmp3lame")
     middle = id3(packed_frame(b"PRIV", b"a\0", 0, 4))
-    assert seconds(parts().decode(first + middle + other)) > 3.5
+    reader = parts()
+    assert seconds(reader.decode(first + middle + other)) > 3.5
+    assert not reader.gaps
 
 
 def test_after_too_many_damaged_packets_it_stops_and_says_so(
@@ -210,7 +220,9 @@ def test_the_usual_mp4_kinds_are_still_read() -> None:
         assert abs(seconds(parts().decode(data)) - length) < 0.5
 
 
-def _movie_file(container: str, codec: str, length: float, options: dict[str, str]) -> bytes:
+def _movie_file(
+    container: str, codec: str, length: float, options: dict[str, str], start: float = 0.0
+) -> bytes:
     import io
 
     out = io.BytesIO()
@@ -224,6 +236,7 @@ def _movie_file(container: str, codec: str, length: float, options: dict[str, st
             (tone(length) * 32767).astype(np.int16).reshape(1, -1), format="s16", layout="mono"
         )
         frame.sample_rate = 48_000
+        frame.pts = int(start * 48_000)
         for piece in [*resampler.resample(frame), *resampler.resample(None)]:
             for packet in stream.encode(piece):
                 file.mux(packet)
@@ -311,3 +324,58 @@ def test_a_frame_of_a_refused_rate_keeps_the_rest(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(voice, "frame_allowed", allowed)
     reader = parts()
     assert seconds(reader.decode(mp3())) > 1.5 and reader.gaps
+
+
+@pytest.mark.parametrize(("container", "codec"), [("mp3", "libmp3lame"), ("adts", "aac")])
+@pytest.mark.parametrize(
+    "end",
+    [b"", b"TAG" + bytes(125), ape_tag(False)],
+    ids=["zeros", "zeros-old-tag", "zeros-ape"],
+)
+def test_a_long_end_of_zeros_is_called_missing(container: str, codec: str, end: bytes) -> None:
+    data = audio_file(tone(60.0, 44_100), 44_100, container, codec)
+    half = len(data) // 2
+    reader = parts()
+    assert seconds(reader.decode(data[:half] + bytes(half) + end)) < 40.0
+    assert reader.gaps
+
+
+def test_a_short_end_of_zeros_is_not() -> None:
+    reader = parts()
+    reader.decode(mp3() + bytes(voice_child.MAX_ZERO_TAIL))
+    assert not reader.gaps
+
+
+# --- sound that FFmpeg drops before a packet reaches the reader: the clock jumps ---------------
+
+
+@pytest.mark.parametrize(
+    ("container", "codec"), [("ogg", "libopus"), ("flac", "flac")], ids=["ogg", "flac"]
+)
+def test_sound_dropped_inside_ffmpeg_is_called_missing(container: str, codec: str) -> None:
+    data = audio_file(tone(10.0, 48_000), 48_000, container, codec)
+    at = len(data) * 4 // 10
+    size = len(data) // 5
+    reader = parts()
+    assert seconds(reader.decode(data[:at] + bytes(size) + data[at + size :])) < 9.0
+    assert reader.gaps
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        lambda: ogg(),
+        lambda: ogg() + audio_file(tone(3.0, 48_000), 48_000, "ogg", "libopus"),
+        lambda: flac(),
+        lambda: mp3() + mp3(),
+        lambda: aac() + aac(),
+        lambda: _movie_file("ipod", "aac", 5.0, {}),
+        lambda: _movie_file("mp4", "aac", 5.0, {"movflags": "frag_keyframe+empty_moov"}),
+        lambda: _movie_file("ipod", "aac", 5.0, {}, start=3.0),
+    ],
+    ids=["opus", "opus-chained", "flac", "mp3-twice", "aac-twice", "m4a", "fragments", "late"],
+)
+def test_the_clock_of_an_ordinary_file_has_no_holes(data: Callable[[], bytes]) -> None:
+    reader = parts()
+    assert seconds(reader.decode(data())) > 1.9
+    assert not reader.gaps

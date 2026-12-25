@@ -8,6 +8,7 @@ from hostile_files import (
     full,
     id3,
     movie,
+    movie_with_a_handler_in_minf,
     movie_with_many_runs,
     movie_with_many_tag_values,
     movie_with_overlapped_tables,
@@ -17,6 +18,7 @@ from hostile_files import (
     two_tracks,
     u32,
     video_movie,
+    wav_with_a_hidden_tag_chunk,
 )
 
 from tg_reader import voice, voice_check
@@ -275,9 +277,33 @@ def test_a_wav_file_with_honest_cues_and_an_id3_chunk_passes() -> None:
     assert demuxer == "wav" and b"ID3" not in got and len(got) == len(data)
 
 
-def test_in_a_wav_file_only_the_tag_chunk_is_wiped() -> None:
-    data = wav((b"fmt ", bytes(16)), (b"data", id3(title_frame())))
-    assert voice_check.prepare(data)[0] == data
+def test_in_a_wav_file_every_tag_is_wiped() -> None:
+    data = wav_with_a_hidden_tag_chunk(id3(title_frame()), bytes(8))
+    assert b"ID3" not in voice_check.prepare(data)[0]
+
+
+# --- the third check ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("handler", [b"vide", b"m1a ", b"subp", b"clcp"])
+def test_another_media_handler_anywhere_in_the_track_ends_the_exception(handler: bytes) -> None:
+    data = movie(*tables(3_000_000, delta=1, size=2), pad=6_000_100)
+    refused(movie_with_a_handler_in_minf(data, handler))
+
+
+@pytest.mark.parametrize("handler", [b"url ", b"alis"])
+def test_the_data_handlers_of_quicktime_keep_the_exception(handler: bytes) -> None:
+    data = movie(*tables(3_000_000, delta=1, size=2), pad=6_000_100)
+    assert voice_check.prepare(movie_with_a_handler_in_minf(data, handler))[1] == "mp4"
+
+
+def test_the_skipped_parts_of_the_top_level_are_bounded_too() -> None:
+    refused(movie(*tables(10)) + box(b"mdat", b"x") * (voice_check.MAX_TABLES + 1))
+
+
+def test_empty_sound_boxes_are_not_kept() -> None:
+    data = movie(*tables(10)) + box(b"mdat") * (voice_check.MAX_TABLES + 1)
+    assert voice_check.prepare(data)[1] == "mp4"
 
 
 def test_what_is_not_sound_is_refused() -> None:

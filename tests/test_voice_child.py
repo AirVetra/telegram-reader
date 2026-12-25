@@ -490,3 +490,43 @@ async def test_a_killed_child_is_not_used_again(
         assert (await session.read(b"word", 20)).complete
     finally:
         await session.close()
+
+
+class Grown:
+    """A process whose memory is over the first limit, but under the one for recognition."""
+
+    pid = 0
+    killed = False
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def grown(monkeypatch: pytest.MonkeyPatch) -> Grown:
+    sizes = iter([0])
+    used = voice_child.DECODE_GROWTH + 1
+    monkeypatch.setattr(voice_child.platforms, "memory_of", lambda pid: next(sizes, used))
+    return Grown()
+
+
+async def test_a_waiting_total_line_is_taken_before_the_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a blocked event loop the watch can run before the reading task."""
+    proc = grown(monkeypatch)
+    watch = voice_child._Watch(proc)  # type: ignore[arg-type]
+    await asyncio.sleep(0)  # the watch looks first
+    watch.decoded()
+    await asyncio.sleep(5 * voice_child.WATCH_EVERY)
+    watch.stop()
+    assert not proc.killed and not watch.over
+
+
+async def test_a_process_that_stays_over_the_limit_is_stopped_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = grown(monkeypatch)
+    watch = voice_child._Watch(proc)  # type: ignore[arg-type]
+    await asyncio.sleep(5 * voice_child.WATCH_EVERY)
+    watch.stop()
+    assert proc.killed and watch.over

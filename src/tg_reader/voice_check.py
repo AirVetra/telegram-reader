@@ -50,8 +50,8 @@ _OTHER = (b"stsz", b"stz2", b"stts", b"ctts", b"stsc", b"elst", b"sbgp", b"sgpd"
 # Looked for by name wherever they stand, so that no unusual nesting hides one. `trak` and
 # `mdat` are only counted and placed.
 _NAMES = re.compile(b"|".join(sorted({*_REFUSED, *_PLAIN, *_OTHER, b"trak"})))
-# The only place where the WAV reader looks for a tag after the start: its tag chunk.
-_WAV_TAG = re.compile(rb"((?:ID3|id3) .{4})" + _TAG.pattern, re.DOTALL)
+# The handler types by which FFmpeg decides what a track of an MP4 is.
+_MEDIA_HANDLERS = frozenset({b"vide", b"soun", b"m1a ", b"subp", b"clcp"})
 
 
 def prepare(data: bytes) -> tuple[bytes, str]:
@@ -67,7 +67,7 @@ def prepare(data: bytes) -> tuple[bytes, str]:
     if demuxer in ("mp3", "aac") and b"ID3" in rest:
         rest = _wiped(_cut_tags(rest), _TAG)
     elif demuxer == "wav":
-        rest = _wiped(rest, _WAV_TAG)
+        rest = _wiped(rest, _TAG)
     check = {"mp4": _check_mp4, "flac": _check_flac, "wav": _check_wav}.get(demuxer)
     if check is not None:
         check(rest)
@@ -111,11 +111,11 @@ def _cut_tags(data: bytes) -> bytes:
 
 
 def _wiped(data: bytes, pattern: re.Pattern[bytes]) -> bytes:
-    """`data` with the three letters at the end of each match of `pattern` set to zero. In
-    place: `re.sub` keeps an object for every match and for every part between two."""
+    """`data` with the first three letters of each match of `pattern` set to zero. In place:
+    `re.sub` keeps an object for every match and for every part between two."""
     wiped = bytearray(data)
     for found in pattern.finditer(data):
-        at = found.start() + len(found[1] if pattern.groups else b"")
+        at = found.start()
         wiped[at : at + 3] = bytes(3)
     return bytes(wiped)
 
@@ -172,7 +172,8 @@ def _layout(data: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     read = 0
     for kind, body, end in _boxes(data, 0, len(data)):
         read = end
-        if kind == b"mdat":
+        _require(len(skipped) + len(tracks) <= MAX_TABLES)
+        if kind == b"mdat" and body < end:
             skipped.append((body, end))
         elif kind == b"moov":
             found = ((b, e) for inner, b, e in _boxes(data, body, end) if inner == b"trak")
@@ -184,7 +185,7 @@ def _layout(data: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
                     skipped.append((value, value_end))
                 _require(len(skipped) + len(tracks) <= MAX_TABLES)
     # A top box with an impossible size: FFmpeg's reading of such a file is not worth a guess.
-    _require(len(data) - read < 8 and len(tracks) <= MAX_TABLES)
+    _require(len(data) - read < 8 and len(skipped) + len(tracks) <= MAX_TABLES)
     return skipped, tracks
 
 
@@ -215,15 +216,17 @@ class _Totals:
 
 
 def _is_sound_track(data: bytes, start: int, end: int) -> bool:
-    """Is every handler of the media of this track the one of sound, and is there one?"""
-    handlers = {
-        data[body + 8 : body + 12]
-        for kind, inner, stop in _boxes(data, start, end)
-        if kind == b"mdia"
-        for name, body, _ in _boxes(data, inner, stop)
-        if name == b"hdlr"
-    }
-    return handlers == {b"soun"}
+    """Is sound the only media handler named anywhere in this track? FFmpeg reads one in
+    `minf` too. The data handlers that QuickTime writes there name no media."""
+    found: set[bytes] = set()
+    at = data.find(b"hdlr", start, end)
+    while at >= 0:
+        # After the name: 4 bytes of flags, 4 of the component type, then the handler type.
+        kind = data[at + 12 : at + 16]
+        if kind in _MEDIA_HANDLERS:
+            found.add(kind)
+        at = data.find(b"hdlr", at + 1, end)
+    return found == {b"soun"}
 
 
 def _check_mp4(data: bytes) -> None:

@@ -169,3 +169,28 @@ def chunked(chunks: int, per_chunk: int, samples: int) -> list[bytes]:
         full(b"stsz", u32(100, samples)),
         full(b"stco", u32(chunks, *[40] * chunks)),
     ]
+
+
+def wav_with_a_hidden_tag_chunk(tag: bytes, sound: bytes) -> bytes:
+    """A chunk that ends in "id3 " before the real "id3 " chunk, whose length field then
+    starts with the letters "ID3": a search for a chunk head does not see the second one."""
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return kind + struct.pack("<I", len(body)) + body + bytes(len(body) % 2)
+
+    fmt = chunk(b"fmt ", struct.pack("<HHIIHH", 1, 1, 44_100, 88_200, 2, 16))
+    body = b"WAVE" + fmt + chunk(b"junk", b"id3 ") + b"id3 ID3\0" + tag
+    body += chunk(b"data", sound)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def movie_with_a_handler_in_minf(data: bytes, handler: bytes) -> bytes:
+    """`data` with one more handler box at the end of `minf`."""
+    added = full(b"hdlr", bytes(4) + handler + bytes(13))
+    out = bytearray(data)
+    table = data.index(b"stbl") - 4
+    end = table + struct.unpack(">I", data[table : table + 4])[0]
+    for kind in (b"minf", b"mdia", b"trak", b"moov"):
+        at = data.index(kind) - 4
+        out[at : at + 4] = u32(struct.unpack(">I", data[at : at + 4])[0] + len(added))
+    return bytes(out[:end]) + added + bytes(out[end:])

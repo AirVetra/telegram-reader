@@ -442,7 +442,11 @@ from pathlib import Path
 from tg_reader import voice, voice_child
 data = Path(sys.argv[1]).read_bytes()
 samples = voice_child.SherpaParts(Path(".")).decode(data)
-peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+if sys.platform == "linux":  # ru_maxrss there starts with the memory of the parent
+    with open("/proc/self/status") as status:
+        peak = next(int(x.split()[1]) for x in status if x.startswith("VmHWM"))
+else:
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 print(len(samples) // voice.RATE, peak // (1024 if sys.platform == "darwin" else 1))
 """
 
