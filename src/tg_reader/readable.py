@@ -181,9 +181,11 @@ def location_label(
         return "[live location]"
     texts = [title or "", address or ""]
     parts = [_title(text) for text in texts if _plain_form(text).strip()]
-    if not parts or _PRIVATE.search(_plain_form(" ".join(texts))):
+    shown = ", ".join(parts)
+    # The raw text and the shown one: cleaning and the cut can join what the raw text separates.
+    if not parts or any(_PRIVATE.search(_plain_form(text)) for text in (" ".join(texts), shown)):
         return "[location]"
-    return f"[location: {', '.join(parts)}]"
+    return f"[location: {shown}]"
 
 
 def contact_label(contact: SharedContact) -> str:

@@ -311,6 +311,21 @@ async def test_spaces_between_two_coordinates_do_not_hide_them(gap: str) -> None
     assert await body(venue(f"Pin 55.755800{gap}37.617300", "")) == "  [location]"
 
 
+@pytest.mark.parametrize(
+    ("title", "address"),
+    [
+        ("55\t.755800", "37\x1f.617300"),
+        ("Cafe Test", "maps.goo\t.gl/x"),
+        ("Cafe Test", "https:\t//example.test"),
+        ("x" * 190 + " 55.755800 " + "y" * 300, "37.617300"),
+    ],
+    ids=ascii,
+)
+async def test_the_shown_words_are_checked_too(title: str, address: str) -> None:
+    """Cleaning and the cut can join what the raw text keeps apart."""
+    assert await body(venue(title, address)) == "  [location]"
+
+
 @pytest.mark.parametrize("text", ORDINARY, ids=ascii)
 async def test_an_ordinary_address_stays(text: str) -> None:
     shown = " ".join(text.split())  # as `display_name` leaves it
