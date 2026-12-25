@@ -221,7 +221,10 @@ async def test_an_excluded_topic_is_not_counted_and_not_checked(tmp_path: Path) 
 
 async def test_the_named_call_from_a_first_part_finds_the_unchecked_mention() -> None:
     world = forum(1)
-    edge = ago(hours=168) + datetime.timedelta(minutes=5)  # just inside the default period
+    # Just inside the default period. Counted from now, not from `NOW`: on a slow machine the
+    # test runs many minutes after the file was loaded.
+    now = datetime.datetime.now(datetime.UTC).replace(microsecond=0)
+    edge = now - datetime.timedelta(hours=168) + datetime.timedelta(minutes=5)
     world.fake.topics[WORK.chat_id][9] = FakeTopic("T9")
     world.mention(WORK, mention(9, edge, ANNA, topic_id=9))
     world.fake.sequences["search_topic_page"] = [None, FloodWait(600)]
