@@ -19,6 +19,7 @@ from tg_reader.errors import (
     SignInInvalid,
     StoredSessionDamaged,
     TgError,
+    UpgradeCheckFailed,
     message_for,
 )
 from tg_reader.secrets_store import Credentials
@@ -59,6 +60,8 @@ async def _excluded_line(
         )
     except FoldersUnreadable:
         return errors.FOLDERS_UNREADABLE, None
+    except UpgradeCheckFailed:  # spec 055: no count without the answer
+        return errors.UPGRADE_CHECK_FAILED, None
     problem = service.problem_text(ctx)
     if problem is not None:  # a listed folder the owner does not have
         return problem, None

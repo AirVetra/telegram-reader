@@ -195,6 +195,10 @@ CALLS_PER_ACTION = "Calls per action:"
 FOLDERS_UNREADABLE = (
     "Could not check your Telegram folders, so nothing can be read right now. Try again later."
 )
+UPGRADE_CHECK_FAILED = (  # spec 055
+    "Could not check whether an excluded group was upgraded, so nothing can be read right now. "
+    "Try again later."
+)
 
 # --- Texts for the MCP server (tech spec 2.8) -------------------------------
 
@@ -293,13 +297,14 @@ def excluded_chats_line(n: int, a: int, b: int) -> str:
 
 
 def lost_excluded_groups(n: int) -> str:
-    """spec 054: a basic group on the exclusion list that the chat list no longer holds."""
+    """specs 054 and 055: a listed basic group number that is not in the chat list and for
+    which Telegram gave no new number."""
     what = "1 group number" if n == 1 else f"{n} group numbers"
-    verb = "is" if n == 1 else "are"
+    verb, pronoun = ("is", "it") if n == 1 else ("are", "them")
     return (
-        f"Warning: {what} on the exclusion list that {verb} not in your chat list. If Telegram "
-        "upgraded such a group, it has a new number that is not excluded: find the group with "
-        "the dialogs command and add its new number."
+        f"Warning: {what} on the exclusion list {verb} not in your chat list, and Telegram gave "
+        f"no new number for {pronoun}. If such a group lives on under a new number, it is not "
+        "excluded: find it with the dialogs command and add its new number."
     )
 
 
@@ -817,6 +822,10 @@ class FoldersUnreadable(TgError):
     """The exclusion list names a folder and Telegram did not return the folders."""
 
 
+class UpgradeCheckFailed(TgError):
+    """Telegram did not say what became of a listed basic group (spec 055)."""
+
+
 class ChatNotFound(TgError):
     """The chat number or @name is not one of the owner's chats and not a public chat."""
 
@@ -1106,6 +1115,7 @@ _FIXED: dict[type[TgError], str] = {
     ChatNotOpen: CHAT_NOT_OPEN,
     SenderNotOpen: PERSON_NOT_OPEN,
     FoldersUnreadable: FOLDERS_UNREADABLE,
+    UpgradeCheckFailed: UPGRADE_CHECK_FAILED,
     NotInTerminal: NOT_IN_TERMINAL,
     NotSignedIn: NOT_SIGNED_IN,
     SignInInvalid: SIGN_IN_INVALID,
@@ -1175,6 +1185,7 @@ _MCP_FIXED: dict[type[TgError], str] = {
     SenderHidden: SENDER_HIDDEN,
     SenderNotOpen: PERSON_NOT_OPEN,
     FoldersUnreadable: FOLDERS_UNREADABLE,
+    UpgradeCheckFailed: UPGRADE_CHECK_FAILED,
     PaidSearchRefused: PAID_SEARCH_REFUSED,
     NextPartExpired: MARK_NO_LONGER_VALID,
     MessageNotFound: NO_MESSAGE_NUMBER,

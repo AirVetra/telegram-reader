@@ -18,6 +18,16 @@ class ChatKind(StrEnum):
 
 
 @dataclass(frozen=True)
+class GroupSuccessors:
+    """What Telegram said about basic groups that are not in the chat list (spec 055):
+    `upgraded`: old chat number -> the supergroup's number; `unexplained`: numbers with no
+    new number in the answer (removed, left, unknown)."""
+
+    upgraded: dict[int, int] = field(default_factory=dict)
+    unexplained: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True)
 class Me:
     first_name: str
     last_name: str | None
@@ -173,6 +183,7 @@ class ChatInfo:
     protected: bool = False
     forum: bool = False  # supergroup only: topics are turned on (spec 018)
     usernames: tuple[str, ...] = ()  # every active @name of the chat (spec 054)
+    forbidden: bool = False  # a basic group the owner has no access to (spec 055)
 
 
 @dataclass(frozen=True, slots=True)

@@ -229,6 +229,8 @@ _REQUESTS_ALLOWED = {
     "SearchPostsRequest",
     "GetSavedReactionTagsRequest",
     "SearchRequest",
+    # Changed on purpose by spec 055: upgraded basic groups.
+    "GetChatsRequest",
 }
 
 

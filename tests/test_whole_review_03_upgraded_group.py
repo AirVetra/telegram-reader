@@ -18,7 +18,7 @@ from whole_review_world import (
     upgraded_group,
 )
 
-from tg_reader import access
+from tg_reader import access, errors
 from tg_reader.commands import status
 
 OLD, NEW = 10, 20
@@ -125,6 +125,10 @@ def test_the_readme_states_what_is_followed_and_what_is_not() -> None:
 
     assert "**Upgraded groups.**" in text
     assert "add its new number" in text
+    assert "`messages.getChats`, a read-only request" in text
+    assert errors.UPGRADE_CHECK_FAILED in text
+    assert "The opened list does not follow an upgrade" in text
+    assert "closes the content of the whole new group" in text
 
 
 @pytest.mark.parametrize(
@@ -151,7 +155,7 @@ def test_status_tells_about_a_group_number_it_cannot_follow(
     assert status.run(lambda _c: TelethonReader(telegram.client)) == 0
 
     out = capsys.readouterr().out
-    assert ("on the exclusion list that is not in your chat list" in out) is warned
+    assert ("on the exclusion list is not in your chat list" in out) is warned
     assert "-10" not in out
 
 

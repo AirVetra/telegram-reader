@@ -105,6 +105,10 @@ class Telegram:
         self.refuse_replies = refuse_replies
         self.answer = answer  # a test's own answer to a request, `None` to use the usual one
         self.requests: list[Any] = []
+        # Spec 055: what `messages.getChats` returns for a basic group, by its number without
+        # the minus: an entity, or an error to raise. An unscripted number: no such group.
+        self.groups: dict[int, Any] = {}
+        self.unread: dict[int, int] = {}  # chat number -> unread messages
         self.last_messages: dict[int, Any] = {}  # a dialog's newest message, if it matters
         self.client = self._client()
 
@@ -127,7 +131,7 @@ class Telegram:
         dialog.entity = entity
         dialog.id = utils.get_peer_id(entity)
         dialog.name = utils.get_display_name(entity)
-        dialog.unread_count = 0
+        dialog.unread_count = self.unread.get(dialog.id, 0)
         dialog.unread_mentions_count = 0
         dialog.date = NOW
         dialog.message = self.last_messages.get(dialog.id)
@@ -184,6 +188,12 @@ class Telegram:
         match request:
             case functions.messages.GetDialogFiltersRequest():
                 return types.messages.DialogFilters(filters=[], tags_enabled=False)
+            case functions.messages.GetChatsRequest():
+                found = [self.groups.get(n, types.ChatEmpty(id=n)) for n in request.id]
+                for item in found:
+                    if isinstance(item, BaseException):
+                        raise item
+                return types.messages.Chats(chats=found)
             case functions.messages.GetForumTopicsByIDRequest():
                 names = self.topics.get(utils.get_peer_id(request.peer), {})
                 return MagicMock(topics=[_topic(n, names[n]) for n in request.topics if n in names])

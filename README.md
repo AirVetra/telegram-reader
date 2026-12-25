@@ -103,11 +103,32 @@ touch excluded-chats.txt opened-chats.txt
 ```
 
 **Upgraded groups.** When Telegram makes a supergroup of a basic group, the group gets a
-new chat number. The reader keeps such a group excluded while Telegram still lists the
-old group, or while the upgrade is the last message of the new one. After that it cannot
-know the new number. `status`, run in your own terminal, then warns about a group number
-on the list that is not in your chat list. Find the group with `dialogs` and add its new
-number to the list. Versions 1.9.0 and earlier did not follow an upgrade.
+new chat number. The reader keeps the new number excluded too. It learns the number from
+your chat list. When a basic group from the exclusion list or from an excluded folder is
+not in your chat list, the reader asks Telegram what became of it before it reads
+anything (`messages.getChats`, a read-only request). It also asks about a group that is
+still in the list but that you no longer have access to. In all other cases there is no
+extra request.
+
+- If Telegram cannot be reached, asks for a long wait, gives an error or does not answer
+  in 10 seconds, nothing is read, and the answer says why. For an error the text is
+  "Could not check whether an excluded group was upgraded, so nothing can be read right
+  now. Try again later."
+- The chat list is kept for up to a minute. In that minute after an upgrade, the new
+  group can still be shown: for example when it is asked for by its public @name, as the
+  source of a forwarded message, or in the comments of a channel post.
+- Telegram may give no new number for a group that you left or were removed from (not
+  checked on a real account), or for a number that it does not know. Reading then goes
+  on, and `status`, run in your own terminal, warns how many such groups there are. Find
+  the group with `dialogs` and add its new number to the list.
+- A line that excludes one topic by the old number closes the content of the whole new
+  group. The name of the group can still show in other chats, for example as the source
+  of a forwarded message. To hide the name too, add the new number to the list.
+- The opened list does not follow an upgrade. In review mode the new group is closed
+  until you open it.
+
+Versions 1.10.0 and earlier could show an excluded group under its new number when the
+old group was no longer in your chat list.
 
 Sign in interactively:
 
