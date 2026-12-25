@@ -293,8 +293,9 @@ class AttachmentFacts:
     size: int | None  # bytes as Telegram states them; None when not stated
     protected: bool  # the message itself forbids saving (`noforwards`)
     timer: bool  # the media disappears after it is opened (`ttl_seconds`)
-    # Spec 044: a voice message or a round video message, with what Telegram states of it.
-    speech: Literal["voice", "round"] | None = None
+    # Spec 044: a voice message or a round video message, with what Telegram states of it;
+    # spec 047: also an audio file.
+    speech: Literal["voice", "round", "audio"] | None = None
     duration: float | None = None  # seconds
     speech_size: int | None = None  # bytes
 

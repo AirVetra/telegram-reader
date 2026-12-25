@@ -66,6 +66,11 @@ def size_text(size: object) -> str | None:
     return f"{_tenths(-(-nbytes * 10 // _GB))} GB"
 
 
+def is_audio_type(mime: object) -> bool:
+    """A MIME type that begins with "audio/" (spec 047)."""
+    return isinstance(mime, str) and mime.lower().startswith("audio/")
+
+
 def file_label(
     word: str, *, name: str | None = None, duration: object = None, size: object = None
 ) -> str:

@@ -25,6 +25,8 @@ MIN_SILENCE = 0.15  # seconds of quiet the voice detector counts as a pause
 # A frame outside these bounds is refused before it is resampled: a tiny file with a rate of a
 # few hertz would grow to gigabytes, and macOS and Linux set no memory limit.
 MIN_SAMPLE_RATE = 8_000
+# Far above any real recording; a header can declare up to 2 billion.
+MAX_SAMPLE_RATE = 768_000
 MAX_FRAME_SECONDS = 10
 # The files of the speech model, in one folder.
 ENCODER_FILE = "encoder.int8.onnx"
@@ -37,8 +39,8 @@ OPTIONS_FILE = "ort.config"  # the option that saves about 0.5 GB of memory
 
 def classify(facts: AttachmentFacts, chat_protected: bool) -> str | None:
     """`None` if the audio may be fetched, else the line shown in place of the text: protected,
-    timer or view-once, not a voice message or round video, too long, too large. An unknown
-    length or size passes; the download cap and the decoder limit apply then."""
+    timer or view-once, not a voice message, round video or audio file, too long, too large. An
+    unknown length or size passes; the download cap and the decoder limit apply then."""
     if facts.protected or chat_protected:
         return errors.VOICE_PROTECTED
     if facts.timer:
@@ -74,11 +76,21 @@ def cut_ranges(speech: list[tuple[int, int]], total: int) -> list[tuple[int, int
 
 
 def container_format(data: bytes) -> str | None:
-    """The FFmpeg demuxer of the audio by its first bytes; `None` for anything else."""
+    """The FFmpeg demuxer of the audio by its first bytes; `None` for anything else. ID3 tags
+    in front are cut off before (`voice_check.prepare`)."""
     if data.startswith(b"OggS"):
         return "ogg"
     if data[4:8] == b"ftyp":
         return "mp4"
+    if data.startswith(b"fLaC"):
+        return "flac"
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "wav"
+    if data.startswith((b"#!AMR\n", b"#!AMR-WB\n")):
+        return "amr"
+    # AAC with no container has the layer bits 00; in an MP3 frame they are never both 0.
+    if data[:1] == b"\xff" and len(data) > 1 and data[1] & 0xF6 == 0xF0:
+        return "aac"
     if data.startswith(b"ID3") or (data[:1] == b"\xff" and len(data) > 1 and data[1] >= 0xE0):
         return "mp3"
     return None
@@ -86,7 +98,10 @@ def container_format(data: bytes) -> str | None:
 
 def frame_allowed(sample_rate: int, samples: int) -> bool:
     """May a decoded frame be resampled? One frame then adds at most `MAX_FRAME_SECONDS`."""
-    return sample_rate >= MIN_SAMPLE_RATE and samples <= sample_rate * MAX_FRAME_SECONDS
+    return (
+        MIN_SAMPLE_RATE <= sample_rate <= MAX_SAMPLE_RATE
+        and samples <= sample_rate * MAX_FRAME_SECONDS
+    )
 
 
 def clean(text: str) -> str:
@@ -116,6 +131,10 @@ class EngineStopped(Exception):
     """The process of the engine ended before it finished."""
 
 
+class TooMuchMemory(Exception):
+    """The process of the engine was stopped, because it took more memory than allowed."""
+
+
 class NoLimits(Exception):
     """The process could not limit itself, so the audio was not opened."""
 
@@ -130,12 +149,13 @@ class Heard:
     total: float
     complete: bool
     cut: bool = False  # sound past `DECODE_SECONDS` was not decoded
+    gaps: bool = False  # a damaged part of the sound was not decoded
 
 
 class Session(Protocol):
     async def read(self, audio: bytes, remaining: float) -> Heard:
         """The words of one message within `remaining` seconds. Raises `Unreadable`,
-        `EngineStopped` or `NoLimits`."""
+        `EngineStopped`, `TooMuchMemory` or `NoLimits`."""
         ...
 
     async def close(self) -> None: ...

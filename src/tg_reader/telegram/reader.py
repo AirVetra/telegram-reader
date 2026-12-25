@@ -48,7 +48,7 @@ from tg_reader.errors import (
 from tg_reader.links import compose, is_visible
 from tg_reader.names import display_name
 from tg_reader.platforms import device_model, system_version
-from tg_reader.readable import call_label, file_label, whole_seconds
+from tg_reader.readable import call_label, file_label, is_audio_type, whole_seconds
 from tg_reader.secrets_store import Credentials
 from tg_reader.tags import tag_label
 from tg_reader.telegram.models import (
@@ -2405,7 +2405,9 @@ def _attachment_facts(msg: Any, chat: ChatInfo) -> AttachmentFacts:
     # The kind, not the label text: since spec 025 the labels carry a length and a size.
     kind = _media_kind(msg)
     has_file = kind in (_MediaKind.FILE, _MediaKind.VIDEO, _MediaKind.AUDIO)
-    speech = _SPEECH.get(kind)
+    speech: Literal["voice", "round", "audio"] | None = _SPEECH.get(kind)
+    if _is_audio_file(msg, kind):
+        speech = "audio"
     file = msg.file if has_file else None
     ttl = getattr(msg.media, "ttl_seconds", None)
     return AttachmentFacts(
@@ -2485,6 +2487,16 @@ def _media_kind(msg: Any) -> _MediaKind:
     if msg.document:
         return _MediaKind.FILE
     return _MediaKind.OTHER
+
+
+def _is_audio_file(msg: Any, kind: _MediaKind) -> bool:
+    """A document that Telegram marks as audio, or a plain file whose MIME type says audio
+    (spec 047). A video file never counts."""
+    if kind is _MediaKind.AUDIO:
+        return True
+    if kind is not _MediaKind.FILE:
+        return False
+    return is_audio_type(msg.document.mime_type)
 
 
 def _file_part(msg: Any, attr: str) -> object:
@@ -2621,7 +2633,9 @@ def _media_label(msg: Any) -> str | None:
             return "[contact]"
         case _MediaKind.FILE:
             name = msg.file.name if msg.file else None
-            return file_label("file", name=name, size=_file_part(msg, "size"))
+            # Spec 047: the word says that `voice_text` fits; the name stays where it was.
+            word = "audio" if _is_audio_file(msg, _MediaKind.FILE) else "file"
+            return file_label(word, name=name, size=_file_part(msg, "size"))
         case _MediaKind.OTHER:
             return "[media]"
 

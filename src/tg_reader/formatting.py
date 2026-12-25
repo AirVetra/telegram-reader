@@ -1491,6 +1491,8 @@ def _voice_block(item: VoiceItem) -> str:
         lines.append(INDENT + item.notice)
     if item.cut:
         lines.append(INDENT + errors.VOICE_CUT)
+    if item.gaps:
+        lines.append(INDENT + errors.VOICE_GAPS)
     lines.append(link)
     return "\n".join(lines)
 

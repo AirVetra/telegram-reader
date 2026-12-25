@@ -1322,7 +1322,7 @@ def not_checked_groups(n: int) -> str:
 # word for word from the functional spec (2.6).
 VOICE_PROTECTED = "Saving is switched off for this message, so its audio is not read."
 VOICE_TIMER = "This message can be played only once or has a timer, so the reader does not open it."
-NOT_SPEECH = "This message is not a voice message or a round video."
+NOT_SPEECH = "This message is not a voice message, a round video or an audio file."
 VOICE_TOO_LONG = "This message is too long to turn into text. The limit is 5 minutes."
 VOICE_TOO_LARGE = "This message is too large to read. The limit is 20 MB."
 NO_WORDS = "No words were found in this message."
@@ -1338,15 +1338,15 @@ VOICE_UNAVAILABLE = "Voice text is not available on this computer."
 # Spec 046 (functional 2.3): the one question, what Claude can answer from, and the answer of
 # `voice_text` without a model. Claude asks in the chat in every app.
 VOICE_QUESTION = (
-    "Telegram Reader needs a speech model to read this voice message as text. Download NVIDIA "
+    "Telegram Reader needs a speech model to read this recording as text. Download NVIDIA "
     "Parakeet (free, 672 MB)? It runs only on this computer, and the sound is not sent anywhere. "
     "Claude cannot hear audio."
 )
 VOICE_EXPLANATION = (
-    "Telegram Reader needs a speech model to read the voice message you asked about as text. "
+    "Telegram Reader needs a speech model to read the recording you asked about as text. "
     "What it is: Parakeet, a speech recognition program by NVIDIA, a set of files of about "
     "672 MB, free, stored on the computer that runs the reader. It only turns speech into text; "
-    "it is not a chat model. When it runs: only while a voice message is being read, then it "
+    "it is not a chat model. When it runs: only while a recording is being read, then it "
     "stops; during that time it uses up to about 1.6 GB of memory. One command deletes it (see "
     "the README). How fast: a short message takes a few seconds; 5 minutes of sound take about "
     "7 seconds on a Mac with an M4 Pro and 30 to 44 seconds on 4-core Windows and Linux "
@@ -1357,7 +1357,7 @@ VOICE_EXPLANATION = (
     "English included. The text can contain errors."
 )
 VOICE_NO_MODEL = (
-    "Telegram Reader needs a speech model to read this voice message as text. Nothing was "
+    "Telegram Reader needs a speech model to read this recording as text. Nothing was "
     "downloaded. Ask the person one question in their language, and do not mention tool names, "
     f'app capabilities or protocol words. The question: "{VOICE_QUESTION}" If the person wants '
     f"to know more, answer from this: {VOICE_EXPLANATION} Only after the person says yes, call "
@@ -1401,6 +1401,10 @@ def voice_earlier_failed(reason: str) -> str:
 
 
 VOICE_CUT = "Only the first 5 minutes of this message were read."
+VOICE_GAPS = "Some of the sound of this message could not be read and is missing from the text."
+VOICE_TOO_MUCH_MEMORY = (
+    "This message was not read, because it needed more memory than the reader allows."
+)
 VOICE_TEXT_LABEL = "Voice text (made on this computer, may contain errors):"
 
 

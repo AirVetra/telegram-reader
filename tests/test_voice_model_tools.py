@@ -243,7 +243,7 @@ def test_the_question_and_the_explanation() -> None:
     assert errors.VOICE_EXPLANATION in errors.VOICE_NO_MODEL
     for text in (errors.VOICE_QUESTION, errors.VOICE_EXPLANATION):
         assert text.startswith("Telegram Reader needs a speech model to read ")
-        assert "voice message" in text.split(".")[0]
+        assert "recording" in text.split(".")[0]
     for word in ("voice_model", "tool", "capability", "elicitation", "protocol", "MCP"):
         assert word not in errors.VOICE_QUESTION
     assert "call voice_model_download" in errors.VOICE_NO_MODEL

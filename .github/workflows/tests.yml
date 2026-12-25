@@ -1,9 +1,15 @@
 name: Tests
 
+# A pull request runs these checks once; a push runs them on main only.
 on:
   push:
-    branches: ["**"]
+    branches: ["main"]
   pull_request:
+
+# A newer commit of the same pull request stops the older run.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
