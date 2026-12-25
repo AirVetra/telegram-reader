@@ -295,10 +295,13 @@ def test_the_not_searched_line_comes_after_the_closing_line() -> None:
 def test_a_no_match_text_gets_the_line_on_the_next_line_without_a_header() -> None:
     result = service.SearchAllResult((), None, has_sender=True, not_searched=(-2,))
     assert formatting.search_all_text(result) == (
-        f"{errors.NO_MESSAGES_FROM_SENDER_IN_CHATS}\n{tail(-2)}"
+        # no claim that there is none.
+        f"{errors.no_content_in_part('messages', limits=False)}\n{tail(-2)}"
     )
     limited = service.SearchAllResult((), None, limited=True, has_sender=True, not_searched=(-2,))
-    assert formatting.search_all_text(limited).endswith(f"limits.\n{tail(-2)}")
+    assert formatting.search_all_text(limited) == (
+        f"{errors.no_content_in_part('messages', limits=True)}\n{tail(-2)}"
+    )
 
 
 async def test_nothing_found_while_a_chat_did_not_finish_gives_the_two_lines() -> None:
@@ -307,7 +310,7 @@ async def test_nothing_found_while_a_chat_did_not_finish_gives_the_two_lines() -
     fake.messages[TRIP.chat_id] = []
     slow_work(fake, clock)
     text = formatting.search_all_text(await run(fake, clock=clock))
-    assert text == f"{errors.NO_MESSAGES_FROM_SENDER_IN_CHATS}\n{tail(WORK.chat_id)}"
+    assert text == f"{errors.no_content_in_part('messages', limits=False)}\n{tail(WORK.chat_id)}"
 
 
 @pytest.mark.parametrize("size", range(1900, 2000, 3))

@@ -142,6 +142,7 @@ REFUSED: frozenset[type[BaseException]] = frozenset(
         errors.NoVotesYet,
         errors.NotVoted,
         errors.ReactionsNotMember,
+        errors.VoiceUnavailable,  # spec 044
     }
 )
 ERROR: frozenset[type[BaseException]] = frozenset(
@@ -152,6 +153,7 @@ ERROR: frozenset[type[BaseException]] = frozenset(
         errors.SessionEnded,
         errors.StoredSessionDamaged,
         errors.Offline,
+        errors.NotAnswering,
         errors.FloodWait,
         errors.LongWait,
         errors.FoldersUnreadable,

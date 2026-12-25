@@ -16,7 +16,7 @@ import struct
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from telethon import TelegramClient, errors, utils
 from telethon.sessions import StringSession
@@ -32,6 +32,7 @@ from tg_reader.errors import (
     FloodWait,
     NextPartExpired,
     NoCommentSection,
+    NotAnswering,
     Offline,
     PaidSearchRefused,
     PasswordWrong,
@@ -313,8 +314,9 @@ class TelegramPort(Protocol):
         (the marked number of a person or bot; `words` may then be `None`). `more` is true when
         one more match exists, or when the search stopped because `should_stop()` turned true
         or `scan_limit` messages were looked at; `scanned_until` then holds the date of the
-        oldest message looked at. Never marks anything as read; raises `SessionEnded` if the
-        sign-in was ended.
+        oldest message looked at. `not_shown_at`: the second of the last message given, when
+        the one more match is of that second too. Never marks anything as read; raises
+        `SessionEnded` if the sign-in was ended.
         """
         ...
 
@@ -510,6 +512,11 @@ def peer_ids(peer: Any) -> tuple[int, int] | None:
     return None
 
 
+# The words of Telethon's plain `ValueError` when its own retries of a request are used up,
+# mostly because of server errors on Telegram's side (`telethon/client/users.py`).
+_GAVE_UP = "Request was unsuccessful"
+
+
 def translate(exc: BaseException) -> TgError | None:
     """Map a Telethon or network exception to our error type, or `None` if unknown."""
     match exc:
@@ -536,6 +543,8 @@ def translate(exc: BaseException) -> TgError | None:
             return TgError("TopicIdInvalid")
         case errors.RPCError():
             return TgError(type(exc).__name__.removesuffix("Error"))
+        case ValueError() if _GAVE_UP in str(exc):
+            return NotAnswering("NotAnswering")
         case ConnectionError() | OSError() | asyncio.TimeoutError():
             return Offline(type(exc).__name__)
         case _:
@@ -1257,6 +1266,7 @@ class TelethonReader:
         more = False
         scanned = 0
         scanned_until: datetime.datetime | None = None
+        not_shown_at: datetime.datetime | None = None
         async with _translating():
             try:
                 if sender_peer is not None:
@@ -1273,6 +1283,9 @@ class TelethonReader:
                     if (not own_filter or msg.sender_id == sender) and chat.allows(info):
                         if len(found) == limit:
                             more = True
+                            second = info.date.replace(microsecond=0)
+                            if found and found[-1].date.replace(microsecond=0) == second:
+                                not_shown_at = second
                             break
                         found.append(info)
                     # Every message looked at counts, a result or not.
@@ -1282,7 +1295,7 @@ class TelethonReader:
                         break
             except errors.UnauthorizedError as exc:
                 raise SessionEnded("SessionEnded") from exc
-        return MessagePage(tuple(found), more, scanned_until)
+        return MessagePage(tuple(found), more, scanned_until, not_shown_at=not_shown_at)
 
     async def search_global_page(
         self,
@@ -2390,7 +2403,9 @@ def _is_protected(entity: Any) -> bool:
 
 def _attachment_facts(msg: Any, chat: ChatInfo) -> AttachmentFacts:
     # The kind, not the label text: since spec 025 the labels carry a length and a size.
-    has_file = _media_kind(msg) in (_MediaKind.FILE, _MediaKind.VIDEO, _MediaKind.AUDIO)
+    kind = _media_kind(msg)
+    has_file = kind in (_MediaKind.FILE, _MediaKind.VIDEO, _MediaKind.AUDIO)
+    speech = _SPEECH.get(kind)
     file = msg.file if has_file else None
     ttl = getattr(msg.media, "ttl_seconds", None)
     return AttachmentFacts(
@@ -2400,7 +2415,18 @@ def _attachment_facts(msg: Any, chat: ChatInfo) -> AttachmentFacts:
         size=file.size if file is not None else None,
         protected=msg.noforwards is True,
         timer=isinstance(ttl, int) and not isinstance(ttl, bool),
+        speech=speech,
+        duration=_number_or_none(_file_part(msg, "duration")) if speech else None,
+        speech_size=_count_or_none(_file_part(msg, "size")) if speech else None,
     )
+
+
+def _number_or_none(value: object) -> float | None:
+    return value if isinstance(value, int | float) else None
+
+
+def _count_or_none(value: object) -> int | None:
+    return value if isinstance(value, int) else None
 
 
 class _MediaKind(enum.Enum):
@@ -2419,6 +2445,12 @@ class _MediaKind(enum.Enum):
     CONTACT = enum.auto()
     FILE = enum.auto()
     OTHER = enum.auto()
+
+
+_SPEECH: dict[_MediaKind, Literal["voice", "round"]] = {
+    _MediaKind.VOICE_MESSAGE: "voice",
+    _MediaKind.VIDEO_MESSAGE: "round",
+}
 
 
 def _media_kind(msg: Any) -> _MediaKind:
@@ -2721,11 +2753,13 @@ def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
     name, username = _sender(msg)
     event = _event_info(msg)
     count, group = _comment_facts(msg)
+    facts = _reaction_facts(msg)
     info = MessageInfo(
         id=msg.id,
         date=msg.date,
         comments=count,
         comments_group=group,
+        reactions=() if facts.tags else facts.counts,
         sender_name=name,
         sender_username=username,
         text=msg.message or "",

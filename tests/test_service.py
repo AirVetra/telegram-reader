@@ -97,7 +97,7 @@ async def test_ended_sign_in_is_cleared_and_keys_stay() -> None:
     secrets_store.save(CREDS)
     fake = FakeTelegram()
     fake.me = None
-    with pytest.raises(SignInInvalid):
+    with pytest.raises(SignInInvalid), service.clearing_ended_session(CREDS.session):
         await service.sign_in_check(fake, waiter())
     assert secrets_store.load() == Credentials(api_id=1, api_hash="h" * 32, session=None)
 
@@ -105,13 +105,13 @@ async def test_ended_sign_in_is_cleared_and_keys_stay() -> None:
 async def test_ended_sign_in_and_keychain_refuses_the_clear(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def refuse() -> Credentials | None:
+    def refuse(failed: str | None = None) -> Credentials | None:
         raise KeychainSaveFailed("KeychainSaveFailed")
 
     monkeypatch.setattr(secrets_store, "clear_session", refuse)
     fake = FakeTelegram()
     fake.me = None
-    with pytest.raises(KeychainSaveFailed):
+    with pytest.raises(KeychainSaveFailed), service.clearing_ended_session(CREDS.session):
         await service.sign_in_check(fake, waiter())
 
 

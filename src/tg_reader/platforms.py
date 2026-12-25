@@ -69,6 +69,19 @@ def log_folder() -> Path:
             return Path.home() / ".local" / "state" / "tg-reader"
 
 
+def model_folder() -> Path:
+    """The per-user place of the speech model (spec 044)."""
+    match system():
+        case "macos":
+            return Path.home() / "Library" / "Application Support" / "tg-reader" / "models"
+        case "windows":
+            local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            return Path(local) / "tg-reader" / "models"
+        case _:
+            data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+            return Path(data) / "tg-reader" / "models"
+
+
 # --- the console -----------------------------------------------------------------------------
 
 _STANDARD_OUTPUT = -11

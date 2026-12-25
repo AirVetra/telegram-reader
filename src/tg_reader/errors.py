@@ -6,9 +6,13 @@ Commands never print raw exceptions; they print `message_for(error)`.
 
 import datetime
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 from tg_reader import platforms
+
+if TYPE_CHECKING:
+    from tg_reader.secrets_store import Credentials
 
 # The words of the running system (spec 036). On macOS every text reads as before.
 _STORE = platforms.store_name()
@@ -70,6 +74,10 @@ API_KEYS_STORED_REJECTED = (
     f"Telegram did not accept the stored API ID or API hash. They were removed from {_HERE}. "
     "Check them at my.telegram.org and run the sign-in command again."
 )
+API_KEYS_REJECTED_NEWER_KEPT = (
+    "Telegram did not accept the API ID or API hash that were used. Different ones are stored "
+    f"on {_HERE} now and were not removed. Try again."
+)
 SIGNED_OUT = (
     f"Signed out. The session has ended on Telegram and was removed from {_HERE}. "
     "The app keys are kept for the next sign-in; to remove them, run tg-reader logout --all."
@@ -77,6 +85,14 @@ SIGNED_OUT = (
 SIGNED_OUT_ALL = (
     "Signed out. The session has ended on Telegram, and the sign-in and the app keys "
     f"were removed from {_HERE}."
+)
+SIGNED_OUT_NEWER_KEPT = (
+    f"The old session has ended on Telegram. A newer sign-in is still stored on {_HERE}; "
+    "run the sign-out command again to sign it out."
+)
+SIGN_OUT_DAMAGED_NEWER_KEPT = (
+    f"A newer sign-in is stored on {_HERE} and was not removed; "
+    "run the sign-out command again to sign it out."
 )
 NOT_SIGNED_IN_SIGN_OUT = "Not signed in. Nothing to sign out."
 NOT_SIGNED_IN_SIGN_OUT_KEYS_KEPT = (
@@ -147,6 +163,10 @@ QR_NOT_DRAWN = (
 )
 STATUS_SIGNED_IN_YES = "Signed in: yes"
 STATUS_SIGNED_IN_NO = "Signed in: no"
+STATUS_NEWER_SIGN_IN = (
+    "The session that was checked has ended on Telegram. A newer sign-in is stored; "
+    "run the status command again."
+)
 STATUS_KEYS_YES = "App keys stored: yes"
 STATUS_KEYS_NO = "App keys stored: no"
 NOT_IN_TERMINAL = "This command must be run by you in a terminal window."
@@ -190,6 +210,8 @@ MCP_STORED_SIGN_IN_DAMAGED = (
     f"The Telegram sign-in stored on {_HERE} is damaged and cannot be used. "
     "Ask the owner to run the sign-in command in their own terminal."
 )
+# Telegram was reached, but its servers keep failing the request (terminal and MCP).
+NOT_ANSWERING = "Telegram is not answering this request now. Try again in a few minutes."
 MCP_OFFLINE = "Could not reach Telegram. Check the internet connection and try again."
 
 # --- Texts with parameters -------------------------------------------------
@@ -486,6 +508,15 @@ def more_comments(message_id: int) -> str:
 
 def comments_line(count: int) -> str:
     return f"comments: {count}"
+
+
+# Spec 045, reaction counts in a message block.
+def reactions_line(kinds: Sequence[str], more: int) -> str:
+    """`reactions: <label> <count>, ...`, and how many kinds are not shown."""
+    line = "reactions: " + ", ".join(kinds)
+    if more:
+        line += f", and {more} more kind" + ("" if more == 1 else "s")
+    return line
 
 
 def replies_header(message_id: int) -> str:
@@ -789,6 +820,14 @@ class SenderNotOpen(TgError):
     """The sender is a person or bot whose chat the review gate closes (spec 015)."""
 
 
+class VoiceUnavailable(TgError):
+    """Voice text cannot be used on this computer (spec 044); `text` is the exact answer."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__("VoiceUnavailable")
+        self.text = text
+
+
 class InvalidInput(TgError):
     """A tool argument is wrong; `text` is the exact answer."""
 
@@ -821,6 +860,11 @@ class Offline(TgError):
     """Telegram could not be reached."""
 
 
+class NotAnswering(Offline):
+    """Telegram was reached, but its servers failed the request on every retry. A kind of
+    `Offline`, so each place that stops, or keeps nothing removed, when offline does the same."""
+
+
 class FloodWait(TgError):
     """Telegram asks to wait `seconds`."""
 
@@ -843,6 +887,9 @@ class SignInLimited(TgError):
 
 class ApiKeysRejected(TgError):
     """Telegram rejected the API ID or API hash."""
+
+    # The keys that were rejected, without a session; set where the stored ones were used.
+    keys: "Credentials | None" = None
 
 
 class PhoneRejected(TgError):
@@ -928,6 +975,17 @@ def no_content(
     if words is not None:
         text += f' contain "{words}"'
     return text + (" with these limits." if limits else ".")
+
+
+def no_content_in_part(content: str, *, limits: bool) -> str:
+    """The answer of a search with a sender, no words and no chat that found nothing and did not
+    read every chat; `content` is the type, or "messages". The "Not searched" line
+    follows it."""
+    where = " with these limits" if limits else ""
+    return (
+        f"No {content} from this sender found in the searched part of your chats{where}."
+        " Use search_chat to search a chat further."
+    )
 
 
 class NoCommentSection(TgError):
@@ -1024,6 +1082,7 @@ _FIXED: dict[type[TgError], str] = {
     SignInInvalid: SIGN_IN_INVALID,
     StoredSessionDamaged: STORED_SIGN_IN_DAMAGED,
     Offline: OFFLINE,
+    NotAnswering: NOT_ANSWERING,
     SignInLimited: SIGN_IN_LIMITED,
     ApiKeysRejected: API_KEYS_REJECTED,
     PhoneRejected: PHONE_REJECTED,
@@ -1079,6 +1138,7 @@ _MCP_FIXED: dict[type[TgError], str] = {
     SignInInvalid: MCP_SIGN_IN_INVALID,
     StoredSessionDamaged: MCP_STORED_SIGN_IN_DAMAGED,
     Offline: MCP_OFFLINE,
+    NotAnswering: NOT_ANSWERING,
     ChatExcluded: CHAT_EXCLUDED,
     ChatNotOpen: CHAT_NOT_OPEN,
     SenderNotPerson: SENDER_NOT_PERSON,
@@ -1134,7 +1194,7 @@ def mcp_message_for(error: TgError) -> str:
         return mcp_wait_long(error.time_text)
     if isinstance(error, NoSafeStore):
         return NO_SAFE_STORE
-    if isinstance(error, InvalidInput):
+    if isinstance(error, InvalidInput | VoiceUnavailable):
         return error.text
     if isinstance(error, NoMoreAfter):
         return no_more_after(error.message)
@@ -1256,3 +1316,31 @@ def more_mentions(n: int) -> str:
 
 def not_checked_groups(n: int) -> str:
     return "Not checked: 1 group." if n == 1 else f"Not checked: {n} groups."
+
+
+# Spec 044 (voice text): the lines of one message block and the answers about a whole call,
+# word for word from the functional spec (2.6).
+VOICE_PROTECTED = "Saving is switched off for this message, so its audio is not read."
+VOICE_TIMER = "This message can be played only once or has a timer, so the reader does not open it."
+NOT_SPEECH = "This message is not a voice message or a round video."
+VOICE_TOO_LONG = "This message is too long to turn into text. The limit is 5 minutes."
+VOICE_TOO_LARGE = "This message is too large to read. The limit is 20 MB."
+NO_WORDS = "No words were found in this message."
+SOUND_NOT_READ = "The sound of this message could not be read."
+ENGINE_STOPPED = (
+    "The speech engine stopped before it finished. The computer may be short of memory."
+)
+VOICE_NO_LIMITS = (
+    "This message was not opened, because the reader could not set its safety limits "
+    "on this computer."
+)
+VOICE_NOT_INSTALLED = (
+    'Voice text is not installed. The owner can switch it on: see "Voice text" in the README.'
+)
+VOICE_NO_MODEL = "The speech model is not on this computer. The owner runs: tg-reader voice setup"
+VOICE_CUT = "Only the first 5 minutes of this message were read."
+VOICE_TEXT_LABEL = "Voice text (made on this computer, may contain errors):"
+
+
+def stopped_after(done: str, total: str) -> str:
+    return f"Stopped after {done} of {total}, because the time ran out. Ask for this message alone."

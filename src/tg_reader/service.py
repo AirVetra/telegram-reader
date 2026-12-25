@@ -15,7 +15,15 @@ import math
 import re
 import time
 import unicodedata
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -31,6 +39,7 @@ from tg_reader import (
     known_chats,
     marks,
     secrets_store,
+    voice,
 )
 from tg_reader import tags as tag_rules
 from tg_reader.access import (
@@ -73,6 +82,7 @@ from tg_reader.errors import (
     TgError,
     TopicExcluded,
     TopicNameNotUnique,
+    VoiceUnavailable,
 )
 from tg_reader.forum_unread import ForumUnread, forum_unread
 from tg_reader.links import chat_target, compose
@@ -257,6 +267,18 @@ def load_signed_in() -> Credentials:
     return creds
 
 
+@contextlib.contextmanager
+def clearing_ended_session(session: str | None) -> Iterator[None]:
+    """A `SignInInvalid` raised inside removes `session`, the session the call signed in with,
+    from the store (app keys stay). A newer sign-in stored since then stays. A store that
+    refuses the change raises `KeychainSaveFailed` instead."""
+    try:
+        yield
+    except SignInInvalid:
+        secrets_store.clear_session(session)
+        raise
+
+
 def load_exclusions(path: Path | None = None) -> ExclusionList:
     """Step 2: parse the list (no network). A mistake is in `.problem`; use `require_list_ok`."""
     return access.load(path)
@@ -272,13 +294,12 @@ def require_list_ok(exclusions: ExclusionList) -> None:
 async def sign_in_check(client: TelegramPort, waiter: FloodWaiter) -> Me:
     """Steps 3 and 4: connect, then `get_me`.
 
-    A sign-in that was ended elsewhere is cleared from the Keychain (app keys stay) and
-    raises `SignInInvalid`. A Keychain that refuses the clear raises `KeychainSaveFailed`.
+    A sign-in that was ended elsewhere raises `SignInInvalid`; the caller's
+    `clearing_ended_session` removes it from the store.
     """
     await client.connect()
     me = await waiter.call(client.get_me)
     if me is None:
-        secrets_store.clear_session()
         raise SignInInvalid("SignInInvalid")
     return me
 
@@ -411,7 +432,7 @@ async def _check_topics(
     A wholly excluded group is skipped (no request). A group outside the chat list, not a
     forum supergroup, or whose request fails is unchecked. A listed topic Telegram does not
     return as live is a list problem (the lowest line wins). Raises `ApiKeysRejected`,
-    `LongWait`, `Offline`, and `SignInInvalid` (after clearing the session) for an ended one.
+    `LongWait`, `Offline`, and `SignInInvalid` for an ended sign-in.
     """
     by_id = {chat.chat_id: chat for chat in chats}
     checked: dict[int, frozenset[int]] = {}
@@ -429,7 +450,6 @@ async def _check_topics(
         try:
             existing = await waiter.call(functools.partial(client.topic_titles, group, numbers))
         except SessionEnded as exc:
-            secrets_store.clear_session()
             raise SignInInvalid("SignInInvalid") from exc
         except (ApiKeysRejected, LongWait, Offline):
             raise
@@ -481,16 +501,20 @@ def problem_text(ctx: Context) -> str | None:
     return None
 
 
-def reject_stored_keys() -> str:
-    """Delete the whole Keychain item (the stored keys can never work) and return the text.
+def reject_stored_keys(rejected: Credentials | None) -> str:
+    """Delete the whole Keychain item that holds the `rejected` app keys (they can never work)
+    and return the text. An item with other keys, stored since then, stays; so does the item
+    when the rejected keys are not known.
 
     If the Keychain refuses the delete, the item stays and the Keychain-failure text is returned.
     """
+    if rejected is None:
+        return errors.API_KEYS_REJECTED
     try:
-        secrets_store.delete()
+        kept = secrets_store.delete(rejected)
     except secrets_store.STORE_ERRORS as exc:
         return errors.message_for(exc)
-    return errors.API_KEYS_STORED_REJECTED
+    return errors.API_KEYS_STORED_REJECTED if kept is None else errors.API_KEYS_REJECTED_NEWER_KEPT
 
 
 @contextlib.asynccontextmanager
@@ -520,30 +544,39 @@ async def call_context(
     cached = cache.get(session) if cache is not None else None
     client = client_factory(creds)
     try:
-        ctx = await prepare(
-            client,
-            waiter,
-            exclusions,
-            cached=cached,
-            opened=opened,
-            record=access.record_path(list_path),
-            read_folders=read_folders,
-        )
-        if cache is not None and cached is None:
-            cache.put(session, CachedChats(ctx.chats, client.export_peers()))
-        if ctx.access.problem is not None:
-            raise ctx.access.problem.error()
-        gate = ctx.access.gate
-        if gate is not None and gate.problem is not None:
-            # Functional 2.1: an opened-list or record mistake answers every tool with its
-            # text, as an exclusion mistake does (which wins, raised just above).
-            raise gate.problem.error()
-        if cache is not None and cached is not None and gate is not None and gate.problem is None:
-            ctx = replace(ctx, refresher=_Refresher(waiter, cache, session))
-        yield ctx
+        with clearing_ended_session(creds.session):
+            ctx = await prepare(
+                client,
+                waiter,
+                exclusions,
+                cached=cached,
+                opened=opened,
+                record=access.record_path(list_path),
+                read_folders=read_folders,
+            )
+            if cache is not None and cached is None:
+                cache.put(session, CachedChats(ctx.chats, client.export_peers()))
+            if ctx.access.problem is not None:
+                raise ctx.access.problem.error()
+            gate = ctx.access.gate
+            if gate is not None and gate.problem is not None:
+                # Functional 2.1: an opened-list or record mistake answers every tool with its
+                # text, as an exclusion mistake does (which wins, raised just above).
+                raise gate.problem.error()
+            if (
+                cache is not None
+                and cached is not None
+                and gate is not None
+                and gate.problem is None
+            ):
+                ctx = replace(ctx, refresher=_Refresher(waiter, cache, session))
+            yield ctx
     except SignInInvalid:
         if cache is not None:
             cache.drop()
+        raise
+    except ApiKeysRejected as exc:
+        exc.keys = creds.without_session()  # `reject_stored_keys` deletes only these
         raise
     finally:
         with contextlib.suppress(TgError):  # must not hide the real outcome
@@ -915,7 +948,6 @@ async def _topic_names(
     try:
         return await waiter.call(lambda: ctx.client.topic_titles(chat_id, numbers))
     except SessionEnded as exc:
-        secrets_store.clear_session()
         raise SignInInvalid("SignInInvalid") from exc
     except (ApiKeysRejected, Offline):
         raise
@@ -1027,7 +1059,6 @@ async def read_messages(
                     )
                 )
             except SessionEnded as exc:
-                secrets_store.clear_session()
                 raise SignInInvalid("SignInInvalid") from exc
             except TgError as exc:
                 if type(exc) is TgError and exc.error_name == "ChatNotFound":
@@ -1131,7 +1162,6 @@ async def _reader_call[T](
     try:
         return await waiter.call(request)
     except SessionEnded as exc:
-        secrets_store.clear_session()
         raise SignInInvalid("SignInInvalid") from exc
     except TgError as exc:
         if type(exc) is TgError and exc.error_name == "ChatNotFound":
@@ -1751,6 +1781,7 @@ async def search_chat(
         extra: dict[str, Any] = (
             {"should_stop": should_stop, "scan_limit": MAX_SCANNED} if bounded else {}
         )
+        higher = limit < (MAX_WINDOW_RESULTS if windowed else MAX_SEARCH_LIMIT)
         if query.content is not None:
             page = await _search_content(
                 ctx,
@@ -1765,7 +1796,6 @@ async def search_chat(
                 firm_stop,
             )
             page = _hidden_page(ctx, target.chat_id, page)
-            higher = limit < (MAX_WINDOW_RESULTS if windowed else MAX_SEARCH_LIMIT)
             if windowed:
                 result = await _search_chat_windows(
                     ctx, waiter, readable, page, query, window_before, window_after, limited
@@ -1791,13 +1821,14 @@ async def search_chat(
                 min(limit, MAX_SEARCH_LIMIT),
                 should_stop if bounded else None,
             )
-            page = _hidden_page(ctx, target.chat_id, page)
+            page = _hidden_page(ctx, target.chat_id, _end_of_words_page(page))
             if windowed:
-                return await _search_chat_windows(
+                result = await _search_chat_windows(
                     ctx, waiter, readable, page, query, window_before, window_after
                 )
+                return replace(result, higher_limit=higher)
             page = replace(page, messages=await label_topics(ctx, waiter, target, page.messages))
-            return SearchResult(page, query.words, limited, has_sender)
+            return SearchResult(page, query.words, limited, has_sender, higher_limit=higher)
         try:
             page = await waiter.call(
                 lambda: ctx.client.search_messages(
@@ -1811,7 +1842,6 @@ async def search_chat(
                 )
             )
         except SessionEnded as exc:
-            secrets_store.clear_session()
             raise SignInInvalid("SignInInvalid") from exc
         except TgError as exc:
             if type(exc) is TgError and exc.error_name == "ChatNotFound":
@@ -1819,13 +1849,14 @@ async def search_chat(
             if type(exc) is TgError and exc.error_name == "SenderNotFound":
                 raise SenderNotFound(query.sender_text or "") from exc
             raise
-        page = _hidden_page(ctx, target.chat_id, page)
+        page = _hidden_page(ctx, target.chat_id, _end_of_words_page(page))
         if windowed:
-            return await _search_chat_windows(
+            result = await _search_chat_windows(
                 ctx, waiter, readable, page, query, window_before, window_after
             )
+            return replace(result, higher_limit=higher)
         page = replace(page, messages=await label_topics(ctx, waiter, target, page.messages))
-    return SearchResult(page, query.words, limited, has_sender)
+    return SearchResult(page, query.words, limited, has_sender, higher_limit=higher)
 
 
 async def _search_chat_windows(
@@ -2172,9 +2203,20 @@ async def search_all_chats(
         stopped_inside: datetime.datetime | None = None
         cut = False  # the time or the page limit ended the part
         split: datetime.datetime | None = None
-        # Spec 042: with a type, one result more shows whether the last second is complete.
-        target = wanted if kind is None else wanted + 1
+        # Spec 042: one result more shows whether the last second is complete.
+        target = wanted + 1
+        extra_page = False  # by words: the one page asked after `wanted` results are held
+
+        def full() -> bool:
+            """By words, the answer has all it was asked for: what follows only tells whether
+            the second of its last result is whole."""
+            return kind is None and len(shown) == wanted
+
         while True:
+            if full():
+                if extra_page:
+                    break
+                extra_page = True
             if pages > 0:
                 spent = clock() - start - (waiter.waited - waited_at_start)
                 # Spec 042: a part that has read nothing older than that second may go on,
@@ -2200,16 +2242,25 @@ async def search_all_chats(
                     )
                 )
             except SessionEnded as exc:
-                secrets_store.clear_session()
                 raise SignInInvalid("SignInInvalid") from exc
+            except ApiKeysRejected:
+                raise
+            except TgError:
+                if not full():
+                    raise
+                break  # the answer is complete: a long wait or no connection does not lose it
             pages += 1
             fresh = 0
+            complete = False  # an older hit was read: the last second has no more results
             for hit in page.hits:
                 key = (hit.chat_id, hit.message.id)
                 if key in seen:
                     continue
                 seen.add(key)
                 fresh += 1
+                if full() and hit.date < shown[-1].message.date.replace(microsecond=0):
+                    complete = True  # any hit counts; nothing of it is kept or named
+                    break
                 oldest_read = hit.date if oldest_read is None else min(oldest_read, hit.date)
                 if before_at is not None and hit.date >= before_at:
                     # Not "checked": Telegram's hint may let newer hits through, and a date at
@@ -2256,6 +2307,8 @@ async def search_all_chats(
             if len(shown) == target:
                 more = True
                 break
+            if complete:
+                break
             older = since_at is not None and all(h.date < since_at for h in page.hits)
             no_more = (
                 page.exhausted
@@ -2270,10 +2323,10 @@ async def search_all_chats(
             cursor = page.next_cursor
         if stopped_inside is not None:  # spec 042: the next part leaves that second
             earliest = stopped_inside
-        elif kind is not None:
-            shown, more, earliest, split = _end_of_content_part(
-                shown, wanted, more, earliest, before_at
-            )
+        elif kind is not None or len(shown) > wanted:  # by words only the limit's cut
+            shown, more, earliest, split = _end_of_part(shown, wanted, more, earliest, before_at)
+        elif full():  # never the date of a hit that was read and dropped
+            more, earliest = True, shown[-1].message.date
         groups: tuple[Group, ...] | None = None
         if windowed:
             labelled = tuple(shown)
@@ -2303,14 +2356,15 @@ async def search_all_chats(
     )
 
 
-def _end_of_content_part(
+def _end_of_part(
     shown: list[Shown],
     wanted: int,
     more: bool,
     earliest: datetime.datetime | None,
     before_at: datetime.datetime | None,
 ) -> tuple[list[Shown], bool, datetime.datetime | None, datetime.datetime | None]:
-    """The end of a part of the all-chats search by type (spec 042): the results, whether more
+    """The end of a part of the all-chats search (spec 042; by words only when the limit ended
+    it): the results, whether more
     may exist, the moment the next part starts before, and the second the limit cut in two.
     Only that last case ends a part inside a second."""
 
@@ -2541,7 +2595,6 @@ async def _search_sender_chats(
             if page.scanned_until is not None:  # budget or the 3,000-message limit
                 not_searched.append(chat.chat_id)
     except SessionEnded as exc:
-        secrets_store.clear_session()
         raise SignInInvalid("SignInInvalid") from exc
     except TgError as exc:
         if type(exc) is TgError and exc.error_name == "SenderNotFound":
@@ -3265,6 +3318,18 @@ def _message_date(message: MessageInfo) -> datetime.datetime:
     return message.date
 
 
+def _end_of_words_page(page: MessagePage) -> MessagePage:
+    """A part of a one-chat search by words that the limit ended inside one second: that second
+    goes whole to the next part, or, when the part holds nothing else, a line names it (the
+    rule of spec 042, which `_search_content` applies to a type)."""
+    second = page.not_shown_at
+    if second is None:
+        return page
+    kept = tuple(_before_second(list(page.messages), second, _message_date))
+    split = kept[-1].date.replace(microsecond=0) == second
+    return replace(page, messages=kept, not_shown_at=second if split else None)
+
+
 async def _search_content(
     ctx: Context,
     waiter: FloodWaiter,
@@ -3392,7 +3457,9 @@ async def _search_topic(
             scanned += 1
             if readable.allows(message):  # defence in depth: never an excluded topic
                 if len(found) == limit:
-                    return MessagePage(tuple(found), True)
+                    second = message.date.replace(microsecond=0)
+                    split = bool(found) and found[-1].date.replace(microsecond=0) == second
+                    return MessagePage(tuple(found), True, not_shown_at=second if split else None)
                 found.append(message)
             if should_stop is not None and (should_stop() or scanned >= MAX_SCANNED):
                 return MessagePage(tuple(found), True, message.date)
@@ -3566,7 +3633,6 @@ async def search_public_posts(
                     raise  # the given mark is the cause: say so
                 break  # a later page was refused: keep what was found, nothing more
             except SessionEnded as exc:
-                secrets_store.clear_session()
                 raise SignInInvalid("SignInInvalid") from exc
             pages += 1
             skip = to_skip if pages == 1 else 0
@@ -3721,7 +3787,6 @@ async def saved_by_tag(
                 )
             )
         except SessionEnded as exc:
-            secrets_store.clear_session()
             raise SignInInvalid("SignInInvalid") from exc
         except TgError as exc:
             if type(exc) is TgError and exc.error_name == "ChatNotFound":
@@ -4012,7 +4077,6 @@ async def people_counts(
                 _log.warning("people count stopped on a Telegram wait")
                 break
             except SessionEnded as exc:
-                secrets_store.clear_session()
                 raise SignInInvalid("SignInInvalid") from exc
             except TgError as exc:
                 if type(exc) is TgError and exc.error_name == "ChatNotFound":
@@ -4509,3 +4573,142 @@ async def attachment_text(
             replace(outcomes[n], message=message) for n, message in zip(order, hidden, strict=True)
         )
     return AttachmentResult(items, tuple(missing))
+
+
+# --- Spec 044: voice text ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VoiceItem:
+    """One found message: `text` (the words, may be partial), `notice` (a line in their place or
+    after a partial text), or both."""
+
+    message: MessageInfo
+    text: str | None = None
+    notice: str | None = None
+    cut: bool = False  # only the first 5 minutes of the sound were read
+
+
+@dataclass(frozen=True)
+class VoiceResult:
+    """`items` newest first; `missing`: the numbers that do not exist, highest first."""
+
+    items: tuple[VoiceItem, ...]
+    missing: tuple[int, ...]
+
+
+def _voice_item(message: MessageInfo, heard: voice.Heard) -> VoiceItem:
+    text = voice.shorten(voice.clean(heard.text))
+    if heard.complete:
+        notice = None if text else errors.NO_WORDS
+        return VoiceItem(message, text or None, notice, heard.cut)
+    if not heard.done:
+        return VoiceItem(message, notice=errors.NOT_READ_TIME)
+    stopped = errors.stopped_after(voice.clock_words(heard.done), voice.clock_words(heard.total))
+    return VoiceItem(message, text or None, stopped)  # not read to its end: no cut line
+
+
+async def voice_text(
+    chat: str | int,
+    messages: list[int | float] | None,
+    client_factory: ClientFactory,
+    waiter: FloodWaiter,
+    exclusion_path: Path | None = None,
+    cache: ChatListCache | None = None,
+    note: ChatNote | None = None,
+    *,
+    engine: voice.Engine,
+    clock: Callable[[], float] = time.monotonic,
+    budget: float = voice.VOICE_BUDGET,
+) -> VoiceResult:
+    """The words of 1 to 3 voice messages or round videos of a chat that is not excluded and not
+    closed (spec 044, functional 2.2 to 2.4). Order: the numbers, the chat and its access, the
+    engine, the facts of every message (an excluded topic refuses the call before any fetch),
+    then one message at a time: fetch and recognise."""
+    query = validate_attachment_request(messages, None)
+    missing: list[int] = []
+    async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
+        target = await resolve_chat(ctx, waiter, chat)
+        if note is not None:
+            note.chat = target.chat_id
+        ctx = current(ctx)
+        readable = ctx.access.check(target)
+        problem = engine.problem()
+        if problem is not None:
+            raise VoiceUnavailable(problem)
+        found: list[AttachmentFacts] = []
+        for number in query.numbers:
+            facts = None
+            if number <= MAX_MESSAGE_NUMBER:
+                facts = await _reader_call(
+                    chat,
+                    waiter,
+                    functools.partial(ctx.client.attachment_facts, readable, message=number),
+                )
+            if facts is None:
+                missing.append(number)
+                continue
+            if not readable.allows(facts.message):
+                raise TopicExcluded("TopicExcluded")
+            found.append(facts)
+
+        items: list[VoiceItem] = []
+        started: float | None = None
+        waited_at_start = 0.0
+
+        def remaining() -> float:
+            """Seconds left of the budget: time spent, not counting the waits Telegram asked."""
+            assert started is not None  # noqa: S101 - set before the first fetch
+            return budget - (clock() - started - (waiter.waited - waited_at_start))
+
+        session = engine.session()
+        try:
+            for facts in found:
+                notice = voice.classify(facts, target.protected)
+                if notice is not None:
+                    items.append(VoiceItem(facts.message, notice=notice))
+                    continue
+                if started is None:
+                    started, waited_at_start = clock(), waiter.waited
+                if remaining() <= 0:
+                    items.append(VoiceItem(facts.message, notice=errors.NOT_READ_TIME))
+                    continue
+
+                async def attempt(number: int = facts.message.id) -> bytes | None:
+                    async with asyncio.timeout(remaining()):
+                        return await ctx.client.fetch_file(
+                            readable, message=number, max_bytes=voice.MAX_AUDIO_BYTES
+                        )
+
+                try:
+                    data = await _reader_call(chat, waiter, attempt)
+                    if data is None:  # larger than Telegram said
+                        notice = errors.VOICE_TOO_LARGE
+                    else:
+                        items.append(
+                            _voice_item(facts.message, await session.read(data, remaining()))
+                        )
+                        continue
+                except TimeoutError:
+                    notice = errors.NOT_READ_TIME
+                except (SignInInvalid, LongWait):
+                    raise
+                except voice.Unreadable:
+                    notice = errors.SOUND_NOT_READ
+                except voice.EngineStopped:
+                    notice = errors.ENGINE_STOPPED
+                except voice.NoLimits:
+                    notice = errors.VOICE_NO_LIMITS
+                except TgError:
+                    notice = errors.FILE_NOT_DELIVERED
+                items.append(VoiceItem(facts.message, notice=notice))
+        finally:
+            await session.close()
+        by_number = {c.chat_id: c for c in ctx.chats}
+        hidden = hide_excluded_names(
+            ctx.access, by_number, target.chat_id, [item.message for item in items]
+        )
+        shown = tuple(
+            replace(item, message=message) for item, message in zip(items, hidden, strict=True)
+        )
+    return VoiceResult(shown, tuple(missing))

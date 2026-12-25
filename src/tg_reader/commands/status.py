@@ -85,9 +85,10 @@ async def _check(
     review-day line; `SignInInvalid` if the sign-in has ended."""
     client = factory(creds)
     try:
-        me = await service.sign_in_check(client, waiter)
-        count = await waiter.call(lambda: client.count_sessions(creds.api_id))
-        line, review = await _excluded_line(client, me, exclusions, waiter, record)
+        with service.clearing_ended_session(creds.session):
+            me = await service.sign_in_check(client, waiter)
+            count = await waiter.call(lambda: client.count_sessions(creds.api_id))
+            line, review = await _excluded_line(client, me, exclusions, waiter, record)
         return count, me.premium, line, review
     finally:
         with contextlib.suppress(TgError):  # must not hide the real outcome
@@ -170,11 +171,20 @@ def run(
             )
         )
     except ApiKeysRejected:
-        remove_rejected_stored_keys()
+        remove_rejected_stored_keys(creds)
         return EXIT_FAILED
-    except SignInInvalid:  # `service.sign_in_check` already cleared the session
-        print(errors.SIGN_IN_INVALID)
-        _print_status(signed_in=False, keys=True)
+    except SignInInvalid:  # `_check` already cleared the session
+        try:
+            newer = secrets_store.has_session()
+        except secrets_store.STORE_ERRORS as exc:
+            print(message_for(exc))
+            return EXIT_FAILED
+        if newer:  # a sign-in made while the check ran: "Signed in: no" would be wrong
+            print(errors.STATUS_NEWER_SIGN_IN)
+            print(errors.STATUS_KEYS_YES)
+        else:
+            print(errors.SIGN_IN_INVALID)
+            _print_status(signed_in=False, keys=True)
         print(_call_log_line(call_log_folder))
         return EXIT_FAILED
     except StoredSessionDamaged:  # not signed in; status changes nothing, sign-in clears it

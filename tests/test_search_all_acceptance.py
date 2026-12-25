@@ -598,3 +598,6 @@ async def test_an_instruction_in_saved_messages_is_reported_as_indented_chat_con
     assert f"  {attack}" in lines
     assert attack not in lines  # never at the left edge, never as the reader's own line
     assert {name for name, _ in fake.calls} <= SEARCH_CALLS  # and no file or other action
+
+
+# Changed on purpose by spec 044: "twenty-five tools" (was "twenty-four"), `voice_text` added.

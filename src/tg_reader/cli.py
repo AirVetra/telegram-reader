@@ -1,11 +1,11 @@
-"""Command line entry point: `tg-reader login | logout | dialogs | status | serve`."""
+"""Command line entry point: `tg-reader login | logout | dialogs | status | serve | voice`."""
 
 import argparse
 import io
 import sys
 from collections.abc import Callable
 
-from tg_reader import platforms, secrets_store
+from tg_reader import platforms, secrets_store, voice_model
 from tg_reader.commands import calls, dialogs, login, logout, serve, status
 from tg_reader.terminal import Terminal
 
@@ -56,6 +56,9 @@ HANDLERS: dict[str, Handler] = {
     "dialogs": _dialogs,
     "status": _status,
     "serve": _serve,
+    "voice setup": lambda: voice_model.run("setup"),
+    "voice status": lambda: voice_model.run("status"),
+    "voice remove": lambda: voice_model.run("remove"),
 }
 
 
@@ -78,6 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="show whether you are signed in and the app keys are stored")
     sub.add_parser("calls", help="show what Claude asked in the last days (your own terminal only)")
     sub.add_parser("serve", help="run the MCP server for Claude Code (stdio)")
+    voice_parser = sub.add_parser("voice", help="voice messages as text, made on this computer")
+    voice_parser.add_argument(
+        "action",
+        choices=("setup", "status", "remove"),
+        help="download the speech model, show whether it is ready, or delete it",
+    )
     return parser
 
 
@@ -108,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
             key = "login --code"
         elif args.command == "logout" and args.all:
             key = "logout --all"
+        elif args.command == "voice":
+            key = f"voice {args.action}"
         return HANDLERS[key]()
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED  # the Ctrl-C message comes in slice 2

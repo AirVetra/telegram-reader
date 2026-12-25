@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import inspect
 from collections.abc import AsyncIterator
@@ -21,6 +22,7 @@ from tg_reader.errors import (
     CodeWrong,
     FloodWait,
     NextPartExpired,
+    NotAnswering,
     Offline,
     PaidSearchRefused,
     PasswordWrong,
@@ -105,6 +107,8 @@ def test_connect_client_settings() -> None:
         (ConnectionError("x"), Offline),
         (OSError("x"), Offline),
         (TimeoutError(), Offline),
+        # Telethon's words when its own retries are used up.
+        (ValueError("Request was unsuccessful 6 time(s)"), NotAnswering),
         (_rpc(errors.ChatAdminRequiredError), TgError),
     ],
 )
@@ -115,6 +119,38 @@ async def test_errors_are_translated(raised: Exception, expected: type[TgError])
         await TelethonReader(client).send_code("+10000001234")
     assert type(info.value) is expected
     assert info.value.__cause__ is raised
+
+
+async def test_another_value_error_is_not_translated() -> None:
+    client = MagicMock()
+    client.send_code_request = AsyncMock(side_effect=ValueError("a mistake of our own"))
+    with pytest.raises(ValueError, match="a mistake of our own"):
+        await TelethonReader(client).send_code("+10000001234")
+
+
+@pytest.mark.parametrize(
+    "kind", [errors.ServerError, errors.RpcCallFailError, errors.TimedOutError]
+)
+async def test_a_server_error_that_stays_is_not_answering(
+    monkeypatch: pytest.MonkeyPatch, kind: type[errors.RPCError]
+) -> None:
+    """The real retry loop of Telethon, so a change of its words is seen here."""
+    reader = connect_client(Credentials(api_id=1, api_hash="h" * 32, session=""))
+    client = reader._client  # type: ignore[attr-defined]
+    sent: list[object] = []
+    error = _rpc(kind) if kind is errors.RpcCallFailError else kind(None, "TEST", 500)
+
+    def send(request: object, ordered: bool = False) -> asyncio.Future[object]:
+        sent.append(request)
+        future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        future.set_exception(error)
+        return future
+
+    monkeypatch.setattr(client, "_sender", MagicMock(send=send))
+    monkeypatch.setattr("telethon.client.users.asyncio.sleep", AsyncMock())
+    with pytest.raises(NotAnswering):
+        await reader.list_folders()
+    assert len(sent) > 1
 
 
 async def test_flood_wait_carries_seconds() -> None:
@@ -1232,6 +1268,17 @@ async def test_search_messages_more_is_false_when_matches_run_out() -> None:
     page = await _reader_for(client).search_messages(_readable(GROUP), words="x", limit=2)
     assert [m.id for m in page.messages] == [2, 1]
     assert page.more is False
+
+
+@pytest.mark.parametrize(("later", "named"), [(0, True), (1, False)])
+async def test_search_messages_names_the_second_of_the_one_more_match(
+    later: int, named: bool
+) -> None:
+    """`not_shown_at` is set only when the match beyond `limit` shares the last second."""
+    client = _search_client([_msg(2, minutes_ago=-later), _msg(1)])
+    page = await _reader_for(client).search_messages(_readable(GROUP), words="x", limit=1)
+    assert page.more is True
+    assert page.not_shown_at == (T0 if named else None)
 
 
 async def test_unauthorized_during_a_search_becomes_session_ended() -> None:

@@ -3,7 +3,7 @@
 import datetime
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 
 class ChatKind(StrEnum):
@@ -264,6 +264,9 @@ class MessageInfo:
     comments: int | None = None
     comments_group: int | None = None
     comments_shown: bool = False
+    # Spec 045: the reaction counts that come with the message, in Telegram's order; empty
+    # for no summary and for Saved Messages tags.
+    reactions: "tuple[ReactionCountFacts, ...]" = ()
 
 
 @dataclass(frozen=True)
@@ -290,6 +293,10 @@ class AttachmentFacts:
     size: int | None  # bytes as Telegram states them; None when not stated
     protected: bool  # the message itself forbids saving (`noforwards`)
     timer: bool  # the media disappears after it is opened (`ttl_seconds`)
+    # Spec 044: a voice message or a round video message, with what Telegram states of it.
+    speech: Literal["voice", "round"] | None = None
+    duration: float | None = None  # seconds
+    speech_size: int | None = None  # bytes
 
 
 @dataclass(frozen=True)

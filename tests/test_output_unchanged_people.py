@@ -1,6 +1,6 @@
 """Spec 026, first task: `read_messages` answers a chat with text, a poll and reactions as it
 did before spec 026 (technical spec 4.1). Never edited afterwards; functional 2.10 compares
-against it.
+against it. Changed on purpose by spec 045: message #3 shows its reaction counts.
 
 The poll lines are those of spec 025 (options and "no votes yet"), which reached `main` while
 spec 026 was built; the test was re-based on that `main` in the commit that adds it, still
@@ -34,6 +34,7 @@ EXPECTED = "\n".join(
         "",
         "#3  2026-12-18 09:02  Anna Test",
         "  Liked text",
+        "reactions: 👍 3, Stars 2",  # spec 045
         "no link",
         "",
         "#2  2026-12-18 09:01  Anna Test",

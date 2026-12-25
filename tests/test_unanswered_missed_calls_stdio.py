@@ -83,7 +83,7 @@ def test_missed_calls_are_marked_and_the_answered_call_is_not_listed() -> None:
     lines = everything.splitlines()
     dmitri = next(line for line in lines if "Dmitri Test" in line)
     assert re.fullmatch(
-        r"2004  Dmitri Test  last \d{4}-\d\d-\d\d 05:00  waiting \d+ hours?, missed call", dmitri
+        r"2004  Dmitri Test  last \d{4}-\d\d-\d\d \d\d:\d\d  waiting 7 hours, missed call", dmitri
     ), dmitri
     ivan = next(line for line in lines if "Ivan Client" in line)
     assert ivan.endswith(", missed video call"), ivan

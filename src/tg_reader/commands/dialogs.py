@@ -124,19 +124,20 @@ async def _list(
     In owner mode `topics` is filled with the topics of every forum group (spec 018)."""
     client = factory(creds)
     try:
-        ctx = await service.prepare(
-            client,
-            waiter,
-            exclusions,
-            tolerate_folders_failure=owner,
-            opened=opened,
-            record=record,
-        )
-        if owner:
-            for chat in ctx.chats:
-                if chat.forum:
-                    topics[chat.chat_id] = await _group_topics(client, waiter, chat.chat_id)
-        return ctx
+        with service.clearing_ended_session(creds.session):
+            ctx = await service.prepare(
+                client,
+                waiter,
+                exclusions,
+                tolerate_folders_failure=owner,
+                opened=opened,
+                record=record,
+            )
+            if owner:
+                for chat in ctx.chats:
+                    if chat.forum:
+                        topics[chat.chat_id] = await _group_topics(client, waiter, chat.chat_id)
+            return ctx
     except SignInInvalid:
         print(errors.SIGN_IN_INVALID)
         return None
@@ -194,7 +195,7 @@ def run(
             )
         )
     except ApiKeysRejected:
-        remove_rejected_stored_keys()
+        remove_rejected_stored_keys(creds)
         return EXIT_FAILED
     except TgError as exc:  # texts come from the table; a long wait ends here
         print(message_for(exc))

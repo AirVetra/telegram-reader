@@ -80,7 +80,7 @@ def test_session_ended_clears_session_and_keeps_keys(
 def test_session_ended_and_keychain_refuses_clear(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def refuse() -> Credentials | None:
+    def refuse(failed: str | None = None) -> Credentials | None:
         raise KeychainSaveFailed("KeychainSaveFailed")
 
     monkeypatch.setattr(secrets_store, "clear_session", refuse)

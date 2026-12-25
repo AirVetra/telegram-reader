@@ -617,6 +617,10 @@ def main() -> None:
         today = datetime.datetime.now().astimezone().replace(second=0, microsecond=0)
 
         def _at(hour: int) -> datetime.datetime:
+            if os.environ.get("TG_FAKE_MISSED_CALLS_ONLY") == "1":
+                # The stdio test must not depend on the time of day: the same order and gaps,
+                # counted back from now (hour 12 of the scene is now).
+                return (today - datetime.timedelta(hours=12 - hour)).astimezone(datetime.UTC)
             return today.replace(hour=hour, minute=0).astimezone(datetime.UTC)
 
         def _ago(hours: int) -> datetime.datetime:

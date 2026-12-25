@@ -12,7 +12,7 @@ from mcp.types import CallToolResult, TextContent
 import tg_reader
 from tg_reader import access, errors, formatting, secrets_store
 from tg_reader.access import FolderRule
-from tg_reader.errors import ApiKeysRejected, FloodWait, Offline, TgError
+from tg_reader.errors import ApiKeysRejected, FloodWait, NotAnswering, Offline, TgError
 from tg_reader.secrets_store import Credentials
 from tg_reader.server import build_server
 from tg_reader.telegram.models import ChatInfo, ChatKind, Me
@@ -86,7 +86,9 @@ def signed_in() -> None:
 # the old name was `test_tools_are_exactly_the_twenty_one_and_read_only`.
 # Changed on purpose by spec 034: one more tool (`folder_digest`);
 # the old name was `test_tools_are_exactly_the_twenty_two_and_read_only`.
-async def test_tools_are_exactly_the_twenty_three_and_read_only() -> None:
+# Changed on purpose by spec 044: one more tool (`voice_text`);
+# the old name was `test_tools_are_exactly_the_twenty_three_and_read_only`.
+async def test_tools_are_exactly_the_twenty_four_and_read_only() -> None:
     server = make(FakeTelegram())
     tools = await server.list_tools()
     assert {t.name for t in tools} == {
@@ -106,6 +108,7 @@ async def test_tools_are_exactly_the_twenty_three_and_read_only() -> None:
         "folder_chats",
         "folder_digest",
         "attachment_text",
+        "voice_text",  # changed on purpose by spec 044
         "list_topics",
         "people_counts",
         "read_period",
@@ -158,6 +161,17 @@ async def test_offline(signed_in: None) -> None:
     )
 
 
+@pytest.mark.parametrize("where", ["connect", "list_dialogs"])
+async def test_a_failing_telegram_is_not_an_unexpected_error(signed_in: None, where: str) -> None:
+    fake = FakeTelegram()
+    fake.errors[where] = NotAnswering("NotAnswering")
+    result = await find(make(fake), "x")
+    assert result.is_error is True
+    assert only_text(result) == (
+        "Telegram is not answering this request now. Try again in a few minutes."
+    )
+
+
 async def test_ended_sign_in_is_cleared_and_reported(signed_in: None) -> None:
     fake = FakeTelegram()
     fake.me = None
@@ -173,7 +187,7 @@ async def test_ended_sign_in_is_cleared_and_reported(signed_in: None) -> None:
 async def test_ended_sign_in_and_keychain_refuses_the_clear_gives_the_same_text(
     signed_in: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse() -> Credentials | None:
+    def refuse(failed: str | None = None) -> Credentials | None:
         raise errors.KeychainSaveFailed("KeychainSaveFailed")
 
     monkeypatch.setattr(secrets_store, "clear_session", refuse)
@@ -229,7 +243,8 @@ async def test_rejected_stored_keys_are_deleted_and_returned_as_text(signed_in: 
 async def test_rejected_keys_and_keychain_refuses_the_delete(
     signed_in: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse() -> None:  # spec 036: `delete` reports a store failure with this error
+    # spec 036: `delete` reports a store failure with this error
+    def refuse(_rejected: object) -> None:
         raise errors.KeychainSaveFailed("KeychainSaveFailed")
 
     monkeypatch.setattr(secrets_store, "delete", refuse)
@@ -574,7 +589,7 @@ async def test_status_lists_found_with_line_counts(
     assert lines[1] == "Exclusion list: found (3 lines)"
     assert lines[2] == "Opened list: found (0 lines)"
     assert lines[3] == "Lists folder set: no"
-    assert lines[4] == "Server version: 1.6.1"
+    assert lines[4] == "Server version: 1.7.0"
 
 
 async def test_status_missing_lists(

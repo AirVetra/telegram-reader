@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tg_reader import errors, secrets_store
+from tg_reader import errors
 from tg_reader.digest import _GONE_ERRORS, could_not_read_line, not_covered_line
 from tg_reader.errors import InvalidInput, LongWait, SessionEnded, SignInInvalid, TgError
 from tg_reader.formatting import (
@@ -200,7 +200,6 @@ async def unread_messages(
                 ctx, waiter, listed, stopped=wait_stop is not None, clock=clock
             )
         except SessionEnded as exc:
-            secrets_store.clear_session()
             raise SignInInvalid("SignInInvalid") from exc
     return CatchupResult(
         entries,

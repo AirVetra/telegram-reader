@@ -38,6 +38,7 @@ TOOL_ORDER = (
     "folder_chats",
     "folder_digest",  # spec 034
     "attachment_text",
+    "voice_text",  # spec 044
     "list_topics",
     "people_counts",
     "read_period",

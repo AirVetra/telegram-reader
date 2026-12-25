@@ -1,6 +1,6 @@
 [project]
 name = "telegram-reader"
-version = "1.6.1"
+version = "1.7.0"
 description = "Unofficial read-only Telegram MCP server for your own account: no send, edit, delete or mark-as-read calls."
 requires-python = ">=3.13"
 readme = "README.md"
@@ -25,6 +25,14 @@ dependencies = [
     "pypdf>=7.4,<8",
     "qrcode>=8.2",
     "telethon>=1.45,<2",
+]
+
+[project.optional-dependencies]
+# Voice messages as text on the owner's computer (spec 044). Not part of the default install.
+voice = [
+    "av>=19,<20",
+    "numpy>=2.5,<3",
+    "sherpa-onnx>=2.0.4,<3",
 ]
 
 [project.scripts]

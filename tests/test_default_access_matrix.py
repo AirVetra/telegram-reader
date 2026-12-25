@@ -624,6 +624,34 @@ ROWS: tuple[Row, ...] = (
         "attachment_text",
         {"chat": CLIENT_X.chat_id, "messages": [5]},
     ),
+    # voice_text (spec 044; changed on purpose by spec 044): the closed group and person by
+    # number, the excluded chat by number and folder, and the forwarded message of "Anna Test".
+    # No voice extra in these runs: an open chat answers that voice text is not installed.
+    Row(
+        "voice_group_by_number",
+        "voice_text",
+        {"chat": Y_GROUP.chat_id, "messages": [1]},
+        refused=True,
+    ),
+    Row(
+        "voice_person_by_number",
+        "voice_text",
+        {"chat": Y_PERSON.chat_id, "messages": [1]},
+        refused=True,
+    ),
+    Row(
+        "voice_excluded_by_number",
+        "voice_text",
+        {"chat": BORIS.chat_id, "messages": [1]},
+        excluded=f"{BORIS.chat_id} Boris Test\n",
+    ),
+    Row(
+        "voice_excluded_by_folder",
+        "voice_text",
+        {"chat": BORIS.chat_id, "messages": [1]},
+        excluded=f"folder: {WORK_FOLDER}\n",
+    ),
+    Row("voice_forward_in_anna", "voice_text", {"chat": ANNA.chat_id, "messages": [4]}),
     # list_topics (spec 018; changed on purpose by spec 018): the closed group by number.
     Row("topics_group_by_number", "list_topics", {"chat": Y_GROUP.chat_id}, refused=True),
     # spec 037 (changed on purpose by spec 037): `unread_only` on the closed group.

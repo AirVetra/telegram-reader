@@ -137,19 +137,42 @@ async def _flow(term: Terminal, factory: ClientFactory, state: _State) -> None:
             if await _check_stored(stored, factory, state.waiter):
                 return
         except ApiKeysRejected:
-            remove_rejected_stored_keys()
-            raise _Stopped from None
+            if not _newer_keys_after_rejection(stored):
+                raise _Stopped from None
+            await _flow(term, factory, state)
+            return
         except StoredSessionDamaged:  # not signed in: the stored session cannot be read
             damaged = True
         # The session was ended elsewhere or is damaged: keep the keys, drop only the session.
         try:
-            kept = secrets_store.clear_session()
+            kept = secrets_store.clear_session(stored.session)
         except secrets_store.STORE_ERRORS as exc:
             print(_clear_failed(exc, damaged))
             raise _Stopped from None
+        if kept is not None and kept.session is not None:
+            # A newer sign-in was stored meanwhile: check that one, make no new one.
+            await _flow(term, factory, state)
+            return
         print(errors.STORED_SIGN_IN_DAMAGED if damaged else errors.SIGN_IN_INVALID)
         keys = kept or stored.without_session()
     await _sign_in(term, factory, state, keys)
+
+
+def _newer_keys_after_rejection(rejected: Credentials) -> bool:
+    """Telegram rejected the stored `rejected` keys. True if other keys were stored meanwhile:
+    the caller goes on with those. Else the item is deleted, the text printed and False."""
+    try:
+        stored = secrets_store.load()
+    except secrets_store.STORE_ERRORS as exc:
+        print(message_for(exc))
+        return False
+    if stored is not None and (stored.api_id, stored.api_hash) != (
+        rejected.api_id,
+        rejected.api_hash,
+    ):
+        return True
+    remove_rejected_stored_keys(rejected)
+    return False
 
 
 def _clear_failed(exc: TgError, damaged: bool) -> str:
@@ -191,8 +214,9 @@ async def _sign_in(
     except ApiKeysRejected:
         if keys is None:
             raise  # typed keys: `run` prints the old text, nothing was stored
-        remove_rejected_stored_keys()
-        raise _Stopped from None
+        if not _newer_keys_after_rejection(keys):
+            raise _Stopped from None
+        await _flow(term, factory, state)
 
 
 async def _sign_in_with(
