@@ -5,6 +5,7 @@ no network.
 
 import asyncio
 import contextlib
+import ctypes
 import io
 import json
 import os
@@ -114,6 +115,18 @@ def pids(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[int]]:
 
 
 def is_gone(pid: int) -> bool:
+    if sys.platform == "win32":  # os.kill(pid, 0) sends a console event there
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() == 87  # no process has this number
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == 0  # 0: it has ended
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

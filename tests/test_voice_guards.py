@@ -1,6 +1,7 @@
 """Spec 044, slice 6: guards on the source and on the README text of voice text."""
 
 import ast
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -34,12 +35,10 @@ def test_starting_the_server_loads_no_engine_package() -> None:
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
-        check=True,
-        env={
-            "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
-            "SYSTEMROOT": "C:\\Windows",
-        },
+        check=False,
+        env={**os.environ, "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"},
     )
+    assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "[]"
 
 
