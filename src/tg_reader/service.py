@@ -88,7 +88,7 @@ from tg_reader.errors import (
     VoiceUnavailable,
 )
 from tg_reader.forum_unread import ForumUnread, forum_unread
-from tg_reader.links import ChatTarget, chat_targets, compose
+from tg_reader.links import ChatTarget, chat_targets, compose, loose_reading
 from tg_reader.names import SAVED_MESSAGES, display_name, fold_variants, folds
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import (
@@ -170,6 +170,9 @@ class GroupLookup:
     asked: set[int] = field(default_factory=set)
     upgraded: dict[int, int] = field(default_factory=dict)
     unexplained: set[int] = field(default_factory=set)
+    # spec 056: an upgrade was learned that the kept list does not show; the list is not to be
+    # used any more. It stays so until a new list replaces the entry.
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -255,12 +258,21 @@ async def follow_upgrades(
     checker: Access,
     chats: list[ChatInfo],
     lookup: GroupLookup,
+    *,
+    kept: bool = False,
 ) -> Access:
     """`checker` with what became of the listed basic groups that are not in `chats` (spec
     055). Only numbers that `lookup` does not hold yet are asked; `lookup` is changed only
-    after an answer. Raises `UpgradeCheckFailed`, `LongWait`, `Offline`, `ApiKeysRejected`
-    and `SignInInvalid`: without the answer nothing may be read."""
-    numbers = tuple(n for n in checker.missing_groups(chats) if n not in lookup.asked)
+    after an answer. With `kept`, `chats` is a list of an earlier call, which may be older
+    than an upgrade (spec 056): every listed basic group is asked, also one that the list
+    shows or that was asked before, unless it is known as upgraded or unexplained. Raises
+    `UpgradeCheckFailed`, `LongWait`, `Offline`, `ApiKeysRejected` and `SignInInvalid`: without
+    the answer nothing may be read."""
+    if kept:
+        settled = lookup.upgraded.keys() | lookup.unexplained
+        numbers = tuple(n for n in checker.missing_groups(()) if n not in settled)
+    else:
+        numbers = tuple(n for n in checker.missing_groups(chats) if n not in lookup.asked)
     if numbers:
         try:
             found = await waiter.call(functools.partial(client.group_successors, numbers))
@@ -271,6 +283,8 @@ async def follow_upgrades(
         except TgError as exc:
             raise UpgradeCheckFailed("UpgradeCheckFailed") from exc
         lookup.asked.update(numbers)
+        if kept and not {chat.chat_id for chat in chats}.issuperset(found.upgraded.values()):
+            lookup.stale = True
         lookup.upgraded.update(found.upgraded)
         lookup.unexplained.update(found.unexplained)
     return checker.with_upgrades(lookup.upgraded).with_unexplained(lookup.unexplained)
@@ -291,7 +305,8 @@ async def refresh_context(ctx: Context) -> Context:
         return refresher.fresh
     chats = await refresher.waiter.call(ctx.client.list_dialogs)
     upgraded = ctx.client.upgraded_groups()
-    lookup = GroupLookup()  # a new list: ask again
+    # A new list: ask again. An upgrade stays one, also when this list does not show it.
+    lookup = GroupLookup(upgraded=dict(ctx.lookup.upgraded))
     checker = await follow_upgrades(
         ctx.client, refresher.waiter, ctx.access.with_upgrades(upgraded), chats, lookup
     )
@@ -416,6 +431,7 @@ async def build_context(
     opened: OpenedList | None = None,
     record: Path | None = None,
     read_folders: bool = False,
+    known_upgrades: Mapping[int, int] | None = None,
 ) -> Context:
     """Step 5 and the dialog pass (skipped with `cached`: its peers are loaded into the client).
 
@@ -430,6 +446,9 @@ async def build_context(
 
     With `read_folders` (spec 024, the folder tools only) the folders are read even when no
     list names one, and kept in `Context.rules`.
+
+    `known_upgrades` (spec 056, without `cached`): upgrades learned before this pass. They hold
+    also when the new chat list does not show them, and are not asked again.
     """
     gated = opened is not None and opened.mode != "open"
     wants_opened_folders = (
@@ -458,12 +477,14 @@ async def build_context(
         lookup = cached.lookup
     else:
         chats = await waiter.call(client.list_dialogs)
-        checker = checker.with_upgrades(client.upgraded_groups())
-        lookup = GroupLookup()
+        lookup = GroupLookup(upgraded=dict(known_upgrades or {}))
+        checker = checker.with_upgrades(lookup.upgraded).with_upgrades(client.upgraded_groups())
     unchecked_upgrades = False
     if not unreadable and checker.problem is None:
         try:  # before the topic check, the gate and any read
-            checker = await follow_upgrades(client, waiter, checker, chats, lookup)
+            checker = await follow_upgrades(
+                client, waiter, checker, chats, lookup, kept=cached is not None
+            )
         except UpgradeCheckFailed:
             if not tolerate_folders_failure:
                 raise
@@ -602,6 +623,10 @@ def reject_stored_keys(rejected: Credentials | None) -> str:
     return errors.API_KEYS_STORED_REJECTED if kept is None else errors.API_KEYS_REJECTED_NEWER_KEPT
 
 
+def _entry(ctx: Context, client: TelegramPort) -> CachedChats:
+    return CachedChats(ctx.chats, client.export_peers(), client.upgraded_groups(), ctx.lookup)
+
+
 @contextlib.asynccontextmanager
 async def call_context(
     client_factory: ClientFactory,
@@ -640,10 +665,26 @@ async def call_context(
                 read_folders=read_folders,
             )
             if cache is not None and cached is None:
-                entry = CachedChats(
-                    ctx.chats, client.export_peers(), client.upgraded_groups(), ctx.lookup
+                cache.put(session, _entry(ctx, client))
+            elif cache is not None and cached is not None and cached.lookup.stale:
+                # spec 056: the kept list turned out to be older than an upgrade, so it is read
+                # again, once: the list read here is not asked whether it is stale. A failure
+                # raises and leaves the entry stale: nothing is read with that list, and the
+                # next call tries again. No lock: the server runs one tool call at a time, and
+                # calls that did run together would each read the list for themselves.
+                known = {**cached.upgraded, **cached.lookup.upgraded}
+                ctx = await build_context(
+                    client,
+                    ctx.me,
+                    exclusions,
+                    waiter,
+                    opened=opened,
+                    record=access.record_path(list_path),
+                    read_folders=read_folders,
+                    known_upgrades=known,
                 )
-                cache.put(session, entry)
+                cache.put(session, _entry(ctx, client))
+                cached = None
             if ctx.access.problem is not None:
                 raise ctx.access.problem.error()
             gate = ctx.access.gate
@@ -913,7 +954,24 @@ def _address_hidden(access: Access, by_number: dict[int, ChatInfo], address: str
     """True when an address names an excluded or closed chat or an excluded topic, as far as
     the exclusion list and the chat list of this call tell, or cannot be decided. No request
     is made."""
-    return any(_target_hidden(access, by_number, t) for t in chat_targets(address))
+    if any(_target_hidden(access, by_number, t) for t in chat_targets(address)):
+        return True
+    return _loosely_hidden(access, by_number, address)
+
+
+def _loosely_hidden(access: Access, by_number: dict[int, ChatInfo], address: str) -> bool:
+    """True when the name or number of an excluded or closed chat stands in `address` in a
+    form that `chat_targets` does not read (spec 056)."""
+    names, numbers = loose_reading(address)
+    # The names are compared first: the access check is made only for a chat that is named.
+    named = (
+        chat
+        for chat in (by_number.values() if names else ())
+        if any(name and name.casefold() in names for name in (chat.username, *chat.usernames))
+    )
+    if _chat_hidden(access, by_number, named):
+        return True
+    return _chat_hidden(access, by_number, (c for n in numbers for c in _numbered(n)))
 
 
 def _target_hidden(access: Access, by_number: dict[int, ChatInfo], target: ChatTarget) -> bool:

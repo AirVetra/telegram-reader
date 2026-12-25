@@ -155,7 +155,7 @@ def test_status_tells_about_a_group_number_it_cannot_follow(
     assert status.run(lambda _c: TelethonReader(telegram.client)) == 0
 
     out = capsys.readouterr().out
-    assert ("on the exclusion list is not in your chat list" in out) is warned
+    assert ("Telegram gave no new number for 1 excluded group" in out) is warned
     assert "-10" not in out
 
 

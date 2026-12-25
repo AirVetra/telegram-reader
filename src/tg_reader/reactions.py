@@ -1,4 +1,4 @@
-"""Who reacted to one message: `message_reactions` (spec 038, backlog B2).
+"""Who reacted to one message: `message_reactions` (spec 038).
 
 Telegram offers the list of people for some messages only; without it the answer holds the
 numbers and says that this does not mean that nobody reacted. A hidden person is counted and

@@ -49,6 +49,7 @@ READ_ONLY_CALLS = {
     "list_dialogs",
     "list_folders",
     "resolve_public",
+    "group_successors",  # specs 055, 056: what became of an excluded basic group
     "read_messages",
     "search_messages",
     "count_sessions",

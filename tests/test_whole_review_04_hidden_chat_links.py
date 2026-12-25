@@ -159,7 +159,6 @@ async def test_a_link_that_names_a_hidden_chat_is_hidden(address: str) -> None:
         "https://web.telegram.org/k/#@someone_else_test",
         "tg://join?invite=AbCdEf",
         "https://example.org/a?next=https%3A%2F%2Fexample.org%2Fb",
-        "https://example.org/t.me/secret_one",
         # "tg:" that is part of a word, or is followed by nothing Telegram knows
         "https://example.org/search?q=mtg:lands",
         "https://example.org/list?sort=rating:desc",
@@ -181,6 +180,11 @@ async def test_a_link_that_names_a_hidden_chat_is_hidden(address: str) -> None:
 )
 async def test_a_link_that_names_no_hidden_chat_keeps_its_address(address: str) -> None:
     assert not (await _line(address)).startswith(HIDDEN)
+
+
+async def test_a_telegram_host_in_the_path_of_another_site_is_hidden_with_its_name() -> None:
+    """Spec 056 changed this: the address holds a sign of Telegram and a hidden name."""
+    assert (await _line("https://example.org/t.me/secret_one")).startswith(HIDDEN)
 
 
 def test_the_readme_states_the_class_of_hidden_links() -> None:

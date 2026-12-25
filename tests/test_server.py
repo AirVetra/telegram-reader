@@ -599,7 +599,7 @@ async def test_status_lists_found_with_line_counts(
     assert lines[1] == "Exclusion list: found (3 lines)"
     assert lines[2] == "Opened list: found (0 lines)"
     assert lines[3] == "Lists folder set: no"
-    assert lines[4] == "Server version: 1.10.1"
+    assert lines[4] == "Server version: 1.10.2"
 
 
 async def test_status_missing_lists(

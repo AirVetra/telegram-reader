@@ -439,5 +439,8 @@ def test_the_parent_cleans_what_the_helper_says() -> None:
 async def test_a_bool_is_not_a_track(
     fake: Any, engine: FakeEngine, tmp_path: Path, track: bool
 ) -> None:
-    is_error, text = await ask(fake, engine, tmp_path, [60], track=track)
-    assert is_error and text == errors.VOICE_TRACK_WRONG and not fake.calls
+    # Changed on purpose: was the answer `errors.VOICE_TRACK_WRONG`; every
+    # numeric input now refuses a bool before the tool runs, with one text.
+    with pytest.raises(ToolError, match="Give a number here, not true or false."):
+        await ask(fake, engine, tmp_path, [60], track=track)
+    assert not fake.calls

@@ -297,14 +297,16 @@ def excluded_chats_line(n: int, a: int, b: int) -> str:
 
 
 def lost_excluded_groups(n: int) -> str:
-    """specs 054 and 055: a listed basic group number that is not in the chat list and for
-    which Telegram gave no new number."""
-    what = "1 group number" if n == 1 else f"{n} group numbers"
-    verb, pronoun = ("is", "it") if n == 1 else ("are", "them")
+    """specs 054 to 056: an excluded basic group that is not in the chat list, or that the owner
+    cannot open, and for which Telegram gave no new number. The number line or the excluded
+    folder that names it is not said: no number and no name."""
+    what, are = ("1 excluded group", "is") if n == 1 else (f"{n} excluded groups", "are")
+    them, which = ("it", "it") if n == 1 else ("them", "one")
     return (
-        f"Warning: {what} on the exclusion list {verb} not in your chat list, and Telegram gave "
-        f"no new number for {pronoun}. If such a group lives on under a new number, it is not "
-        "excluded: find it with the dialogs command and add its new number."
+        f"Warning: Telegram gave no new number for {what} that {are} not in your chat list, or "
+        f"that you cannot open any more. Your exclusion list names {them}, by number or through "
+        f"an excluded folder. If {which} lives on under a new number, it is not excluded: find it "
+        "with the dialogs command and add its new number to the list."
     )
 
 
@@ -1395,6 +1397,23 @@ def could_not_check(n: int) -> str:
 def not_yet_groups(n: int, value: str) -> str:
     groups = "1 group" if n == 1 else f"{n} groups"
     return f'Not checked yet: {groups}. To go on, ask again with continue_from "{value}".'
+
+
+def mention_wait(time: str) -> str:
+    return f"Telegram asks to wait {time} before the next request."
+
+
+def mention_topics_left(
+    n: int, group: str, chat_id: int, since: str, min_waiting_hours: int | None = None
+) -> str:
+    """The call named here works from any part: it has its own start of the period and the
+    highest limit, because the checked topics hold newer mentions that are listed first."""
+    waiting = "" if min_waiting_hours is None else f", min_waiting_hours {min_waiting_hours}"
+    return (
+        f"Topics with mentions not checked in {group} (chat {chat_id}): {n}. Ask with chat "
+        f'{chat_id}, since "{since}", limit 50{waiting}, without continue_from and '
+        "since_hours, to check the whole group."
+    )
 
 
 def new_message_groups(n: int, since: str) -> str:

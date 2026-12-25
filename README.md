@@ -107,16 +107,19 @@ new chat number. The reader keeps the new number excluded too. It learns the num
 your chat list. When a basic group from the exclusion list or from an excluded folder is
 not in your chat list, the reader asks Telegram what became of it before it reads
 anything (`messages.getChats`, a read-only request). It also asks about a group that is
-still in the list but that you no longer have access to. In all other cases there is no
-extra request.
+still in the list but that you no longer have access to. The server keeps the chat list
+for up to a minute; a call that uses the kept list asks about every such basic group
+again. When no basic group is excluded, there is no extra request.
 
 - If Telegram cannot be reached, asks for a long wait, gives an error or does not answer
   in 10 seconds, nothing is read, and the answer says why. For an error the text is
   "Could not check whether an excluded group was upgraded, so nothing can be read right
   now. Try again later."
-- The chat list is kept for up to a minute. In that minute after an upgrade, the new
-  group can still be shown: for example when it is asked for by its public @name, as the
-  source of a forwarded message, or in the comments of a channel post.
+- Two cases can go unnoticed while the chat list is kept. A group that Telegram already
+  gave no new number for, such as one you had left, can be read by the @name of the new
+  public group. For a group excluded only through a folder that does not name its old
+  number, a link with the new @name can be shown. An upgrade that happens during one call
+  is noticed by the next call.
 - Telegram may give no new number for a group that you left or were removed from (not
   checked on a real account), or for a number that it does not know. Reading then goes
   on, and `status`, run in your own terminal, warns how many such groups there are. Find
@@ -128,7 +131,8 @@ extra request.
   until you open it.
 
 Versions 1.10.0 and earlier could show an excluded group under its new number when the
-old group was no longer in your chat list.
+old group was no longer in your chat list. Version 1.10.1 could still show it for up to a
+minute after the upgrade.
 
 Sign in interactively:
 
@@ -426,11 +430,15 @@ but it cannot recognize every secret.
 
 For a link to an excluded chat, the reader shows "a hidden chat" in place of the
 address. This covers every active @name of the chat, the Telegram web apps, `tg:` links,
-and a link inside another link. A Telegram link that the reader cannot decide shows
+and a link inside another link. An address is also hidden when it has a sign of Telegram
+and the @name of the chat as a whole word, with or without the "@", or, with no such sign,
+the @name in a parameter or after "#", for example in the text of a share link. So a few
+ordinary links are hidden too, such as `telegram.org/blog/<@name without the "@">`. The
+title of a chat is not looked for. A Telegram link that the reader cannot decide shows
 "a hidden chat" too, and so does a link that is too much to check, for example one longer
-than 4,096 characters. A page of another site that only has the name of a chat in its
-address is shown. A few rare forms are not recognized: do not rely on this to keep the
-name of a chat secret.
+than 4,096 characters. A page of another site that only has the @name of a chat in its
+path is shown, also as `example.com/@name`. A few rare forms are not recognized: do not
+rely on this to keep a chat secret.
 
 ### Pinned messages
 
@@ -595,16 +603,20 @@ Results are paged and bounded so one response stays manageable. Most list and
 search tools return 20 results by default and cap requests at 50 or 100, depending
 on the tool. `unanswered_mentions` returns 20 mentions by default and at most
 50. It checks at most 30 groups per call that need a request and starts no new group after
-15 seconds. This is not a hard limit: one group with many topics can take much longer. Groups
-not reached are counted in the last line of the answer. When Telegram asks for a long wait, the
-answer is only that text; the same call can be repeated later. In one group it looks at the newest
+15 seconds. This is not a hard limit: in a group with topics, no new topic is checked once the
+call has run about 30 seconds. The answer then gives the number of topics not checked and the
+call that checks the whole group; that call has no time limit and can take several minutes.
+Groups not reached are counted in the last line of the answer. When Telegram asks for a long
+wait, the answer keeps what was already found and says how long to wait; when nothing was
+checked yet, it is only the wait text. In one group it looks at the newest
 300 mentions, and a line says when a group has more. In a group without topics that line is
 left out when you have answered one of the 300, because the older ones are then answered
 too. The 300 are counted before excluded
 topics are left out, so that line can appear when all of them are in an excluded topic.
 The closing lines come in this order: "\<n> more mentions.", the line about the 300
-mentions, "Could not check: \<n> groups.", the line about new messages, the line "Went on from
-continue_from", "Not checked yet: \<n> groups." Messages are shortened when
+mentions, "Could not check: \<n> groups.", the line about topics not checked, the line about
+new messages, the line "Went on from continue_from", the line that Telegram asks to wait,
+"Not checked yet: \<n> groups." Messages are shortened when
 needed and responses are capped at about 40,000 characters. Public-post search
 is limited to hashtag searches and never joins a channel.
 
