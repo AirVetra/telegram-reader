@@ -210,4 +210,9 @@ async def test_the_tool_prints_these_messages_character_for_character(tmp_path: 
 
 async def test_reader_output_through_the_tool_reads_the_same(tmp_path: Path) -> None:
     infos = await _read_through_the_reader()
-    assert await _read_at_the_tool(tmp_path, list(infos)) == EXPECTED_TEXT
+    # changed on purpose by spec 048: the reader gives the contact too, and this one has no
+    # Telegram user, so the line "[contact]" reads as below
+    expected = EXPECTED_TEXT.replace(
+        "[contact]", "[contact: a hidden sender, phone number not shown]"
+    )
+    assert await _read_at_the_tool(tmp_path, list(infos)) == expected

@@ -4,17 +4,21 @@ Pure: no Telegram, no service, no formatting.
 """
 
 import math
+import re
+import unicodedata
 from decimal import ROUND_HALF_UP, Decimal
 from typing import TypeGuard
 
 from tg_reader.names import SHORTENED, clean_name, display_name
 from tg_reader.telegram.models import (
+    HIDDEN_SENDER,
     CallInfo,
     CallResult,
     EventInfo,
     EventKind,
     Person,
     PollInfo,
+    SharedContact,
 )
 
 _KB = 1024
@@ -117,6 +121,77 @@ def _title(title: str | None) -> str:
     """The title cleaned to one line, cut to 200 characters; quotation marks stay."""
     clean = display_name(title or "")
     return clean[:_MAX_TITLE] + SHORTENED if len(clean) > _MAX_TITLE else clean
+
+
+# --- the words of a place and the name of a contact (spec 048) ----------------------------------
+
+# Letters and symbols that show nothing.
+_FILLERS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+_INVISIBLE = frozenset(("Cc", "Cf", "Mn", "Me"))
+_PLAIN = {"\u066b": ".", "\u2212": "-"}  # the Arabic decimal sign and the minus sign
+
+# Only clear forms (spec 048, 2.1): other ways to write the same values pass.
+_DECIMAL = r"\d[.,]\d{3,}"
+_PHONE_JOINT = r"[ ().\[\]/-]*"
+_PRIVATE = re.compile(
+    rf"{_DECIMAL}.{{0,20}}?{_DECIMAL}"  # a pair of coordinates
+    r"|\d *° *(?:\d|[NSEW](?![^\W\d_]))"  # degrees with minutes or a direction
+    r"|://|\b(?i:geo:|www\.\w|maps\.(?:google|apple|app|yandex)\b|goo\.gl\b|2gis\.[a-z]{2}"
+    r"|(?:openstreetmap|osm)\.org\b|(?:google|yandex)(?:\.[a-z]{2,3}){1,2}/maps)"
+    rf"|\+{_PHONE_JOINT}(?:\d{_PHONE_JOINT}){{7}}"  # an international phone number
+)
+
+
+def _plain_form(text: str) -> str:
+    """The text as a reader sees it, for the checks only: compatibility forms and every kind of
+    digit become ASCII, dashes and spaces become one kind, and invisible characters go."""
+    text = text.replace("\u00ba", "°").replace("\u02da", "°")  # before NFKC, which loses them
+    plain = []
+    for ch in unicodedata.normalize("NFKC", text):
+        category = unicodedata.category(ch)
+        digit = unicodedata.digit(ch, None)
+        if ch.isspace():
+            plain.append(" ")
+        elif category in _INVISIBLE or ch in _FILLERS:
+            continue
+        elif digit is not None:
+            plain.append(str(digit))
+        elif category == "Pd":
+            plain.append("-")
+        else:
+            plain.append(_PLAIN.get(ch, ch))
+    return re.sub(" +", " ", "".join(plain))  # the answer shows a run of spaces as one
+
+
+def contact_name(text: str) -> str | None:
+    """A contact's name as it may be kept; `None` when it is blank or is a number: 7 or more
+    digits, or 3 or more digits and no letter."""
+    plain = _plain_form(text)
+    digits = sum(ch.isdigit() for ch in plain)
+    number = digits >= 7 or (digits >= 3 and not any(ch.isalpha() for ch in plain))
+    return None if number or not plain.strip() else text
+
+
+def location_label(
+    title: str | None = None, address: str | None = None, *, live: bool = False
+) -> str:
+    """ "[location: <title>, <address>]" for a venue, else only what was shared (spec 048).
+    When the two texts together hold a clear private value, both are left out."""
+    if live:
+        return "[live location]"
+    texts = [title or "", address or ""]
+    parts = [_title(text) for text in texts if _plain_form(text).strip()]
+    shown = ", ".join(parts)
+    # The raw text and the shown one: cleaning and the cut can join what the raw text separates.
+    if not parts or any(_PRIVATE.search(_plain_form(text)) for text in (" ".join(texts), shown)):
+        return "[location]"
+    return f"[location: {shown}]"
+
+
+def contact_label(contact: SharedContact) -> str:
+    """The name only; a name that was not cleared to be shown is a hidden sender (spec 048)."""
+    who = (_title(contact.name) or _SOMEONE) if contact.shown else HIDDEN_SENDER
+    return f"[contact: {who}, phone number not shown]"
 
 
 def event_label(event: EventInfo) -> str:

@@ -48,7 +48,14 @@ from tg_reader.errors import (
 from tg_reader.links import compose, is_visible
 from tg_reader.names import display_name
 from tg_reader.platforms import device_model, system_version
-from tg_reader.readable import call_label, file_label, is_audio_type, whole_seconds
+from tg_reader.readable import (
+    call_label,
+    contact_name,
+    file_label,
+    is_audio_type,
+    location_label,
+    whole_seconds,
+)
 from tg_reader.secrets_store import Credentials
 from tg_reader.tags import tag_label
 from tg_reader.telegram.models import (
@@ -94,6 +101,7 @@ from tg_reader.telegram.models import (
     ReactionListPage,
     SavedTag,
     SearchCursor,
+    SharedContact,
     TopicInfo,
     TopicsCursor,
     TopicSearchPage,
@@ -2628,9 +2636,9 @@ def _media_label(msg: Any) -> str | None:
             kind = "quiz" if msg.poll.poll.quiz else "poll"
             return f"[{kind}: {_title_text(msg.poll.poll.question)}]"
         case _MediaKind.LOCATION:
-            return "[location]"
+            return _location_label(msg)
         case _MediaKind.CONTACT:
-            return "[contact]"
+            return "[contact]"  # the words with the name are made from `_shared_contact`
         case _MediaKind.FILE:
             name = msg.file.name if msg.file else None
             # Spec 047: the word says that `voice_text` fits; the name stays where it was.
@@ -2638,6 +2646,29 @@ def _media_label(msg: Any) -> str | None:
             return file_label(word, name=name, size=_file_part(msg, "size"))
         case _MediaKind.OTHER:
             return "[media]"
+
+
+def _location_label(msg: Any) -> str:
+    """What was shared (spec 048). The point and the venue's provider and ids are never read."""
+    if isinstance(msg.media, types.MessageMediaGeoLive):
+        return location_label(live=True)
+    venue = msg.venue
+    if venue:
+        return location_label(venue.title, venue.address)
+    return location_label()
+
+
+def _shared_contact(msg: Any) -> SharedContact | None:
+    """The contact of a message as plain values (spec 048). The phone number and the vCard are
+    never read. Without a Telegram user nothing is kept: its name cannot be checked."""
+    if _media_kind(msg) is not _MediaKind.CONTACT:
+        return None
+    media = msg.media
+    if not media.user_id:
+        return SharedContact()
+    name = f"{media.first_name or ''} {media.last_name or ''}".strip()
+    source = _peer_info(types.PeerUser(media.user_id), None)
+    return SharedContact(contact_name(name), source)
 
 
 def _finish_init(client: Any, msg: Any, entities: dict[int, Any]) -> None:
@@ -2786,6 +2817,7 @@ def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
         reply_top=_reply_top(msg),
         topic_id=_topic_id(msg),
         event=event,
+        contact=_shared_contact(msg),
         poll=_poll_info(msg),
         service=isinstance(msg, types.MessageService),
         plain=msg.message or "",

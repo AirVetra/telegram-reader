@@ -267,9 +267,14 @@ class Parts:
         self.samples = samples
         self.speech = speech
         self.pieces: list[int] = []
+        self.indexes: list[int] = []
         self.loaded = 0
 
-    def decode(self, data: bytes) -> list[int]:
+    def tracks(self, data: bytes) -> list[tuple[int, voice.Track]]:
+        return [(index, voice.Track()) for index in range(int(data.split()[-1]))]
+
+    def decode(self, data: bytes, index: int = 0) -> list[int]:
+        self.indexes.append(index)
         if data == b"bad":
             raise voice.Unreadable
         return [0] * self.samples

@@ -182,6 +182,8 @@ CALLED_ATTRIBUTES = {
     "upper",
     "values",
     "warning",
+    "PeerUser",  # spec 048: a value, the number of a shared contact
+    "isdigit",  # spec 048
 }
 
 # The sign-in and sign-out methods. Only these two commands may call them.

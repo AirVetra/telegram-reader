@@ -8,9 +8,13 @@ again afterwards. This is not a sandbox: the process can still read files and op
 connections.
 
 Entry: `python -I -B -m tg_reader.voice_child`. Standard input: one JSON line
-(`{"model": <folder>}`), then for each message a line with a length and that many bytes.
+(`{"model": <folder>}`), then for each message a line with a length and that many bytes. After
+the length the line can hold a sound track (spec 049): a number from 1, or `voice.ASK`. Then
+the tracks that can be decoded are counted first. When `ASK` finds more than one, or the number
+is above the count, the answer is one line `{"list": [...], "count": n}` and nothing is read.
 Standard output: for each message `{"total": seconds}` (with `"cut": true` when the sound is
-longer than is decoded and `"gaps": true` when a part could not be read), one
+longer than is decoded, `"gaps": true` when a part could not be read and `"tracks": n` when
+several were counted), one
 `{"piece": text, "done": seconds}` per piece and `{"end": true}`, or
 `{"fail": "unreadable" | "no_limits"}`. The pieces done stay with the parent when it kills the
 process at the deadline. The parent side is `ChildSession`; on macOS and Linux it also watches
@@ -28,10 +32,12 @@ import json
 import logging
 import os
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import IO, Any, Protocol, TextIO
 
 from tg_reader import platforms, voice, voice_check, windows_job
+from tg_reader.names import without_surrogates
 
 THREADS = min(4, os.cpu_count() or 1)
 CPU_SECONDS = 4 * int(voice.VOICE_BUDGET) + 30
@@ -39,6 +45,7 @@ MEMORY_BYTES = 4 * 1024**3  # the job limit on Windows; the peak seen on macOS i
 MAX_PIECE_TEXT = voice.MAX_TEXT + 1  # enough to see that a text must be shortened
 MAX_ANSWER = 256 * 1024  # bytes of one answer line the parent accepts
 MAX_PIECES = 64  # of one message; the cuts give far fewer
+MAX_TAG_TEXT = 500  # characters of a track's title or language the child passes on
 MAX_KEPT_TEXT = 2 * voice.MAX_TEXT  # characters of one message the parent keeps
 # Silence put before the sound for the voice detector only (16 of its windows, 0.5 s): without
 # it a word that starts at once, "No" or "Yes" alone, is not found.
@@ -73,9 +80,14 @@ _log = logging.getLogger(__name__)
 class Parts(Protocol):
     gaps: bool  # a part of the sound of the last `decode` could not be read
 
-    def decode(self, data: bytes) -> Any:
-        """One channel of samples at `voice.RATE`; `voice.Unreadable` if there is none. One
-        sample more than `voice.DECODE_SECONDS` says that sound was dropped."""
+    def tracks(self, data: bytes) -> list[tuple[int, voice.Track]]:
+        """(index, what the file states) of each sound track that can be decoded."""
+        ...
+
+    def decode(self, data: bytes, index: int = 0) -> Any:
+        """One channel of samples at `voice.RATE` of the audio stream `index`;
+        `voice.Unreadable` if there is none. One sample more than `voice.DECODE_SECONDS` says
+        that sound was dropped."""
         ...
 
     def pauses(self, samples: Any) -> list[tuple[int, int]]:
@@ -93,7 +105,30 @@ class SherpaParts:
         self._recognizer: Any = None
         self.gaps = False
 
-    def decode(self, data: bytes) -> Any:
+    def _open(self, av: Any, data: bytes, demuxer: str) -> Any:
+        # The demuxer is forced: a file cannot make FFmpeg treat it as a playlist that
+        # opens other files or addresses.
+        return av.open(io.BytesIO(data), mode="r", format=demuxer, options=OPEN_OPTIONS)
+
+    def tracks(self, data: bytes) -> list[tuple[int, voice.Track]]:
+        data, demuxer = voice_check.prepare(data)
+        av: Any = importlib.import_module("av")
+        try:
+            with self._open(av, data, demuxer) as container:
+                streams = container.streams.audio
+                # One stream is not tried: it is read as before, and fails there if it must.
+                found = list(range(len(streams)))
+                if len(streams) > 1:
+                    found = _decodable(av, container, streams)
+                return [(index, _stated(streams[index])) for index in found]
+        except av.error.MemoryError as exc:
+            raise voice.Unreadable from exc
+        except (MemoryError, voice.Unreadable):
+            raise
+        except Exception as exc:  # noqa: BLE001 - any failure of a foreign file is that file's
+            raise voice.Unreadable from exc
+
+    def decode(self, data: bytes, index: int = 0) -> Any:
         self.gaps = False
         data, demuxer = voice_check.prepare(data)
         # FFmpeg skips a long run of zeros at the end of a stream without a word.
@@ -104,12 +139,8 @@ class SherpaParts:
         cap = voice.DECODE_SECONDS * voice.RATE
         chunks: list[Any] = []
         try:
-            # The demuxer is forced: a file cannot make FFmpeg treat it as a playlist that
-            # opens other files or addresses.
-            with av.open(
-                io.BytesIO(data), mode="r", format=demuxer, options=OPEN_OPTIONS
-            ) as container:
-                self._decode_stream(av, container, chunks, cap)
+            with self._open(av, data, demuxer) as container:
+                self._decode_stream(av, container, container.streams.audio[index], chunks, cap)
         except av.error.MemoryError as exc:  # FFmpeg's word for "too many streams" too
             raise voice.Unreadable from exc
         except (MemoryError, voice.Unreadable):
@@ -122,8 +153,10 @@ class SherpaParts:
             raise voice.Unreadable
         return np.concatenate(chunks)[: cap + 1].astype(np.float32) / 32768
 
-    def _decode_stream(self, av: Any, container: Any, chunks: list[Any], cap: int) -> None:
-        """Add the samples of the first audio stream to `chunks`, up to just over `cap`. A
+    def _decode_stream(
+        self, av: Any, container: Any, stream: Any, chunks: list[Any], cap: int
+    ) -> None:
+        """Add the samples of the audio stream to `chunks`, up to just over `cap`. A
         packet that cannot be decoded is skipped."""
         resampler: Any = None
         shape: tuple[object, ...] = ()
@@ -138,7 +171,7 @@ class SherpaParts:
                 chunks.append(out.to_ndarray()[0])
                 count += len(chunks[-1])
 
-        for packet in container.demux(container.streams.audio[0]):
+        for packet in container.demux(stream):
             try:
                 frames = packet.decode()
             except av.error.MemoryError:
@@ -235,6 +268,51 @@ class SherpaParts:
         return str(stream.result.text).strip()
 
 
+def _decodable(av: Any, container: Any, streams: Any) -> list[int]:
+    """The indexes of the audio streams that give at least one frame that would be resampled."""
+    number = {stream.index: at for at, stream in enumerate(streams)}
+    found: set[int] = set()
+    bad = [0] * len(streams)  # damaged packets of each, so that one cannot hide another
+    try:
+        for packet in container.demux(streams):
+            at = number[packet.stream.index]
+            if at in found or bad[at] > MAX_BAD_PACKETS:
+                continue
+            try:
+                frames = packet.decode()
+            except av.error.MemoryError:
+                raise
+            except Exception:  # noqa: BLE001 - a stream with no decoder fails here too
+                bad[at] += 1
+                continue
+            if any(voice.frame_allowed(f.sample_rate, f.samples) for f in frames):
+                found.add(at)
+                if len(found) == len(streams):
+                    break
+    except av.error.MemoryError:
+        raise
+    except Exception:  # noqa: BLE001 - damage further on keeps the tracks found before it
+        if not found:
+            raise
+    return sorted(found)
+
+
+def _stated(stream: Any) -> voice.Track:
+    """The length, language and title of a stream, if the file states them."""
+    length = None
+    if stream.duration is not None and stream.time_base is not None and stream.duration > 0:
+        length = float(stream.duration * stream.time_base)
+        if length > voice.MAX_STATED_LENGTH:
+            length = None
+    language = stream.metadata.get("language")
+    title = stream.metadata.get("title") or stream.metadata.get("name")  # Ogg; MP4
+    return voice.Track(
+        length,
+        None if language in (None, "und") else language[:MAX_TAG_TEXT],
+        title[:MAX_TAG_TEXT] if title else None,
+    )
+
+
 def _is_no_sound(packet: bytes) -> bool:
     """Zeros or a tag of the APE kind, as they can stand at the end of an MP3 file."""
     return not packet.strip(b"\0") or b"APETAGEX" in packet
@@ -255,9 +333,22 @@ def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
         out.flush()
 
     while header := source.readline():
-        data = source.read(int(header))
+        length, *chosen = header.split()
+        data = source.read(int(length))
+        index, count = 0, 1
         try:
-            samples = parts.decode(data)
+            if chosen:
+                want = int(chosen[0])
+                found = parts.tracks(data)
+                count = len(found)
+                if not count:
+                    raise voice.Unreadable
+                if want > count or (want == voice.ASK and count > 1):
+                    listed = [asdict(track) for _, track in found[: voice.MAX_TRACKS]]
+                    say(list=listed, count=count)
+                    continue
+                index = found[max(want, 1) - 1][0]
+            samples = parts.decode(data, index)
         except voice.Unreadable:
             say(fail="unreadable")
             continue
@@ -265,7 +356,10 @@ def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
         cut = len(samples) > cap
         samples = samples[:cap]
         marks = {"cut": cut, "gaps": parts.gaps}
-        say(total=len(samples) / voice.RATE, **{name: True for name, on in marks.items() if on})
+        said: dict[str, object] = {name: True for name, on in marks.items() if on}
+        if count > 1:
+            said["tracks"] = count
+        say(total=len(samples) / voice.RATE, **said)
         for start, end in voice.cut_ranges(parts.pauses(samples), len(samples)):
             text = parts.recognize(samples[start:end])[:MAX_PIECE_TEXT]
             say(piece=text, done=end / voice.RATE)
@@ -315,6 +409,32 @@ def _environment() -> dict[str, str]:
     if platforms.system() == "windows":
         return {"SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows")}
     return {}
+
+
+def _count(value: object) -> int:
+    if type(value) is not int or not 1 <= value <= MAX_STREAMS:
+        raise ValueError
+    return value
+
+
+def _track(value: object) -> voice.Track:
+    """One entry of the child's list of sound tracks."""
+    if not isinstance(value, dict):
+        raise ValueError
+    length, language, title = value["length"], value["language"], value["title"]
+    if length is not None and not (
+        type(length) in (int, float) and 0 <= length <= voice.MAX_STATED_LENGTH
+    ):
+        raise ValueError
+    for text in (language, title):
+        if text is not None and not (isinstance(text, str) and len(text) <= MAX_TAG_TEXT):
+            raise ValueError
+    # A tag that is not UTF-8 comes from FFmpeg with lone surrogates in place of its bytes.
+    return voice.Track(
+        length,
+        None if language is None else without_surrogates(language),
+        None if title is None else without_surrogates(title),
+    )
 
 
 def _seconds(value: object) -> float:
@@ -389,22 +509,26 @@ class ChildSession:
         proc.stdin.write(json.dumps({"model": str(self._model)}).encode() + b"\n")
         return proc
 
-    async def read(self, audio: bytes, remaining: float) -> voice.Heard:
+    async def read(
+        self, audio: bytes, remaining: float, track: int | None = None
+    ) -> voice.Heard | voice.Tracks:
         """The words of one message within `remaining` seconds. A failure to start the
         process (`OSError`) is not caught: it is not the file's fault."""
         if self._proc is None:
             self._proc = await self._start()
         proc = self._proc
         assert proc.stdin is not None and proc.stdout is not None  # noqa: S101
-        feeder = asyncio.create_task(_send(proc.stdin, f"{len(audio)}\n".encode(), audio))
+        header = f"{len(audio)}" if track is None else f"{len(audio)} {track}"
+        feeder = asyncio.create_task(_send(proc.stdin, f"{header}\n".encode(), audio))
         pieces: list[str] = []
         count = kept = 0
+        tracks = 1
         done = total = 0.0
         cut = gaps = keep = False
         watch = _Watch(proc)
 
         def heard(done: float, complete: bool) -> voice.Heard:
-            return voice.Heard("\n".join(pieces), done, total, complete, cut, gaps)
+            return voice.Heard("\n".join(pieces), done, total, complete, cut, gaps, tracks)
 
         try:
             async with asyncio.timeout(remaining):
@@ -424,7 +548,17 @@ class ChildSession:
                         total = _seconds(answer["total"])
                         cut = answer.get("cut") is True
                         gaps = answer.get("gaps") is True
+                        tracks = _count(answer.get("tracks", 1))
                         watch.decoded()
+                    elif "list" in answer:
+                        listed = answer["list"]
+                        if not isinstance(listed, list) or len(listed) > voice.MAX_TRACKS:
+                            raise ValueError
+                        found = voice.Tracks(
+                            _count(answer["count"]), tuple(_track(one) for one in listed)
+                        )
+                        keep = not watch.over
+                        return found
                     elif answer.get("end") is True:
                         keep = not watch.over
                         return heard(total, complete=True)

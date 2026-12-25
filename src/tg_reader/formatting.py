@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
-from tg_reader import errors, readable
+from tg_reader import errors, readable, voice
 from tg_reader import tags as tag_rules
 from tg_reader.analytics import Counts
 from tg_reader.attachments import count_words, count_words_for, size_words, type_word
@@ -50,6 +50,7 @@ from tg_reader.service import (
     Shown,
     TaggedResult,
     TopicsResult,
+    TrackText,
     UnansweredResult,
     UnreadChatResult,
     UnreadResult,
@@ -76,6 +77,7 @@ FORWARDED_FROM = "forwarded from"
 INDENT = "  "
 MAX_TEXT = 2000
 MAX_ANSWER = 40_000
+MAX_TRACK_WORDS = 60  # characters of a sound track's title or language (spec 049)
 _MAX_RICH_BLOCK = MAX_ANSWER - 1000  # room for the header and the lines around one block
 _MAX_KINDS = 8  # reaction kinds on the line of a message block (spec 045)
 _MAX_EMOJI = 16  # code points of one emoji; the longest sequences have about ten
@@ -508,11 +510,12 @@ def message_block(
     cut = not full_text and len(text) > max_text
     if cut:
         text = text[:max_text] + SHORTENED
-    label = (
-        readable.event_label(msg.event)
-        if msg.event is not None
-        else clean_name(msg.media_label or "")
-    )
+    if msg.event is not None:
+        label = readable.event_label(msg.event)
+    elif msg.contact is not None:  # spec 048
+        label = readable.contact_label(msg.contact)
+    else:
+        label = clean_name(msg.media_label or "")
     if msg.poll is not None:
         # The poll lines carry their own indent; a caption, if any, follows on its own lines.
         lines.extend(readable.poll_lines(msg.media_label or "", msg.poll))
@@ -1484,24 +1487,69 @@ def _voice_block(item: VoiceItem) -> str:
     before the link."""
     head, link = message_block(item.message).rsplit("\n", 1)
     lines = [head]
-    if item.text is not None:
-        lines.append(INDENT + errors.VOICE_TEXT_LABEL)
-        lines.extend(f"{INDENT * 2}{line}" for line in item.text.split("\n"))
-    if item.notice is not None:
-        lines.append(INDENT + item.notice)
-    if item.cut:
-        lines.append(INDENT + errors.VOICE_CUT)
-    if item.gaps:
-        lines.append(INDENT + errors.VOICE_GAPS)
+    if item.asked is not None:
+        lines.extend(INDENT + line for line in _track_list(item.message, item.asked))
+    if item.track is not None:
+        lines.append(f"{INDENT}Sound track {item.track[0]} of {item.track[1]}:")
+    lines.extend(_voice_words(item))
+    for track in item.tracks:
+        lines.append(f"{INDENT}Sound track {track.number} of {item.count}:")
+        lines.extend(_voice_words(track))
+    if item.count > len(item.tracks) > 0:
+        left = item.count - len(item.tracks)
+        lines.append(f"{INDENT}{left} more sound tracks were not read. Ask for one by its number.")
     lines.append(link)
     return "\n".join(lines)
+
+
+def _voice_words(part: VoiceItem | TrackText) -> list[str]:
+    """The label and text of a message or of one of its tracks, and the lines about it."""
+    lines: list[str] = []
+    if part.text is not None:
+        lines.append(INDENT + errors.VOICE_TEXT_LABEL)
+        lines.extend(f"{INDENT * 2}{line}" for line in part.text.split("\n"))
+    if part.notice is not None:
+        lines.append(INDENT + part.notice)
+    if part.cut:
+        lines.append(INDENT + errors.VOICE_CUT)
+    if part.gaps:
+        lines.append(INDENT + errors.VOICE_GAPS)
+    return lines
+
+
+def _track_list(message: MessageInfo, found: voice.Tracks) -> list[str]:
+    """What the file states about its sound tracks, and what Claude is to ask (spec 049).
+    Titles and languages are a stranger's words: one line each, at most 60 characters."""
+    lines = [f"This recording has {found.count} sound tracks. Nothing was read."]
+    for number, track in enumerate(found.listed, 1):
+        stated = []
+        if track.length is not None:
+            stated.append(f"length {voice.clock_words(track.length)}")
+        language = display_name(track.language or "")[:MAX_TRACK_WORDS]
+        if language:
+            stated.append(f"language {language}")
+        title = display_name(track.title or "")[:MAX_TRACK_WORDS]
+        if title:
+            stated.append(f'title "{title}"')
+        lines.append(f"Track {number}: {', '.join(stated)}" if stated else f"Track {number}")
+    left = found.count - len(found.listed)
+    if left > 0:
+        lines.append(
+            f'{left} more tracks are not listed. "all" reads the first {voice.MAX_TRACKS}.'
+        )
+    sent = message.date.astimezone().strftime("%d %b %Y at %H:%M")
+    lines.append(errors.ask_for_track(found.count, sent, message.id))
+    return lines
 
 
 def voice_text_answer(result: VoiceResult) -> Answer:
     """The `voice_text` answer (spec 044, functional 2.2), built like the attachment answer."""
     return _assemble_blocks(
         [_voice_block(item) for item in result.items],
-        [item.text is not None for item in result.items],
+        [
+            item.text is not None or any(track.text is not None for track in item.tracks)
+            for item in result.items
+        ],
         [item.message.id for item in result.items],
         "\n".join(errors.no_message_in_chat(number) for number in result.missing),
     )

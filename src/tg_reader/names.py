@@ -24,6 +24,15 @@ def clean_name(text: str) -> str:
     return "".join(ch for ch in spaced if ch not in BIDI and unicodedata.category(ch) != "Cc")
 
 
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def without_surrogates(text: str) -> str:
+    """A lone surrogate becomes U+FFFD. It cannot be written as UTF-8: one in an answer would
+    end the server."""
+    return _SURROGATES.sub("\ufffd", text)
+
+
 def display_name(text: str) -> str:
     """`clean_name`, then every run of Unicode whitespace (no-break, em, ideographic spaces
     too) becomes one ordinary space and the ends are stripped (the single spaces rule)."""

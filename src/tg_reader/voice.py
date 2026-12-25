@@ -22,6 +22,11 @@ MIN_TAIL_SECONDS = 5
 SHORTENED = "… [shortened]"
 STOP_TOLERANCE = attachments.STOP_TOLERANCE
 MIN_SILENCE = 0.15  # seconds of quiet the voice detector counts as a pause
+# Sound tracks of one audio file (spec 049).
+ASK = 0  # the track number that means: read the file only if it has one sound track
+MAX_TRACKS = 8  # listed, and read for "all"
+MAX_STATED_LENGTH = 7 * 24 * 3600  # seconds; a track that states more states no length
+MAX_ALL_TEXT = 30_000  # characters of all tracks of one message together, so the answer holds
 # A frame outside these bounds is refused before it is resampled: a tiny file with a rate of a
 # few hertz would grow to gigabytes, and macOS and Linux set no memory limit.
 MIN_SAMPLE_RATE = 8_000
@@ -110,8 +115,8 @@ def clean(text: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def shorten(text: str) -> str:
-    return text if len(text) <= MAX_TEXT else text[:MAX_TEXT] + SHORTENED
+def shorten(text: str, limit: int = MAX_TEXT) -> str:
+    return text if len(text) <= limit else text[:limit] + SHORTENED
 
 
 def clock_words(seconds: float) -> str:
@@ -150,12 +155,36 @@ class Heard:
     complete: bool
     cut: bool = False  # sound past `DECODE_SECONDS` was not decoded
     gaps: bool = False  # a damaged part of the sound was not decoded
+    tracks: int = 1  # the sound tracks of the file, if they were looked for (spec 049)
+
+
+@dataclass(frozen=True)
+class Track:
+    """What a file from outside states about one of its sound tracks; the words are not
+    cleaned yet."""
+
+    length: float | None = None  # seconds
+    language: str | None = None
+    title: str | None = None
+
+
+@dataclass(frozen=True)
+class Tracks:
+    """The sound tracks of a file that was not read: there are several and none was chosen, or
+    the chosen number is not there. `listed` holds at most `MAX_TRACKS`."""
+
+    count: int
+    listed: tuple[Track, ...]
 
 
 class Session(Protocol):
-    async def read(self, audio: bytes, remaining: float) -> Heard:
-        """The words of one message within `remaining` seconds. Raises `Unreadable`,
-        `EngineStopped`, `TooMuchMemory` or `NoLimits`."""
+    async def read(
+        self, audio: bytes, remaining: float, track: int | None = None
+    ) -> Heard | Tracks:
+        """The words of one message within `remaining` seconds. `track` `None`: the first sound
+        track, without a look for others. `ASK` or a number from 1: the tracks are counted
+        first; `Tracks` is returned for `ASK` and more than one, and for a number that is not
+        there. Raises `Unreadable`, `EngineStopped`, `TooMuchMemory` or `NoLimits`."""
         ...
 
     async def close(self) -> None: ...
