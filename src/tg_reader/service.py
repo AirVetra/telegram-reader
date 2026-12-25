@@ -883,7 +883,8 @@ def hide_excluded_names(
     chat_id: int,
     messages: Iterable[MessageInfo],
 ) -> tuple[MessageInfo, ...]:
-    """Replace the names of excluded chats in forward lines (spec 005, tech spec 2.4), apply
+    """Replace the names of excluded chats in forward lines (spec 005, tech spec 2.4), let
+    the name of a shared contact show only when it is not hidden (spec 048), apply
     the hidden-chat rule to links and rich posts (spec 040), and let the comment count of a
     post show only when its discussion group is not hidden (spec 043).
 
@@ -913,6 +914,13 @@ def hide_excluded_names(
             and _name_hidden(access, by_number, sender)
         ):
             message = replace(message, sender_name=HIDDEN_SENDER, sender_username=None)
+        contact = message.contact
+        if (
+            contact is not None
+            and contact.source is not None
+            and not _name_hidden(access, by_number, contact.source)
+        ):
+            message = replace(message, contact=replace(contact, shown=True))
         event = message.event
         if event is not None:
             people = tuple(
@@ -4579,15 +4587,32 @@ async def attachment_text(
 
 
 @dataclass(frozen=True)
+class TrackText:
+    """One sound track read for "all" (spec 049): like `VoiceItem`."""
+
+    number: int
+    text: str | None = None
+    notice: str | None = None
+    cut: bool = False
+    gaps: bool = False
+
+
+@dataclass(frozen=True)
 class VoiceItem:
     """One found message: `text` (the words, may be partial), `notice` (a line in their place or
-    after a partial text), or both."""
+    after a partial text), or both. Of an audio file with several sound tracks (spec 049):
+    `asked`, what the file states about them, when none was chosen; `track`, (number, count)
+    of the chosen one; or `tracks`, the texts of all, and `count`."""
 
     message: MessageInfo
     text: str | None = None
     notice: str | None = None
     cut: bool = False  # only the first 5 minutes of the sound were read
     gaps: bool = False  # a damaged part of the sound was left out
+    asked: voice.Tracks | None = None
+    track: tuple[int, int] | None = None
+    tracks: tuple[TrackText, ...] = ()
+    count: int = 0
 
 
 @dataclass(frozen=True)
@@ -4598,15 +4623,116 @@ class VoiceResult:
     missing: tuple[int, ...]
 
 
-def _voice_item(message: MessageInfo, heard: voice.Heard) -> VoiceItem:
-    text = voice.shorten(voice.clean(heard.text))
+def _voice_item(
+    message: MessageInfo,
+    heard: voice.Heard,
+    *,
+    limit: int = voice.MAX_TEXT,
+    ask_for: str = "message",
+) -> VoiceItem:
+    text = voice.shorten(voice.clean(heard.text), limit)
     if heard.complete:
         notice = None if text else errors.NO_WORDS
         return VoiceItem(message, text or None, notice, heard.cut, heard.gaps)
     if not heard.done:
-        return VoiceItem(message, notice=errors.NOT_READ_TIME)
-    stopped = errors.stopped_after(voice.clock_words(heard.done), voice.clock_words(heard.total))
+        late = errors.NOT_READ_TIME if ask_for == "message" else errors.TRACK_NOT_READ_TIME
+        return VoiceItem(message, notice=late)
+    stopped = errors.stopped_after(
+        voice.clock_words(heard.done), voice.clock_words(heard.total), ask_for
+    )
     return VoiceItem(message, text or None, stopped, gaps=heard.gaps)  # not to its end: no cut
+
+
+def _engine_notice(failure: Exception) -> str:
+    """The line for a failure of the speech engine on one message or track."""
+    if isinstance(failure, voice.Unreadable):
+        return errors.SOUND_NOT_READ
+    if isinstance(failure, voice.TooMuchMemory):
+        return errors.VOICE_TOO_MUCH_MEMORY
+    if isinstance(failure, voice.NoLimits):
+        return errors.VOICE_NO_LIMITS
+    return errors.ENGINE_STOPPED
+
+
+_ENGINE_FAILURES = (voice.Unreadable, voice.EngineStopped, voice.TooMuchMemory, voice.NoLimits)
+
+
+async def _all_tracks(
+    message: MessageInfo,
+    session: voice.Session,
+    audio: bytes,
+    count: int,
+    remaining: Callable[[], float],
+) -> VoiceItem:
+    """The text of each sound track, one reading each. The file is sent to the engine anew
+    for every track; the time of the call is shared."""
+    read = min(count, voice.MAX_TRACKS)
+    limit = min(voice.MAX_TEXT, voice.MAX_ALL_TEXT // read)
+    texts: list[TrackText] = []
+    for number in range(1, read + 1):
+        if remaining() <= 0:
+            texts.append(TrackText(number, notice=errors.TRACK_NOT_READ_TIME))
+            continue
+        try:
+            heard = await session.read(audio, remaining(), number)
+        except _ENGINE_FAILURES as failure:
+            texts.append(TrackText(number, notice=_engine_notice(failure)))
+            continue
+        if isinstance(heard, voice.Tracks):  # not the same count as a moment ago
+            texts.append(TrackText(number, notice=errors.no_such_track(number, heard.count)))
+            continue
+        one = _voice_item(message, heard, limit=limit, ask_for="track")
+        texts.append(TrackText(number, one.text, one.notice, one.cut, one.gaps))
+    return VoiceItem(message, tracks=tuple(texts), count=count)
+
+
+async def _read_sound(
+    message: MessageInfo,
+    session: voice.Session,
+    audio: bytes,
+    remaining: Callable[[], float],
+    *,
+    audio_file: bool,
+    track: int | str | None,
+) -> VoiceItem:
+    """One fetched message. Only an audio file is looked at for several sound tracks."""
+    look = None
+    if audio_file:
+        look = track if isinstance(track, int) else voice.ASK
+    heard = await session.read(audio, remaining(), look)
+    if isinstance(heard, voice.Heard):
+        item = _voice_item(message, heard)
+        if isinstance(look, int) and look and heard.tracks > 1:
+            return replace(item, track=(look, heard.tracks))
+        return item
+    if isinstance(track, int):
+        return VoiceItem(message, notice=errors.no_such_track(track, heard.count))
+    if track is None:
+        return VoiceItem(message, asked=heard)
+    return await _all_tracks(message, session, audio, heard.count, remaining)
+
+
+def validate_voice_request(
+    messages: list[int | float] | None, track: int | float | str | None
+) -> tuple[AttachmentQuery, int | str | None]:
+    """Checked before any connection: the message numbers as for attachment text, then the
+    track: a whole number above 0 or "all", and with one different message number only."""
+    query = validate_attachment_request(messages, None)
+    if track is None:
+        return query, None
+    if isinstance(track, str):
+        word = track.strip().lower()
+        if word == "all":
+            chosen: int | str = "all"
+        elif word.isascii() and word.isdigit() and len(word) < 10 and int(word):
+            chosen = int(word)
+        else:
+            raise InvalidInput(errors.VOICE_TRACK_WRONG)
+    else:
+        chosen = _whole_count(track, 1, _BIG_NUMBER, errors.VOICE_TRACK_WRONG)
+    if len(query.numbers) != 1:
+        raise InvalidInput(errors.VOICE_TRACK_ONE_MESSAGE)
+    return query, chosen
 
 
 async def voice_text(
@@ -4621,12 +4747,13 @@ async def voice_text(
     engine: voice.Engine,
     clock: Callable[[], float] = time.monotonic,
     budget: float = voice.VOICE_BUDGET,
+    track: int | float | str | None = None,
 ) -> VoiceResult:
     """The words of 1 to 3 voice messages, round videos or audio files of a chat that is not
     excluded and not closed (spec 044, functional 2.2 to 2.4; spec 047). Order: the numbers,
     the chat and its access, the engine, the facts of every message (an excluded topic refuses
     the call before any fetch), then one message at a time: fetch and recognise."""
-    query = validate_attachment_request(messages, None)
+    query, chosen = validate_voice_request(messages, track)
     missing: list[int] = []
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         target = await resolve_chat(ctx, waiter, chat)
@@ -4666,6 +4793,10 @@ async def voice_text(
         try:
             for facts in found:
                 notice = voice.classify(facts, target.protected)
+                audio_file = facts.speech == "audio"
+                # A voice message or round video has one sound track: no fetch for another.
+                if notice is None and not audio_file and isinstance(chosen, int) and chosen > 1:
+                    notice = errors.no_such_track(chosen, 1)
                 if notice is not None:
                     items.append(VoiceItem(facts.message, notice=notice))
                     continue
@@ -4687,21 +4818,22 @@ async def voice_text(
                         notice = errors.VOICE_TOO_LARGE
                     else:
                         items.append(
-                            _voice_item(facts.message, await session.read(data, remaining()))
+                            await _read_sound(
+                                facts.message,
+                                session,
+                                data,
+                                remaining,
+                                audio_file=audio_file,
+                                track=chosen,
+                            )
                         )
                         continue
                 except TimeoutError:
                     notice = errors.NOT_READ_TIME
                 except (SignInInvalid, LongWait):
                     raise
-                except voice.Unreadable:
-                    notice = errors.SOUND_NOT_READ
-                except voice.EngineStopped:
-                    notice = errors.ENGINE_STOPPED
-                except voice.TooMuchMemory:
-                    notice = errors.VOICE_TOO_MUCH_MEMORY
-                except voice.NoLimits:
-                    notice = errors.VOICE_NO_LIMITS
+                except _ENGINE_FAILURES as failure:
+                    notice = _engine_notice(failure)
                 except TgError:
                     notice = errors.FILE_NOT_DELIVERED
                 items.append(VoiceItem(facts.message, notice=notice))

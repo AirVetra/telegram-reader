@@ -244,6 +244,20 @@ computer:
 
 The command line also provides `status`, `dialogs`, `calls`, `voice`, and `logout`.
 
+### Places and shared contacts
+
+- A venue shows its name and address, for example
+  "[location: Cafe Test, 1 Test Street]". A plain location shows "[location]", and a live
+  location "[live location]". The point on the map is never shown. The name and the address
+  are text that the sender's app wrote. When the reader recognises coordinates, a map link
+  or an international phone number in them, it shows only "[location]"; other forms can
+  pass.
+- A shared contact shows the name only, for example
+  "[contact: Boris Test, phone number not shown]". The phone number field, the vCard and
+  the user number are never shown. An excluded or closed person, or a contact with no
+  Telegram account, shows as "[contact: a hidden sender, phone number not shown]". A name with 7 or more digits, or with 3 or
+  more digits and no letter, reads "someone".
+
 ### Finding chats by name
 
 `find_chats` takes a part of a chat name or @name. A word written in Cyrillic
@@ -375,9 +389,16 @@ one voice message and one round video still showed as not played after the call.
 **Audio files** are files that Telegram marks as audio, for example a recorded call or a
 lecture. Such a message shows "[audio: ...]". The reader reads mp3, m4a, aac, ogg, opus,
 wav, flac and amr. It does not read webm, wma, aiff, caf or video files. The limits are
-those of voice messages. If a file has more than one sound track, only the first is read.
-Music gives no useful text. For any other message the answer is:
+those of voice messages. Music gives no useful text. For any other message the answer is:
 "This message is not a voice message, a round video or an audio file."
+
+**Several sound tracks:** some call recorders store each side of a call on its own sound
+track. For such a file the reader first lists the tracks, and Claude asks you which one to
+read: the first, the second, or all (the `track` input of `voice_text`). With "all", each text stands under its track number.
+The limit of 5 minutes holds for each track, and the 90 seconds for the whole call. At most
+8 tracks are listed or read with "all"; you can ask for any other track by its number. An
+mp4 or m4a file with several tracks of uncompressed sound is read only when it is short:
+about 20 seconds for two tracks at 48 kHz. The reader does not tell who speaks.
 
 #### The speech model
 

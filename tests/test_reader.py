@@ -926,7 +926,8 @@ _POLL = types.MessageMediaPoll(
                 venue_id="v",
                 venue_type="x",
             ),
-            "[location]",
+            # changed on purpose by spec 048: was "[location]"
+            "[location: t, a]",
         ),
         (
             types.MessageMediaContact(

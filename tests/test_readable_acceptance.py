@@ -114,7 +114,9 @@ async def test_photo_sticker_gif_location_and_contact_stay_as_before() -> None:
         media(geo),
         media(contact),
     )
-    assert lines == ["  [photo]", "  [sticker]", "  [GIF]", "  [location]", "  [contact]"]
+    # changed on purpose by spec 048: the contact was "[contact]"; it has no Telegram user
+    contact_line = "  [contact: a hidden sender, phone number not shown]"
+    assert lines == ["  [photo]", "  [sticker]", "  [GIF]", "  [location]", contact_line]
 
 
 async def test_photo_with_a_caption_has_no_size() -> None:

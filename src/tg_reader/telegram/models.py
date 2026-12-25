@@ -240,6 +240,8 @@ class MessageInfo:
     topic: "TopicLabel | None" = None
     # The service event the message is, when it is one of the listed kinds (spec 025).
     event: "EventInfo | None" = None
+    # The contact the message shares (spec 048).
+    contact: "SharedContact | None" = None
     # The poll the message carries, as plain values (spec 025).
     poll: "PollInfo | None" = None
     # A service message (any action: pin, join, title, call); never printed (spec 031).
@@ -534,6 +536,17 @@ class ActivityItem:
 class ActivityPage:
     items: tuple[ActivityItem, ...]  # newest first
     end: bool  # the history has no older message than the last item
+
+
+@dataclass(frozen=True)
+class SharedContact:
+    """A shared contact (spec 048). No field for a phone number or a vCard. `source` is the
+    Telegram user of the contact, `None` when it has none; then `name` is `None` too. Closed by
+    default: the name is shown only when `shown` is set, after the hidden-name check."""
+
+    name: str | None = None
+    source: "ChatInfo | None" = None
+    shown: bool = False
 
 
 @dataclass(frozen=True)

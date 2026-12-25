@@ -24,6 +24,8 @@ class Spoken:
     fail: Exception | None = None
     cut: bool = False
     gaps: bool = False
+    tracks: list["Spoken"] = field(default_factory=list)  # spec 049: one for each sound track
+    stated: tuple[voice.Track, ...] = ()  # what the file states about them
 
 
 class Clock:
@@ -42,6 +44,7 @@ class FakeEngine:
     heard: list[bytes] = field(default_factory=list)
     sessions: int = 0
     closed: int = 0
+    looks: list[int | None] = field(default_factory=list)
 
     def problem(self) -> str | None:
         return self.broken
@@ -55,17 +58,32 @@ class FakeSession:
     def __init__(self, engine: FakeEngine) -> None:
         self.engine = engine
 
-    async def read(self, audio: bytes, remaining: float) -> voice.Heard:
+    async def read(
+        self, audio: bytes, remaining: float, track: int | None = None
+    ) -> voice.Heard | voice.Tracks:
         engine = self.engine
         engine.heard.append(audio)
+        engine.looks.append(track)
         script = engine.spoken[audio]
+        count = len(script.tracks) or 1
+        looked = count if track is not None else 1
+        if track is not None:
+            if track > count or (track == voice.ASK and count > 1):
+                stated = script.stated or tuple(voice.Track() for _ in range(count))
+                return voice.Tracks(count, stated[: voice.MAX_TRACKS])
+            if script.tracks:
+                script = script.tracks[max(track, 1) - 1]
         if script.fail is not None:
             raise script.fail
         if script.cost > remaining:
             engine.clock.now += remaining
-            return voice.Heard(script.part, script.done, script.total, False, script.cut)
+            return voice.Heard(
+                script.part, script.done, script.total, False, script.cut, tracks=looked
+            )
         engine.clock.now += script.cost
-        return voice.Heard(script.text, script.total, script.total, True, script.cut, script.gaps)
+        return voice.Heard(
+            script.text, script.total, script.total, True, script.cut, script.gaps, looked
+        )
 
     async def close(self) -> None:
         self.engine.closed += 1
