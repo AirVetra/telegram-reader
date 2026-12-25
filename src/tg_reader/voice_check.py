@@ -4,15 +4,18 @@ A leaf module like `voice`: plain Python, no unpacking, linear in the size of th
 takes memory by the counts a file declares and unpacks some parts while it opens it, so a file
 of a few hundred KB could take gigabytes. Two rules answer that:
 
-- No ID3 tag reaches the decoder. The reader needs none, and a tag can hold packed frames and
-  pictures. Tags in front are cut off; a tag further on is cut out of an MP3 or AAC stream and
-  wiped in place in a container, where other parts are found by their places.
+- No ID3 tag is read by FFmpeg. The reader needs none, and a tag can hold packed frames and
+  pictures. Tags in front are cut off. Further on, only the MP3 and AAC readers and the tag
+  chunk of a WAV file look for one: a tag of an MP3 or AAC stream is cut out if its header is
+  plausible and it ends where it says, else its first three letters are wiped; in WAV those
+  letters are wiped. Ogg, FLAC, MP4 and AMR are left as they are (FFmpeg 9.1 sources).
 - A count of an MP4, FLAC or WAV table must fit in the bytes that hold it, and the samples an
   MP4 declares, all tracks together, are bounded. A packed or encrypted movie header is refused.
 
 This is not a parser of these formats. A case it misses meets the memory limit of the helper.
 """
 
+import itertools
 import re
 import struct
 from collections.abc import Iterator
@@ -28,8 +31,9 @@ MAX_BLOCKS = 1_000  # metadata blocks of a FLAC file
 # What FFmpeg takes for the start of a tag, wherever it looks for one.
 _TAG = re.compile(rb"ID3(?=[^\xff][^\xff].[\x00-\x7f]{4})", re.DOTALL)
 # A packed movie header, encryption tables and picture-file tables: no recording needs them.
+# `iacb` starts the immersive audio format, which no recording of speech uses.
 _REFUSED = frozenset(
-    {b"cmov", b"pssh", b"senc", b"saiz", b"saio", b"iloc", b"iinf", b"iref", b"iprp"}
+    {b"cmov", b"pssh", b"senc", b"saiz", b"saio", b"iloc", b"iinf", b"iref", b"iprp", b"iacb"}
 )
 # Tables with one count and entries of one size: (bytes before the count, bytes of an entry).
 _PLAIN = {
@@ -46,6 +50,8 @@ _OTHER = (b"stsz", b"stz2", b"stts", b"ctts", b"stsc", b"elst", b"sbgp", b"sgpd"
 # Looked for by name wherever they stand, so that no unusual nesting hides one. `trak` and
 # `mdat` are only counted and placed.
 _NAMES = re.compile(b"|".join(sorted({*_REFUSED, *_PLAIN, *_OTHER, b"trak"})))
+# The only place where the WAV reader looks for a tag after the start: its tag chunk.
+_WAV_TAG = re.compile(rb"((?:ID3|id3) .{4})" + _TAG.pattern, re.DOTALL)
 
 
 def prepare(data: bytes) -> tuple[bytes, str]:
@@ -58,10 +64,10 @@ def prepare(data: bytes) -> tuple[bytes, str]:
         demuxer = "mp3"  # zeros or junk after a tag: the MP3 reader finds the first frame
     if demuxer is None:
         raise voice.Unreadable
-    if b"ID3" in rest:
-        if demuxer in ("mp3", "aac"):
-            rest = _cut_tags(rest)
-        rest = _TAG.sub(b"\x00\x00\x00", rest)
+    if demuxer in ("mp3", "aac") and b"ID3" in rest:
+        rest = _wiped(_cut_tags(rest), _TAG)
+    elif demuxer == "wav":
+        rest = _wiped(rest, _WAV_TAG)
     check = {"mp4": _check_mp4, "flac": _check_flac, "wav": _check_wav}.get(demuxer)
     if check is not None:
         check(rest)
@@ -84,19 +90,43 @@ def _after_tags(data: bytes) -> int:
 
 
 def _cut_tags(data: bytes) -> bytes:
-    """A stream without the tags that stand in it, each cut by its stated length, as joined
-    files have them. A header with no true length is left to be wiped."""
-    pieces: list[bytes] = []
+    """A stream without the tags that stand in it, as joined files have them. The letters can
+    stand in the sound by chance, so a tag is cut only if its version and revision are known
+    ones and a frame, another tag or the end follows where it says it ends. Nothing else is
+    cut; the letters that are left are wiped by the caller."""
+    cut = bytearray()  # not a list of pieces: that costs many times the file
     kept = 0
     for found in _TAG.finditer(data):
         at = found.start()
         header = data[at : at + 10]
-        if at < kept or any(byte & 0x80 for byte in header[6:]):
+        if at < kept or header[3] not in (2, 3, 4) or header[4] != 0:
             continue
-        pieces.append(data[kept:at])
-        kept = at + _tag_length(header)
-    pieces.append(data[kept:])
-    return b"".join(pieces)
+        end = at + _tag_length(header)
+        if not _starts_something(data, end):
+            continue
+        cut += data[kept:at]
+        kept = end
+    cut += data[kept:]
+    return bytes(cut)
+
+
+def _wiped(data: bytes, pattern: re.Pattern[bytes]) -> bytes:
+    """`data` with the three letters at the end of each match of `pattern` set to zero. In
+    place: `re.sub` keeps an object for every match and for every part between two."""
+    wiped = bytearray(data)
+    for found in pattern.finditer(data):
+        at = found.start() + len(found[1] if pattern.groups else b"")
+        wiped[at : at + 3] = bytes(3)
+    return bytes(wiped)
+
+
+def _starts_something(data: bytes, at: int) -> bool:
+    """Is `at` the end, the start of an MP3 or AAC frame, or of another tag?"""
+    if at >= len(data):
+        return at == len(data)
+    if data.startswith((b"ID3", b"TAG", b"APETAGEX"), at):
+        return True
+    return data[at] == 0xFF and at + 1 < len(data) and data[at + 1] >= 0xE0
 
 
 def _tag_length(header: bytes) -> int:
@@ -134,20 +164,28 @@ def _boxes(data: bytes, start: int, end: int) -> Iterator[tuple[bytes, int, int]
         at = stop
 
 
-def _not_scanned(data: bytes) -> list[tuple[int, int]]:
-    """The parts that hold no tables, found by the structure: the sound itself, and the values
-    of the tags (words and pictures). Their bytes can look like anything."""
+def _layout(data: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Found by the structure: the parts that hold no tables (the sound itself, and the values
+    of the tags, whose bytes can look like anything), and the tracks of the movie."""
     skipped: list[tuple[int, int]] = []
+    tracks: list[tuple[int, int]] = []
     read = 0
     for kind, body, end in _boxes(data, 0, len(data)):
         read = end
         if kind == b"mdat":
             skipped.append((body, end))
         elif kind == b"moov":
-            skipped.extend(_tag_values(data, body, end))
+            found = ((b, e) for inner, b, e in _boxes(data, body, end) if inner == b"trak")
+            tracks.extend(itertools.islice(found, MAX_TABLES + 1 - len(tracks)))
+            for value, value_end in _tag_values(data, body, end):
+                # FFmpeg looks for this box anywhere in `meta`, and then reads what follows.
+                _require(data.find(b"hdlr", value, value_end) < 0)
+                if value < value_end:
+                    skipped.append((value, value_end))
+                _require(len(skipped) + len(tracks) <= MAX_TABLES)
     # A top box with an impossible size: FFmpeg's reading of such a file is not worth a guess.
-    _require(len(data) - read < 8)
-    return skipped
+    _require(len(data) - read < 8 and len(tracks) <= MAX_TABLES)
+    return skipped, tracks
 
 
 def _tag_values(data: bytes, start: int, end: int, depth: int = 0) -> Iterator[tuple[int, int]]:
@@ -169,18 +207,35 @@ class _Totals:
     """What the tables of all tracks declare together."""
 
     def __init__(self) -> None:
-        self.tables = self.tracks = self.sizes = self.times = self.shifts = self.chunks = 0
+        self.tables = self.tracks = self.sizes = self.times = self.shifts = 0
         self.read = 0  # bytes of entries looked at, so that overlapping boxes cost no more
         self.by_chunks = True  # one time step of 1 per sample: uncompressed sound
-        self.runs: list[tuple[int, int, int]] = []  # of `stsc`: first chunk, samples, table
+        self.chunks: dict[int, int] = {}  # of each track; -1 is outside every track
+        self.runs: list[tuple[int, bytes]] = []  # each `stsc` table: its track and its entries
+
+
+def _is_sound_track(data: bytes, start: int, end: int) -> bool:
+    """Is every handler of the media of this track the one of sound, and is there one?"""
+    handlers = {
+        data[body + 8 : body + 12]
+        for kind, inner, stop in _boxes(data, start, end)
+        if kind == b"mdia"
+        for name, body, _ in _boxes(data, inner, stop)
+        if name == b"hdlr"
+    }
+    return handlers == {b"soun"}
 
 
 def _check_mp4(data: bytes) -> None:
-    skipped = iter(_not_scanned(data))
+    holes, tracks = _layout(data)
+    skipped = iter(holes)
     hole = next(skipped, None)
     totals = _Totals()
-    for found in _NAMES.finditer(data):
-        at = found.start()
+    track = 0  # the first track that does not end before the name
+    found = _NAMES.search(data)
+    while found is not None:
+        at, kind = found.start(), found.group()
+        found = _NAMES.search(data, at + 1)  # names can overlap: "elstsz" holds "stsz" too
         while hole is not None and at >= hole[1]:
             hole = next(skipped, None)
         if at < 4 or (hole is not None and at >= hole[0]):
@@ -192,11 +247,15 @@ def _check_mp4(data: bytes) -> None:
             size = len(data) - at + 4
         if size < body - at + 4:
             continue  # not a box: FFmpeg reads none here either
-        kind = found.group()
         totals.tables += 1
         _require(kind not in _REFUSED and totals.tables <= MAX_TABLES)
-        _table(data, kind, body, min(at - 4 + size, len(data)), totals)
-    _check_totals(len(data), totals)
+        while track < len(tracks) and at >= tracks[track][1]:
+            track += 1
+        inside = track < len(tracks) and at >= tracks[track][0]
+        owner = track if inside else -1
+        _table(data, kind, body, min(at - 4 + size, len(data)), totals, owner)
+    sound = len(tracks) == 1 and _is_sound_track(data, *tracks[0])
+    _check_totals(len(data), totals, sound)
 
 
 def _entries(data: bytes, at: int, end: int, count: int, size: int, totals: _Totals) -> bytes:
@@ -208,7 +267,7 @@ def _entries(data: bytes, at: int, end: int, count: int, size: int, totals: _Tot
     return data[at : at + length]
 
 
-def _table(data: bytes, kind: bytes, body: int, end: int, totals: _Totals) -> None:
+def _table(data: bytes, kind: bytes, body: int, end: int, totals: _Totals, track: int) -> None:
     if kind == b"trak":
         totals.tracks += 1
         return
@@ -220,7 +279,7 @@ def _table(data: bytes, kind: bytes, body: int, end: int, totals: _Totals) -> No
         count = _number(data, body + before)
         _entries(data, body + before + 4, end, count, size, totals)
         if kind in (b"stco", b"co64"):
-            totals.chunks = max(totals.chunks, count)
+            totals.chunks[track] = max(totals.chunks.get(track, 0), count)
     elif kind == b"elst":
         size = 20 if flags >> 24 == 1 else 12
         _entries(data, body + 8, end, _number(data, body + 4), size, totals)
@@ -241,10 +300,7 @@ def _table(data: bytes, kind: bytes, body: int, end: int, totals: _Totals) -> No
             totals.shifts += samples
     elif kind == b"stsc":
         entries = _entries(data, body + 8, end, _number(data, body + 4), 12, totals)
-        table = totals.tables
-        totals.runs.extend(
-            (first, per, table) for first, per, _ in struct.iter_unpack(">III", entries)
-        )
+        totals.runs.append((track, entries))
     elif kind == b"stsz":
         _require(body + 12 <= end)
         size, count = _number(data, body + 4), _number(data, body + 8)
@@ -268,19 +324,29 @@ def _table(data: bytes, kind: bytes, body: int, end: int, totals: _Totals) -> No
         totals.by_chunks = False
 
 
-def _check_totals(length: int, totals: _Totals) -> None:
+def _check_totals(length: int, totals: _Totals, sound: bool) -> None:
     # Uncompressed sound in one track is read by chunks, so its samples need only fit the file.
-    limit = length if totals.by_chunks and totals.tracks <= 1 else MAX_SAMPLES
+    by_chunks = sound and totals.by_chunks and totals.tracks <= 1
+    limit = length if by_chunks else MAX_SAMPLES
     _require(max(totals.sizes, totals.times, totals.shifts) <= limit)
-    # Samples by the chunk table: each run holds for the chunks up to the next one.
+    # Samples by the chunk table: each run holds for the chunks up to the next one. A table
+    # outside every track can belong to any of them, so it counts with the largest number.
+    largest = max(totals.chunks.values(), default=0)
+    outside = totals.chunks.get(-1, 0)
     samples = 0
-    runs = totals.runs
-    for at, (first, per_chunk, table) in enumerate(runs):
-        following = runs[at + 1] if at + 1 < len(runs) and runs[at + 1][2] == table else None
-        last = following[0] if following else max(totals.chunks, first) + 1
-        _require(0 < first < last)
-        samples += per_chunk * max(0, min(last, totals.chunks + 1) - first)
-    _require(samples <= limit)
+    for track, entries in totals.runs:
+        own = max(totals.chunks.get(track, 0), outside)
+        chunks = own if track >= 0 and own else largest
+        first = per_chunk = 0
+        for following, number, _ in struct.iter_unpack(">III", entries):
+            if first:
+                _require(first < following)
+                samples += per_chunk * max(0, min(following, chunks + 1) - first)
+            _require(following > 0)
+            first, per_chunk = following, number
+        if first:
+            samples += per_chunk * max(0, chunks + 1 - first)
+        _require(samples <= limit)
 
 
 def _check_flac(data: bytes) -> None:

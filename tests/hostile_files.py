@@ -107,3 +107,65 @@ def packed_frame(kind: bytes, start: bytes, mib: int, version: int) -> bytes:
         return kind + syncsafe(len(body)) + b"\0\x09" + body
     body = u32(length) + packed
     return kind + u32(len(body)) + b"\0\x80" + body
+
+
+def overlapped(kind: bytes, body: bytes) -> bytes:
+    """A box whose size field ends with "el": with the name that follows, a search that does not
+    look for overlapping names finds "elst" and misses the table."""
+    size = 0x656C
+    return u32(size) + kind + body + bytes(size - 8 - len(body))
+
+
+def movie_with_overlapped_tables(count: int) -> bytes:
+    return movie(
+        overlapped(b"stts", u32(0, 1, count, 1024)),
+        overlapped(b"stsc", u32(0, 1, 1, count, 1)),
+        overlapped(b"stsz", u32(0, 1, count)),
+        full(b"stco", u32(1, 40)),
+    )
+
+
+def video_movie(count: int) -> bytes:
+    """One video track with the tables of uncompressed sound."""
+    data = movie(*tables(count, delta=1), pad=count + 100)
+    return data.replace(b"soun", b"vide")
+
+
+def movie_with_tables_in_a_tag(count: int) -> bytes:
+    """A fragment inside the value of a tag, after a handler box that makes FFmpeg read it."""
+    header = full(b"tfhd", u32(1), 0x20000)
+    fragment = box(b"moof", box(b"traf", header + full(b"trun", u32(count))))
+    handler = full(b"hdlr", bytes(4) + b"mdir" + bytes(12))
+    values = box(b"ilst", box(b"xnam", box(b"data", handler + fragment)))
+    extra = box(b"mvex", full(b"trex", u32(1, 1, 1024, 1, 0)))
+    extra += box(b"udta", full(b"meta", values))
+    return movie(*tables(10), pad=count + 100, extra=extra)
+
+
+def movie_with_many_runs(count: int) -> bytes:
+    entries = b"".join(u32(1000 + number, 1000, 1) for number in range(count))
+    return movie(full(b"stsc", u32(count) + entries))
+
+
+def movie_with_many_tag_values(count: int) -> bytes:
+    values = box(b"ilst", box(b"xnam", box(b"data") * count))
+    return movie(*tables(10), extra=box(b"udta", full(b"meta", values)))
+
+
+def two_tracks(first: list[bytes], second: list[bytes]) -> bytes:
+    """One movie with the sound track of each set of tables."""
+    one = movie(*first, pad=4_000_000)
+    other = movie(*second)
+    track = other[other.index(b"trak") - 4 :]
+    at = one.index(b"moov") - 4
+    return one[:at] + box(b"moov", one[at + 8 :] + track)
+
+
+def chunked(chunks: int, per_chunk: int, samples: int) -> list[bytes]:
+    """Tables of a track of `samples` samples of 100 bytes in `chunks` chunks."""
+    return [
+        full(b"stts", u32(1, samples, 1024)),
+        full(b"stsc", u32(1, 1, per_chunk, 1)),
+        full(b"stsz", u32(100, samples)),
+        full(b"stco", u32(chunks, *[40] * chunks)),
+    ]

@@ -10,7 +10,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hostile_files import cmov_movie, id3, movie, packed_frame, tables, title_frame
+from hostile_files import (
+    box,
+    cmov_movie,
+    id3,
+    movie,
+    movie_with_many_runs,
+    movie_with_many_tag_values,
+    movie_with_overlapped_tables,
+    movie_with_tables_in_a_tag,
+    packed_frame,
+    tables,
+    title_frame,
+    video_movie,
+)
 
 if any(importlib.util.find_spec(name) is None for name in ("av", "numpy")):
     pytest.skip("the speech packages are not installed", allow_module_level=True)
@@ -28,6 +41,9 @@ from tg_reader import voice, voice_child
 
 
 def peak_mb():
+    if sys.platform == "linux":  # ru_maxrss there starts with the memory of the parent
+        with open("/proc/self/status") as status:
+            return next(int(x.split()[1]) for x in status if x.startswith("VmHWM")) >> 10
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -47,8 +63,7 @@ def peak_mb():
         return counters.peak >> 20
     import resource
 
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak >> (20 if sys.platform == "darwin" else 10)
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 20
 
 
 try:
@@ -65,6 +80,14 @@ def mp3() -> bytes:
 
 def aac() -> bytes:
     return audio_file(tone(2.0, 44_100), 44_100, "adts", "aac")
+
+
+def ogg() -> bytes:
+    return audio_file(tone(2.0, 48_000), 48_000, "ogg", "libopus")
+
+
+def flac() -> bytes:
+    return audio_file(tone(2.0, 48_000), 48_000, "flac", "flac")
 
 
 def tagged(version: int, kind: bytes, mib: int, frames: int) -> bytes:
@@ -86,6 +109,19 @@ HOSTILE: dict[str, Callable[[], bytes]] = {
     "mp4-video-inside": lambda: video_and_sound(8192),
     "flac-cover-pictures": lambda: flac_with_covers(3, 12_000),
     "flac-one-pixel-cover": lambda: flac_with_covers(6, 1),
+    "mp4-overlapped-names": lambda: movie_with_overlapped_tables(10_000_000),
+    "mp4-video-by-chunks": lambda: video_movie(19_000_000),
+    "mp4-tables-in-a-tag": lambda: movie_with_tables_in_a_tag(10_000_000),
+    "mp4-20-mb-of-runs": lambda: movie_with_many_runs(1_600_000),
+    "mp4-20-mb-of-tag-values": lambda: movie_with_many_tag_values(2_400_000),
+    # Not wiped: these readers must not read the tag.
+    "id3-after-mp4": lambda: movie(*tables(10)) + tagged(4, b"PRIV", 100, 4),
+    "id3-inside-ogg": lambda: ogg() + tagged(4, b"PRIV", 100, 4) + ogg(),
+    "id3-inside-flac": lambda: flac() + tagged(4, b"PRIV", 100, 4),
+    "mp4-20-mb-of-tracks": lambda: (
+        movie(*tables(10), extra=b"") + box(b"moov", box(b"trak") * 2_400_000)
+    ),
+    "mp3-20-mb-of-chance-tags": lambda: mp3() + b"ID3\x91\0\0\0\0\0\0" * 2_000_000,
 }
 
 
@@ -204,3 +240,74 @@ def test_joined_files_with_their_tags_and_ends_miss_nothing(container: str, code
     reader = parts()
     assert seconds(reader.decode(part + old_tag + part + old_tag)) > 3.8
     assert not reader.gaps
+
+
+CHANCE = b"ID3\x91\x20\x55\x35\x12\x44\x08"
+# The same with a version, revision and length that a true header can have.
+LIKELY = b"ID3\x04\x00\x00\x00\x10\x00\x00"
+
+
+@pytest.mark.parametrize("header", [CHANCE, LIKELY], ids=["any", "plausible"])
+@pytest.mark.parametrize(
+    ("container", "codec", "rate"),
+    [
+        ("mp3", "libmp3lame", 44_100),
+        ("adts", "aac", 44_100),
+        ("flac", "flac", 48_000),
+    ],
+    ids=["mp3", "aac", "flac"],
+)
+def test_a_chance_tag_loses_no_sound_in_silence(
+    container: str, codec: str, rate: int, header: bytes
+) -> None:
+    data = audio_file(tone(60.0, rate), rate, container, codec)
+    at = len(data) // 10
+    reader = parts()
+    length = seconds(reader.decode(data[:at] + header + data[at + len(header) :]))
+    assert length > 59.5 or reader.gaps
+
+
+def ape_tag(header: bool) -> bytes:
+    item = (3).to_bytes(4, "little") + bytes(4) + b"Title\x00abc"
+    size = (32 + len(item)).to_bytes(4, "little") + (1).to_bytes(4, "little")
+
+    def end(flags: int) -> bytes:
+        version = (2000).to_bytes(4, "little")
+        return b"APETAGEX" + version + size + flags.to_bytes(4, "little") + bytes(8)
+
+    return (end(0xA000_0000) if header else b"") + item + end(0x8000_0000 if header else 0)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [bytes(4000), ape_tag(False), ape_tag(True), ape_tag(False) + b"TAG" + bytes(125)],
+    ids=["zeros", "ape-footer", "ape", "ape-and-old-tag"],
+)
+def test_an_end_that_is_no_sound_is_not_called_missing(tail: bytes) -> None:
+    reader = parts()
+    assert seconds(reader.decode(mp3() + tail)) > 1.9
+    assert not reader.gaps
+
+
+def test_a_skipped_end_is_called_missing_when_sound_follows_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(voice_child, "_is_no_sound", lambda packet: True)
+    data = audio_file(tone(6.0, 44_100), 44_100, "adts", "aac")
+    half = len(data) // 2
+    reader = parts()
+    reader.decode(data[:half] + b"\x55" * 50 + data[half + 50 :])
+    assert reader.gaps
+
+
+def test_a_frame_of_a_refused_rate_keeps_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def allowed(rate: int, samples: int) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls != 20
+
+    monkeypatch.setattr(voice, "frame_allowed", allowed)
+    reader = parts()
+    assert seconds(reader.decode(mp3())) > 1.5 and reader.gaps

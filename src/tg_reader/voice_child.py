@@ -121,6 +121,7 @@ class SherpaParts:
         resampler: Any = None
         shape: tuple[object, ...] = ()
         count = bad = shapes = 0
+        tail = False  # a packet that is no sound was skipped; more sound makes it a gap
 
         def take(frames: list[Any]) -> None:
             nonlocal count
@@ -134,14 +135,19 @@ class SherpaParts:
             except av.error.MemoryError:
                 raise
             except av.error.FFmpegError:
-                self.gaps = True
+                if _is_no_sound(bytes(packet)):
+                    tail = True
+                else:
+                    self.gaps = True
                 bad += 1
                 if bad > MAX_BAD_PACKETS:
                     break
                 continue
             for frame in frames:
                 if not voice.frame_allowed(frame.sample_rate, frame.samples):
-                    raise voice.Unreadable
+                    self.gaps = True  # left out; a file of only such frames gives no sound
+                    continue
+                self.gaps |= tail
                 found = (frame.sample_rate, frame.format.name, frame.layout.name)
                 if found != shape:  # one resampler takes one shape only
                     shapes += 1
@@ -207,6 +213,11 @@ class SherpaParts:
         stream.accept_waveform(voice.RATE, piece)
         self._recognizer.decode_stream(stream)
         return str(stream.result.text).strip()
+
+
+def _is_no_sound(packet: bytes) -> bool:
+    """Zeros or a tag of the APE kind, as they can stand at the end of an MP3 file."""
+    return not packet.strip(b"\0") or b"APETAGEX" in packet
 
 
 def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:

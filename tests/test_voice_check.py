@@ -1,7 +1,23 @@
 """Spec 047: what is looked at before a file from outside is given to FFmpeg. No packages."""
 
 import pytest
-from hostile_files import box, cmov_movie, full, id3, movie, tables, title_frame, u32
+from hostile_files import (
+    box,
+    chunked,
+    cmov_movie,
+    full,
+    id3,
+    movie,
+    movie_with_many_runs,
+    movie_with_many_tag_values,
+    movie_with_overlapped_tables,
+    movie_with_tables_in_a_tag,
+    tables,
+    title_frame,
+    two_tracks,
+    u32,
+    video_movie,
+)
 
 from tg_reader import voice, voice_check
 
@@ -55,15 +71,45 @@ def test_a_tag_in_the_middle_of_a_stream_is_cut_out(start: bytes) -> None:
     assert got == sound + sound
 
 
-def test_a_tag_that_says_too_much_in_the_middle_takes_the_rest() -> None:
-    sound = b"\xff\xfb" + bytes(40)
-    assert voice_check.prepare(sound + b"ID3\x04\x00\x00\x00\x00\x7f\x7f" + sound)[0] == sound
+# Bytes that look like the start of a tag, by chance or by intent. None is followed, after the
+# length it states, by a frame, a tag or the end of the file.
+NOT_A_TAG = {
+    "version": b"ID3\x91\x20\x55\x35\x12\x44\x08",
+    "revision": b"ID3\x04\x07\x00\x00\x00\x00\x05",
+    "too-long": b"ID3\x04\x00\x00\x00\x00\x7f\x7f",
+    "into-the-sound": b"ID3\x04\x00\x00\x00\x00\x00\x05",
+}
 
 
-def test_a_tag_in_the_middle_of_a_container_is_wiped_in_place() -> None:
-    data = b"OggS" + bytes(40) + id3(title_frame()) + bytes(40)
+@pytest.mark.parametrize("header", list(NOT_A_TAG.values()), ids=list(NOT_A_TAG))
+@pytest.mark.parametrize("start", [b"\xff\xfb", b"\xff\xf1"], ids=["mp3", "aac"])
+def test_a_chance_tag_in_a_stream_cuts_nothing(start: bytes, header: bytes) -> None:
+    data = start + bytes(40) + header + bytes(40) + start + bytes(40)
     got, _ = voice_check.prepare(data)
-    assert len(got) == len(data) and b"ID3" not in got
+    assert got == data.replace(b"ID3", bytes(3))
+
+
+@pytest.mark.parametrize(
+    "after", [b"", b"\xff\xfb" + bytes(9), b"TAG" + bytes(125)], ids=["end", "frame", "old-tag"]
+)
+def test_a_tag_that_ends_where_it_says_is_cut_out(after: bytes) -> None:
+    sound = b"\xff\xfb" + bytes(40)
+    assert voice_check.prepare(sound + id3(title_frame()) + after)[0] == sound + after
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"OggS" + bytes(40) + id3(title_frame()) + bytes(40),
+        FLAC + id3(title_frame()),
+        movie(*tables(10)) + box(b"mdat", id3(title_frame())),
+        b"#!AMR\n" + id3(title_frame()),
+    ],
+    ids=["ogg", "flac", "mp4", "amr"],
+)
+def test_where_ffmpeg_reads_no_tags_the_bytes_stay(data: bytes) -> None:
+    """These readers look for ID3 only at the very start; a wipe would damage the sound."""
+    assert voice_check.prepare(data)[0] == data
 
 
 # --- MP4 ---------------------------------------------------------------------------------------
@@ -158,6 +204,42 @@ def test_a_movie_that_lies_is_refused(data: bytes) -> None:
     refused(data)
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        movie_with_overlapped_tables(10_000_000),
+        video_movie(3_000_000),
+        movie_with_tables_in_a_tag(10),
+        movie(*tables(10), extra=box(b"iacb", bytes(16))),
+        two_tracks(chunked(1, 13_000, 13_000), chunked(1, 3_000_000, 300)),
+    ],
+    ids=[
+        "overlapped-names",
+        "video-by-chunks",
+        "tables-in-a-tag",
+        "iamf",
+        "second-track-lies",
+    ],
+)
+def test_the_second_review_movies_are_refused(data: bytes) -> None:
+    refused(data)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [movie_with_many_runs(200_000), movie_with_many_tag_values(200_000)],
+    ids=["many-runs", "many-tag-values"],
+)
+def test_many_small_entries_that_tell_no_lie_pass(data: bytes) -> None:
+    """Their cost to the checker is measured in `test_voice_hostile.py`."""
+    assert voice_check.prepare(data)[1] == "mp4"
+
+
+def test_each_track_is_counted_with_its_own_chunks() -> None:
+    data = two_tracks(chunked(1, 13_000, 13_000), chunked(300, 1, 300))
+    assert voice_check.prepare(data)[1] == "mp4"
+
+
 def test_words_in_the_tags_and_bytes_in_the_sound_are_not_tables() -> None:
     words = b"the keys, a trun, my stco and the elst"
     ilst = box(b"ilst", box(b"\xa9nam", full(b"data", words, 1)))
@@ -191,6 +273,11 @@ def test_a_wav_file_with_honest_cues_and_an_id3_chunk_passes() -> None:
     data = wav((b"fmt ", bytes(16)), (b"cue ", cue), (b"id3 ", id3(title_frame())))
     got, demuxer = voice_check.prepare(data)
     assert demuxer == "wav" and b"ID3" not in got and len(got) == len(data)
+
+
+def test_in_a_wav_file_only_the_tag_chunk_is_wiped() -> None:
+    data = wav((b"fmt ", bytes(16)), (b"data", id3(title_frame())))
+    assert voice_check.prepare(data)[0] == data
 
 
 def test_what_is_not_sound_is_refused() -> None:
