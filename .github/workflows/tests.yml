@@ -54,7 +54,7 @@ jobs:
         if: ${{ !cancelled() }}
 
   # A user installs the newest allowed `mcp`, not the locked one. The server overrides one of
-  # its internal methods, so a new release must show here first.
+  # its internal methods, so each change is tested with it too.
   newest-mcp:
     name: newest mcp package
     runs-on: ubuntu-latest

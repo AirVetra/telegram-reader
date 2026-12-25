@@ -160,7 +160,7 @@ def _plain_form(text: str) -> str:
             plain.append("-")
         else:
             plain.append(_PLAIN.get(ch, ch))
-    return "".join(plain)
+    return re.sub(" +", " ", "".join(plain))  # the answer shows a run of spaces as one
 
 
 def contact_name(text: str) -> str | None:

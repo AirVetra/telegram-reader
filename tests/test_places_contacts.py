@@ -304,6 +304,13 @@ async def test_a_venue_with_a_clear_private_value_says_only_location(secret: str
     assert await body(venue(secret, "1 Test Street")) == "  [location]"
 
 
+@pytest.mark.parametrize("gap", [" " * 30, "\n" * 30, "\u3000 \u200b" * 15], ids=ascii)
+async def test_spaces_between_two_coordinates_do_not_hide_them(gap: str) -> None:
+    """The answer shows a run of spaces as one, so the check must see it the same way."""
+    assert await body(venue(f"55.755800{gap}", "37.617300")) == "  [location]"
+    assert await body(venue(f"Pin 55.755800{gap}37.617300", "")) == "  [location]"
+
+
 @pytest.mark.parametrize("text", ORDINARY, ids=ascii)
 async def test_an_ordinary_address_stays(text: str) -> None:
     shown = " ".join(text.split())  # as `display_name` leaves it
