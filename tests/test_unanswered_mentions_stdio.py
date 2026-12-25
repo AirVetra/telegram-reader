@@ -24,6 +24,10 @@ CALLS = (
     ("unanswered_mentions", {"limit": 1}),
     ("unanswered_mentions", {"since_hours": 1}),
     ("unanswered_mentions", {"limit": 0}),
+    ("unanswered_mentions", {"continue_from": "nonsense"}),
+    ("unanswered_mentions", {"continue_from": "1.1.0.9999999999", "chat": -4201}),
+    # After every group: an empty last part (spec 053).
+    ("unanswered_mentions", {"continue_from": "1.1.0.9999999999"}),
 )
 
 
@@ -103,7 +107,7 @@ def _run(tmp_path: Path) -> tuple[list[str], list[str], str]:
 
 
 def test_unanswered_mentions_over_stdio(tmp_path: Path) -> None:
-    (full, one_group, one, recent, refused), log, seen = _run(tmp_path)
+    (full, one_group, one, recent, refused, bad, both, last), log, seen = _run(tmp_path)
     time_ = r"\d{4}-\d\d-\d\d \d\d:\d\d"
 
     lines = full.splitlines()
@@ -128,6 +132,10 @@ def test_unanswered_mentions_over_stdio(tmp_path: Path) -> None:
 
     assert recent == "No unanswered mentions with these limits."
     assert refused == "Ask for between 1 and 50 mentions."
+    assert bad == "continue_from is not valid; ask again without it."
+    assert both == "Use either chat or continue_from."
+    assert last.splitlines()[0] == "No unanswered mentions in the remaining groups."
+    assert last.splitlines()[1].startswith("Went on from continue_from: only the groups after")
 
     everything = "\n".join((full, one_group, one))
     for hidden in (
@@ -147,6 +155,9 @@ def test_unanswered_mentions_over_stdio(tmp_path: Path) -> None:
         ["unanswered_mentions", "-", "1", "ok"],
         ["unanswered_mentions", "-", "0", "ok"],
         ["unanswered_mentions", "-", "0", "refused"],
+        ["unanswered_mentions", "-", "0", "refused"],
+        ["unanswered_mentions", "-", "0", "refused"],
+        ["unanswered_mentions", "-", "0", "ok"],
     ]
     assert "'mark_read'" not in seen and "'send_message'" not in seen
     assert seen.endswith("'write_requests': []}")

@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
-from tg_reader import errors, readable, voice
+from tg_reader import errors, pictures, readable, voice
 from tg_reader import tags as tag_rules
 from tg_reader.analytics import Counts
 from tg_reader.attachments import count_words, count_words_for, size_words, type_word
@@ -36,6 +36,8 @@ from tg_reader.service import (
     OptionVoters,
     PeopleResult,
     PeriodResult,
+    PictureItem,
+    PictureResult,
     PollVotersResult,
     PostShown,
     ReadResult,
@@ -1481,6 +1483,65 @@ def _assemble_blocks(
     if count < len(blocks):
         parts.extend(("", errors.not_shown_full(numbers[count:])))
     return Answer("\n".join(parts), sum(counted[:count]))
+
+
+@dataclass(frozen=True)
+class PictureAnswer:
+    """The `view_picture` answer: text parts, each followed by its picture (the last part may
+    have none). `shown` counts the pictures (spec 020: the call log)."""
+
+    parts: tuple[tuple[str, pictures.Cleaned | None], ...]
+    shown: int
+
+
+def _picture_block(item: PictureItem) -> str:
+    head, link = message_block(item.message).rsplit("\n", 1)
+    lines = [head]
+    if item.picture is not None:
+        kind = "JPEG" if item.picture.mime == "image/jpeg" else "PNG"
+        lines.append(f"{INDENT}Picture: {kind}, {item.picture.width}×{item.picture.height}")
+        if item.reduced == "file":
+            lines.append(INDENT + errors.PICTURE_SMALLER_COPY)
+        elif item.reduced == "shared":
+            lines.append(INDENT + errors.PICTURE_SHARED_COPY)
+    else:
+        lines.append(f"{INDENT}{item.notice}")
+    lines.append(link)
+    return "\n".join(lines)
+
+
+def picture_answer(result: PictureResult) -> PictureAnswer:
+    """Header, the warning about text in pictures and the blocks newest first, the picture of a
+    block right after its text; then the missing numbers. With no block, only the missing lines
+    and no header. The text stays under 40,000 characters: the oldest blocks are left out."""
+    missing = "\n".join(errors.no_message_in_chat(number) for number in result.missing)
+    numbers = [item.message.id for item in result.items]
+    blocks = [_picture_block(item) for item in result.items]
+    opening = f"{header()}\n{errors.PICTURE_TEXT_WARNING}"
+    count = len(blocks)
+    while count > 1:
+        total = len(opening) + sum(2 + len(b) for b in blocks[:count]) + 2 + len(missing)
+        if count < len(blocks):
+            total += 2 + len(errors.not_shown_full(numbers[count:]))
+        if total < MAX_ANSWER:
+            break
+        count -= 1
+    parts: list[tuple[str, pictures.Cleaned | None]] = []
+    text = opening if count else ""
+    for item, block in zip(result.items[:count], blocks[:count], strict=True):
+        text = f"{text}\n\n{block}" if text else block
+        if item.picture is not None:
+            parts.append((text, item.picture))
+            text = ""
+    closing = [missing] if missing else []
+    if count < len(blocks):
+        closing.append(errors.not_shown_full(numbers[count:]))
+    for line in closing:
+        text = f"{text}\n\n{line}" if text else line
+    if text:
+        parts.append((text, None))
+    shown = sum(1 for _, picture in parts if picture is not None)
+    return PictureAnswer(tuple(parts), shown)
 
 
 def _voice_block(item: VoiceItem) -> str:

@@ -138,7 +138,7 @@ async def test_all_answered_is_a_definite_answer(tmp_path: Path) -> None:
 async def test_a_group_whose_check_fails_is_only_in_the_not_checked_line(tmp_path: Path) -> None:
     answer, _ = await _ask(tmp_path, _hits(450), error=TgError("SomethingWrong"))
 
-    assert answer == f"{errors.NO_MENTIONS_CHECKED}\n{errors.not_checked_groups(1)}"
+    assert answer == f"{errors.NO_MENTIONS_CHECKED}\n{errors.could_not_check(1)}"
 
 
 @pytest.mark.parametrize("count", [99, 300, 450])

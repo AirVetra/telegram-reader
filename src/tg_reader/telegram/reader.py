@@ -85,6 +85,8 @@ from tg_reader.telegram.models import (
     NotifyDefaults,
     OutboxRead,
     Person,
+    PictureFacts,
+    PictureSize,
     PinnedPage,
     PollFacts,
     PollInfo,
@@ -301,10 +303,18 @@ class TelegramPort(Protocol):
         ...
 
     async def fetch_file(self, chat: Readable, *, message: int, max_bytes: int) -> bytes | None:
-        """The file of a message that `attachment_facts` just found, or `None` as soon as it
-        turns out to be larger than `max_bytes`. Held in memory only; never marks anything as
-        read; raises `SessionEnded` if the sign-in was ended.
+        """The file of a message that `attachment_facts` or a page of files just held, or
+        `None` as soon as it turns out to be larger than `max_bytes`. Held in memory only; never
+        marks anything as read; raises `SessionEnded` if the sign-in was ended.
         """
+        ...
+
+    async def fetch_picture(
+        self, chat: Readable, *, message: int, size: str, max_bytes: int
+    ) -> bytes | None:
+        """One size Telegram offers of the picture of a message that `attachment_facts` just
+        found (spec 050), or `None` when it is larger than `max_bytes`. Held in memory only;
+        never marks anything as read."""
         ...
 
     async def search_messages(
@@ -1244,27 +1254,50 @@ class TelethonReader:
         return None
 
     async def fetch_file(self, chat: Readable, *, message: int, max_bytes: int) -> bytes | None:
+        msg = self._loaded(chat, message)
+        # An explicit chunk count: without it Telethon stops at the size Telegram states, and
+        # a file larger than stated could never be noticed. One chunk more than the cap needs.
+        chunks = -(-max_bytes // _FILE_CHUNK_BYTES) + 1
+        async with _translating():
+            stream = self._client.iter_download(msg, limit=chunks, request_size=_FILE_CHUNK_BYTES)
+            return await _collect(stream, max_bytes)
+
+    async def fetch_picture(
+        self, chat: Readable, *, message: int, size: str, max_bytes: int
+    ) -> bytes | None:
+        msg = self._loaded(chat, message)
+        # The same request as `fetch_file` (upload.getFile), for one size of the picture.
+        if msg.photo:
+            media = msg.photo
+            location = types.InputPhotoFileLocation(
+                id=media.id,
+                access_hash=media.access_hash,
+                file_reference=media.file_reference,
+                thumb_size=size,
+            )
+        else:
+            media = msg.document
+            location = types.InputDocumentFileLocation(
+                id=media.id,
+                access_hash=media.access_hash,
+                file_reference=media.file_reference,
+                thumb_size=size,
+            )
+        chunks = -(-max_bytes // _FILE_CHUNK_BYTES) + 1
+        async with _translating():
+            stream = self._client.iter_download(
+                location, dc_id=media.dc_id, limit=chunks, request_size=_FILE_CHUNK_BYTES
+            )
+            return await _collect(stream, max_bytes)
+
+    def _loaded(self, chat: Readable, message: int) -> Any:
+        """The message `attachment_facts` found in this chat."""
         if chat.chat.chat_id not in self._peers:
             raise TgError("ChatNotFound")
         msg = self._found.get((chat.chat.chat_id, message))
         if msg is None:
             raise TgError("MessageNotLoaded")
-        # An explicit chunk count: without it Telethon stops at the size Telegram states, and
-        # a file larger than stated could never be noticed. One chunk more than the cap needs.
-        chunks = -(-max_bytes // _FILE_CHUNK_BYTES) + 1
-        data = bytearray()  # not `join`: the read-only test forbids that word
-        async with _translating():
-            stream = self._client.iter_download(msg, limit=chunks, request_size=_FILE_CHUNK_BYTES)
-            try:
-                async for chunk in stream:
-                    if len(data) + len(chunk) > max_bytes:
-                        return None
-                    data.extend(chunk)
-            except errors.UnauthorizedError as exc:
-                raise SessionEnded("SessionEnded") from exc
-            finally:
-                await stream.close()
-        return bytes(data)
+        return msg
 
     async def search_messages(
         self,
@@ -1672,6 +1705,7 @@ class TelethonReader:
         }
         messages = list(getattr(response, "messages", ()))
         kept: list[MessageInfo] = []
+        facts: list[AttachmentFacts] = []
         oldest: datetime.datetime | None = None
         for msg in messages:
             if isinstance(msg, types.MessageEmpty):
@@ -1683,8 +1717,13 @@ class TelethonReader:
             info = _message_info(msg, chat.chat)
             if chat.allows(info):  # never an excluded topic
                 kept.append(info)
+                if content is Content.FILES:  # spec 052: no request, and `fetch_file` can follow
+                    facts.append(
+                        dataclasses.replace(_attachment_facts(msg, chat.chat), message=info)
+                    )
+                    self._found[(chat.chat.chat_id, info.id)] = msg
         following = int(messages[-1].id) if len(messages) >= _CONTENT_PAGE else None
-        return ContentPage(tuple(kept), following, oldest)
+        return ContentPage(tuple(kept), following, oldest, tuple(facts))
 
     async def pinned_page(self, chat: Readable, *, offset_id: int) -> PinnedPage:
         peer = self._peers.get(chat.chat.chat_id)
@@ -2462,6 +2501,63 @@ def _is_protected(entity: Any) -> bool:
     return isinstance(entity, types.Chat | types.Channel) and entity.noforwards is True
 
 
+async def _collect(stream: Any, max_bytes: int) -> bytes | None:
+    """The bytes of a download, or `None` as soon as they pass `max_bytes`."""
+    data = bytearray()  # not `join`: the read-only test forbids that word
+    try:
+        async for chunk in stream:
+            if len(data) + len(chunk) > max_bytes:
+                return None
+            data.extend(chunk)
+    except errors.UnauthorizedError as exc:
+        raise SessionEnded("SessionEnded") from exc
+    finally:
+        await stream.close()
+    return bytes(data)
+
+
+_PICTURE_MIMES = ("image/jpeg", "image/png")
+_PICTURE_NAMES = (".jpg", ".jpeg", ".png")
+
+
+def _picture_facts(msg: Any, kind: "_MediaKind") -> PictureFacts | None:
+    """The picture a message holds (spec 050), from what Telegram states. The bytes of a file
+    decide its real type later."""
+    if kind is _MediaKind.PHOTO:
+        return PictureFacts("photo", _picture_sizes(msg.photo.sizes))
+    if kind in (_MediaKind.STICKER, _MediaKind.GIF, _MediaKind.VIDEO, _MediaKind.VIDEO_MESSAGE):
+        return PictureFacts("other")
+    if kind is _MediaKind.NONE and isinstance(msg.media, types.MessageMediaWebPage):
+        page = msg.media.webpage
+        if getattr(page, "photo", None) is not None:
+            return PictureFacts("preview")
+    if kind is not _MediaKind.FILE:
+        return None
+    mime = (msg.document.mime_type or "").lower()
+    name = ((msg.file.name if msg.file else None) or "").lower()
+    unnamed_type = mime in ("", "application/octet-stream")
+    if mime in _PICTURE_MIMES or (unnamed_type and name.endswith(_PICTURE_NAMES)):
+        return PictureFacts("file", _picture_sizes(msg.document.thumbs))
+    return PictureFacts("other") if mime.startswith("image/") else None
+
+
+def _picture_sizes(sizes: Any) -> tuple[PictureSize, ...]:
+    """The sizes that can be downloaded and shown; the tiny inline previews are left out."""
+    found: list[PictureSize] = []
+    for one in sizes or ():
+        match one:
+            case types.PhotoSize():
+                length = one.size
+            case types.PhotoSizeProgressive():
+                length = max(one.sizes, default=0)
+            case types.PhotoCachedSize():
+                length = len(one.bytes)
+            case _:
+                continue
+        found.append(PictureSize(one.type, one.w, one.h, length))
+    return tuple(found)
+
+
 def _attachment_facts(msg: Any, chat: ChatInfo) -> AttachmentFacts:
     # The kind, not the label text: since spec 025 the labels carry a length and a size.
     kind = _media_kind(msg)
@@ -2481,6 +2577,7 @@ def _attachment_facts(msg: Any, chat: ChatInfo) -> AttachmentFacts:
         speech=speech,
         duration=_number_or_none(_file_part(msg, "duration")) if speech else None,
         speech_size=_count_or_none(_file_part(msg, "size")) if speech else None,
+        picture=_picture_facts(msg, kind),
     )
 
 

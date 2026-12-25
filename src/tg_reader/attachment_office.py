@@ -39,10 +39,11 @@ _SPACES = str.maketrans(dict.fromkeys(LINE_BREAKS + "\t", " "))
 class _Text:
     """The text as it grows: its whole length, and the part from `start` (one window)."""
 
-    def __init__(self, start: int) -> None:
+    def __init__(self, start: int, window: int = WINDOW) -> None:
         self._first = start - 1
-        self._end = self._first + WINDOW
+        self._end = self._first + window
         self._kept: list[str] = []
+        self._marks: list[tuple[int, int]] = []  # the reader's own words, within the window
         self.total = 0
         self.has_content = False  # a cell value or slide text, not only sheet and slide lines
 
@@ -56,6 +57,16 @@ class _Text:
         if high > low and (part := piece[low:high]):
             self._kept.append(part)
 
+    def own(self, piece: str) -> None:
+        """A piece that the reader wrote, not the file."""
+        start = max(self.total - self._first, 0)
+        end = min(self.total + len(piece), self._end) - self._first
+        if end > start:
+            if self._marks and self._marks[-1][1] == start:
+                start = self._marks.pop()[0]
+            self._marks.append((start, end))
+        self.add(piece)
+
     def new_line(self) -> None:
         if self.total:
             self.add("\n")
@@ -67,7 +78,7 @@ class _Text:
     def result(self, count: int) -> Extracted:
         if not self.has_content:
             raise NoText
-        return Extracted("".join(self._kept), count, self.total)
+        return Extracted("".join(self._kept), count, self.total, tuple(self._marks))
 
 
 def _flat(value: str) -> str:
@@ -294,6 +305,10 @@ def _column_letters(number: int) -> str:
     return letters
 
 
+class _Own(str):
+    """A cell value that the reader wrote in place of the file's."""
+
+
 class _Workbook:
     def __init__(self, package: OfficePackage, text: _Text) -> None:
         self.package = package
@@ -321,11 +336,13 @@ class _Workbook:
 
     def read(self) -> Extracted:
         for name, state, rid in self.sheets:
-            title = f"[sheet: {_flat(name)}]"
+            self.text.new_line()
+            self.text.own("[sheet: ")
+            self.text.add(_flat(name))  # the name of the sheet is the file's
+            self.text.own("]")
             if state in ("hidden", "veryHidden"):
-                self.text.line(f"{title} (hidden)")
+                self.text.own(" (hidden)")
                 continue
-            self.text.line(title)
             type_, member = self.rels[rid]
             if type_ == "worksheet":  # a chart or dialog sheet has no cells
                 self._sheet(member)
@@ -351,12 +368,13 @@ class _Workbook:
             if not value:
                 continue
             if shown_row:
-                self.text.add(" | ")
+                self.text.own(" | ")
             else:
-                self.text.line(f"Row {row_number}: ")
+                self.text.new_line()
+                self.text.own(f"Row {row_number}: ")
                 shown_row = True
-            self.text.add(f"{_column_letters(column)}=")
-            self.text.add(value)
+            self.text.own(f"{_column_letters(column)}=")
+            (self.text.own if isinstance(value, _Own) else self.text.add)(value)
             self.text.has_content = self.text.has_content or not value.isspace()
 
     def _value(self, cell: _Element, address: str, masters: dict[str, str]) -> str:
@@ -392,7 +410,7 @@ class _Workbook:
         if formula.get("t") != "shared":
             return ""
         master = masters.get(formula.get("si", ""))
-        return f"=(shared formula of {master})" if master else "=(shared formula)"
+        return _Own(f"=(shared formula of {master})" if master else "=(shared formula)")
 
 
 # --- PPTX -------------------------------------------------------------------------------------
@@ -425,9 +443,10 @@ def _placeholder(shape: _Element) -> str | None:
     return None if found is None else found.get("type", "")
 
 
-def _table_lines(frame: _Element) -> tuple[list[str], bool]:
-    """The "Row n:" lines of the tables in a frame, and whether any cell holds text."""
-    lines: list[str] = []
+def _table_lines(frame: _Element) -> tuple[list[tuple[str, str]], bool]:
+    """The "Row n:" lines of the tables in a frame, each as the reader's part and the file's,
+    and whether any cell holds text."""
+    lines: list[tuple[str, str]] = []
     has_text = False
     for table in frame.iter(f"{_A}tbl"):
         for number, table_row in enumerate(table.findall(f"{_A}tr"), start=1):
@@ -438,7 +457,7 @@ def _table_lines(frame: _Element) -> tuple[list[str], bool]:
                 paragraphs = [_paragraph(p) for p in cell.iter(f"{_A}p")]
                 cells.append(_escaped(" ".join(p for p in paragraphs if p)))
             has_text = has_text or any(cells)
-            lines.append(f"Row {number}: " + " | ".join(cells))
+            lines.append((f"Row {number}: ", " | ".join(cells)))
     return lines, has_text
 
 
@@ -483,8 +502,8 @@ def _shapes(package: OfficePackage, member: str, root: str) -> Iterator[_Element
 
 def _read_slide(package: OfficePackage, member: str, text: _Text, number: int) -> None:
     """The lines of one visible slide, its "[slide n]" line first."""
-    title: list[str] = []
-    body: list[str] = []
+    title: list[tuple[str, str]] = []  # the reader's part of a line, then the file's
+    body: list[tuple[str, str]] = []
     for shape in _shapes(package, member, "sld"):
         if shape.tag == _FRAME:
             lines, has_text = _table_lines(shape)
@@ -492,10 +511,13 @@ def _read_slide(package: OfficePackage, member: str, text: _Text, number: int) -
             text.has_content = text.has_content or has_text
             continue
         paragraphs = _paragraphs(shape)
-        (title if _placeholder(shape) in ("title", "ctrTitle") else body).extend(paragraphs)
+        into = title if _placeholder(shape) in ("title", "ctrTitle") else body
+        into.extend(("", paragraph) for paragraph in paragraphs)
         text.has_content = text.has_content or any(p.strip() for p in paragraphs)
-    for line in (f"[slide {number}]", *title, *body):
-        text.line(line)
+    for own, line in ((f"[slide {number}]", ""), *title, *body):
+        text.new_line()
+        text.own(own)
+        text.add(line)
 
 
 def _read_notes(package: OfficePackage, member: str, text: _Text) -> None:
@@ -506,7 +528,9 @@ def _read_notes(package: OfficePackage, member: str, text: _Text) -> None:
         for line in _paragraphs(shape)
     ]
     for number, line in enumerate(lines):
-        text.line(f"Notes: {line}" if number == 0 else line)
+        text.new_line()
+        text.own("Notes: " if number == 0 else "")
+        text.add(line)
         text.has_content = text.has_content or bool(line.strip())
 
 
@@ -527,7 +551,8 @@ def _presentation(package: OfficePackage, text: _Text) -> Extracted:
         try:
             _read_slide(package, member, text, number)
         except _Hidden:
-            text.line(f"[slide {number}] (hidden)")
+            text.new_line()
+            text.own(f"[slide {number}] (hidden)")
             continue
         folder, _, base = member.rpartition("/")
         if package.has(posixpath.join(folder, "_rels", f"{base}.rels")):
@@ -540,10 +565,10 @@ def _presentation(package: OfficePackage, text: _Text) -> Extracted:
 # --- the entry --------------------------------------------------------------------------------
 
 
-def read_office(kind: Kind, data: bytes, start: int = 1) -> Extracted:
-    """The window from `start` of the text of an XLSX or PPTX, with the number of sheets or
-    slides and the length of the whole text."""
-    text = _Text(start)
+def read_office(kind: Kind, data: bytes, start: int = 1, window: int = WINDOW) -> Extracted:
+    """The window from `start` of the text of an XLSX or PPTX, at most `window` characters,
+    with the number of sheets or slides and the length of the whole text."""
+    text = _Text(start, window)
     try:
         package = OfficePackage(data)
         if kind == "xlsx":

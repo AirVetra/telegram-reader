@@ -90,7 +90,10 @@ def signed_in() -> None:
 # the old name was `test_tools_are_exactly_the_twenty_three_and_read_only`.
 # Changed on purpose by spec 046: two more tools; `voice_model_download` is the one tool that is
 # not read only (it writes the model files and changes nothing in Telegram).
-async def test_tools_are_exactly_the_twenty_seven_and_read_only_but_the_download() -> None:
+# Changed on purpose by specs 050 and 052: twenty-nine tools, `view_picture` and
+# `search_in_files` added. Old name:
+# `test_tools_are_exactly_the_twenty_seven_and_read_only_but_the_download`.
+async def test_tools_are_exactly_the_twenty_nine_and_read_only_but_the_download() -> None:
     server = make(FakeTelegram())
     tools = await server.list_tools()
     assert {t.name for t in tools} == {
@@ -100,6 +103,7 @@ async def test_tools_are_exactly_the_twenty_seven_and_read_only_but_the_download
         "read_replies",
         "search_chat",
         "search_all_chats",
+        "search_in_files",  # changed on purpose by spec 052
         "search_public_posts",
         "unread_chats",
         "unanswered_chats",
@@ -110,6 +114,7 @@ async def test_tools_are_exactly_the_twenty_seven_and_read_only_but_the_download
         "folder_chats",
         "folder_digest",
         "attachment_text",
+        "view_picture",  # changed on purpose by spec 050
         "voice_text",  # changed on purpose by spec 044
         "voice_model_download",
         "voice_model_status",
@@ -594,7 +599,7 @@ async def test_status_lists_found_with_line_counts(
     assert lines[1] == "Exclusion list: found (3 lines)"
     assert lines[2] == "Opened list: found (0 lines)"
     assert lines[3] == "Lists folder set: no"
-    assert lines[4] == "Server version: 1.9.1"
+    assert lines[4] == "Server version: 1.10.0"
 
 
 async def test_status_missing_lists(

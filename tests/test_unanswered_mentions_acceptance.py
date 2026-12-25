@@ -217,7 +217,7 @@ async def test_owner_service_events_after_a_real_answer_make_the_group_not_check
     for i in range(20):
         world.post(FAMILY, owner_message(22 + i, ago(hours=3, minutes=59 - i), service=True))
     assert await answer(world) == (
-        "No unanswered mentions in the checked groups.\nNot checked: 1 group."
+        "No unanswered mentions in the checked groups.\nCould not check: 1 group."
     )
 
 
@@ -231,7 +231,7 @@ async def test_owner_service_events_in_a_topic_make_it_not_checked() -> None:
             WORK, owner_message(32 + i, ago(hours=3, minutes=60 - i), service=True, topic_id=2)
         )
     assert await answer(world) == (
-        "No unanswered mentions in the checked groups.\nNot checked: 1 group."
+        "No unanswered mentions in the checked groups.\nCould not check: 1 group."
     )
 
 
@@ -254,7 +254,7 @@ async def test_an_unchecked_topic_does_not_hide_the_other_topics_mentions() -> N
     text = await answer(world)
     assert "topic Hiring  message 40  mention  from Clara Test" in text
     assert "message 30" not in text
-    assert text.endswith("Not checked: 1 group.")
+    assert text.endswith("Could not check: 1 group.")
 
 
 async def test_a_reply_that_names_the_owner_is_a_mention() -> None:
@@ -527,12 +527,14 @@ def groups_world(count: int) -> World:
 async def test_thirty_two_groups_check_thirty() -> None:
     got = lines(await answer(groups_world(32), limit=50))
     assert len(got) == 31
-    assert got[-1] == "Not checked: 2 groups."
+    assert got[-1].startswith("Not checked yet: 2 groups.")
     assert "Group 31  " in got[-2]
 
 
 async def test_thirty_one_groups_say_one_group() -> None:
-    assert lines(await answer(groups_world(31), limit=50))[-1] == "Not checked: 1 group."
+    assert lines(await answer(groups_world(31), limit=50))[-1].startswith(
+        "Not checked yet: 1 group."
+    )
 
 
 async def test_an_unchecked_group_without_mentions_still_counts() -> None:
@@ -541,7 +543,9 @@ async def test_an_unchecked_group_without_mentions_still_counts() -> None:
     world.fake.mentions_hits.clear()  # no group holds a mention
     world.fake.messages.clear()
     text = await answer(world, limit=50)
-    assert text == "No unanswered mentions in the checked groups.\nNot checked: 1 group."
+    assert text.startswith(
+        "No unanswered mentions in the checked groups.\nNot checked yet: 1 group."
+    )
 
 
 async def test_groups_with_unread_mentions_are_checked_first() -> None:
@@ -635,7 +639,7 @@ async def test_the_15_second_budget_leaves_groups_unchecked() -> None:
     result = await server.call_tool("unanswered_mentions", {})
     assert isinstance(result, CallToolResult)
     got = lines(text_of(result))
-    assert got[-1] == "Not checked: 3 groups."
+    assert got[-1].startswith("Not checked yet: 3 groups.")
     assert len(got) == 6
     assert 15 <= clock[0] <= 20
 
@@ -660,7 +664,9 @@ async def test_all_checked_groups_answered_and_four_not_checked() -> None:
     for i in range(34):
         world.post(group(-1000 - i, f"Group {i}"), owner_message(60, ago(minutes=1)))
     text = await answer(world, limit=50)
-    assert text == ("No unanswered mentions in the checked groups.\nNot checked: 4 groups.")
+    assert text.startswith(
+        "No unanswered mentions in the checked groups.\nNot checked yet: 4 groups."
+    )
 
 
 async def test_a_group_telegram_refuses_counts_as_not_checked() -> None:
@@ -668,7 +674,7 @@ async def test_a_group_telegram_refuses_counts_as_not_checked() -> None:
     world.mention(FAMILY, mention(20, ago(hours=1), ANNA))
     world.fake.errors["search_messages"] = TgError("ChannelPrivate")
     text = await answer(world)
-    assert text == ("No unanswered mentions in the checked groups.\nNot checked: 1 group.")
+    assert text == ("No unanswered mentions in the checked groups.\nCould not check: 1 group.")
 
 
 async def test_a_mention_search_refusal_counts_the_group_not_checked() -> None:
@@ -676,7 +682,7 @@ async def test_a_mention_search_refusal_counts_the_group_not_checked() -> None:
     world.mention(FAMILY, mention(20, ago(hours=1), ANNA))
     world.fake.errors["mentions_page"] = TgError("ChannelPrivate")
     text = await answer(world)
-    assert text == ("No unanswered mentions in the checked groups.\nNot checked: 1 group.")
+    assert text == ("No unanswered mentions in the checked groups.\nCould not check: 1 group.")
 
 
 # --- 2.7 --------------------------------------------------------------------------------------

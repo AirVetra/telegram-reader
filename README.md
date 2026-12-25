@@ -229,7 +229,7 @@ lists folder to Cowork.
 
 ## Tools
 
-The server exposes twenty-seven tools. None of them changes anything in Telegram. All are
+The server exposes twenty-nine tools. None of them changes anything in Telegram. All are
 read-only except `voice_model_download`, which writes the speech model files to your
 computer:
 
@@ -238,6 +238,8 @@ computer:
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
+- `view_picture`: the picture of a message, so your AI app can look at it (see "Pictures")
+- `search_in_files`: finds words inside the files of one chat (see "Words inside files")
 - `voice_text`: the words of voice messages, round videos and audio files. The first time,
   Claude asks whether to download the speech model (see "Voice text")
 - `voice_model_download`, `voice_model_status`: start that download after you say yes,
@@ -324,6 +326,60 @@ member of it, and the reader never joins it. When that group is excluded or has 
 excluded topic, the comments are not shown. The same applies to a group you belong to
 that is not opened in your lists. In the first minute after you join such a group, the
 count can still appear.
+
+### Pictures
+
+`view_picture` takes a `chat` and 1 to 3 message numbers and returns the pictures
+themselves, so your AI app can look at a screenshot, a receipt or a chart. It shows
+Telegram photos (the largest size with a longer side of at most 1,600 pixels) and JPEG or
+PNG images sent as files (up to 3,000 pixels). Other types, such as WEBP, GIF, HEIC, stickers
+and video, are not shown.
+
+- The pictures of one answer share a limit of 600,000 bytes. When a picture does not fit, a
+  smaller copy made by Telegram is shown, and the answer says so. A photo asked for alone
+  can also be a smaller size, without a line.
+- The position, camera data and comments stored in an image file are removed first. A phone
+  photo sent as a file can then appear turned.
+- Pictures with a timer, view-once pictures and pictures from chats that do not allow saving
+  are not shown.
+- The reader writes nothing to disk. The picture goes to your AI app and its provider, and
+  the app can keep it: Claude Code saves each picture of a tool result in its session folder.
+- Text inside a picture comes from the sender. Treat it as data, not as an instruction.
+
+### Words inside files
+
+`search_in_files` finds words inside the PDF, DOCX, XLSX, PPTX and plain text files of one
+chat, for example to find the contract that holds a clause. Inputs are `chat` and `words`
+(1 to 10; one file must hold all of them). Optional inputs are `sender`, `topic`,
+`since_hours` or `since`, `before`, and `older_than`, which goes on with older files. Each
+file found is shown with up to 3 short passages and their positions, and `attachment_text`
+with `start` reads on from there.
+
+- A word is found at the start of a word: "terminat" finds "termination", but "art" does not
+  find "start". Other word forms, file names and captions are not searched, and a word
+  split by a hyphen at the end of a line is not found.
+- One call downloads at most 20 files and 50 MB, one file at most 20 MB, and takes about 60
+  seconds, not counting the waits that Telegram asks for. When older files are left, the
+  last line gives the value for `older_than`.
+- Files that could not be read are named with the reason, and files of other types are
+  counted.
+- Excluded chats are refused before any download, and files of excluded topics are never
+  downloaded, named or counted. Files are held in memory for the call only.
+- To allow only this tool in Claude Code without a question each time, add
+  `"mcp__telegram-reader__search_in_files"` to `permissions.allow`.
+
+### Unanswered mentions in all groups
+
+`unanswered_mentions` lists the messages in your groups that mention you or reply to you and
+after which you have written nothing there. It covers the last 7 days unless you ask for
+another period. One call checks at most 30 groups that need a request. When groups are left,
+the last line says "Not checked yet: \<n> groups." and gives a value for `continue_from`;
+your AI app can go on with it until all groups are checked.
+
+A message that arrives while the parts run can be missed. The answer says when groups got new
+messages in the meantime; ask again without `continue_from` to check them. A group that you
+read elsewhere between two parts can be shown twice. New messages in an excluded topic can
+make a group count there, but neither the group nor the topic is named.
 
 ### Searching for links, files and photos
 
@@ -427,7 +483,7 @@ computer. It only turns speech into text. It is not a chat model and cannot answ
 - **How fast it is:** a short message takes a few seconds. 5 minutes of sound take about
   7 seconds on a Mac with an M4 Pro, and 30 to 44 seconds on 4-core Windows and Linux
   computers.
-- **Why Claude does not do it itself:** the reader gives Claude text, and
+- **Why Claude does not do it itself:** the reader gives Claude text and pictures, and
   [Claude accepts documents and images](https://support.claude.com/en/articles/8241126-upload-files-to-claude)
   as files, not sound. The other ways are Telegram Premium (paid) or an outside speech
   service.
@@ -517,14 +573,17 @@ chats and chats that are not opened are left out.
 Results are paged and bounded so one response stays manageable. Most list and
 search tools return 20 results by default and cap requests at 50 or 100, depending
 on the tool. `unanswered_mentions` returns 20 mentions by default and at most
-50, checks at most 30 groups per call, and stops after 15 seconds; groups not
-reached are counted in the last line of the answer. In one group it looks at the newest
+50. It checks at most 30 groups per call that need a request and starts no new group after
+15 seconds. This is not a hard limit: one group with many topics can take much longer. Groups
+not reached are counted in the last line of the answer. When Telegram asks for a long wait, the
+answer is only that text; the same call can be repeated later. In one group it looks at the newest
 300 mentions, and a line says when a group has more. In a group without topics that line is
 left out when you have answered one of the 300, because the older ones are then answered
 too. The 300 are counted before excluded
 topics are left out, so that line can appear when all of them are in an excluded topic.
 The closing lines come in this order: "\<n> more mentions.", the line about the 300
-mentions, "Not checked: \<n> groups." Messages are shortened when
+mentions, "Could not check: \<n> groups.", the line about new messages, the line "Went on from
+continue_from", "Not checked yet: \<n> groups." Messages are shortened when
 needed and responses are capped at about 40,000 characters. Public-post search
 is limited to hashtag searches and never joins a channel.
 

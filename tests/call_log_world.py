@@ -36,6 +36,7 @@ ACTIONS = (
     "chat_folders",
     "folder_chats",
     "attachment_text",
+    "view_picture",  # spec 050
     "list_topics",
     "people_counts",
     "read_period",

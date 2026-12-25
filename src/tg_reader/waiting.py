@@ -14,6 +14,7 @@ owner-as-sender searches of specs 012 and 018.
 import datetime
 import functools
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -233,6 +234,7 @@ MAX_MENTION_LIMIT = 50
 MENTION_PAGE = 100  # hits per mention search page
 MAX_MENTION_PAGES_PER_GROUP = 3  # pages one group's mention search may take (decision 2)
 MAX_MENTION_GROUPS = 30  # groups checked per call (functional 2.3, decision 1)
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.UTC)  # no request asks further back
 OWNER_SCAN = 20  # the owner's newest messages looked at per check (decision 3)
 MAX_NAMED_GROUPS = 10  # groups with topics whose topic names are asked (decision 4)
 _GROUP_KINDS = (ChatKind.GROUP, ChatKind.SUPERGROUP)
@@ -263,18 +265,28 @@ class MentionLine:
 
 @dataclass(frozen=True)
 class MentionsResult:
-    """`lines`: at most `limit`. `more`: unanswered mentions beyond them. `not_checked`: open
-    groups that were not checked (beyond the cap, out of time or refused by Telegram;
-    functional 2.3)."""
+    """`lines`: at most `limit`. `more`: unanswered mentions beyond them.
+
+    Spec 053: `not_yet` is the groups after this part that need a request; `next_from` (set
+    when there are any) goes on with them. `failed`: groups that Telegram refused or whose
+    check was cut off. `new_messages`: in a later part, the groups outside its rest that got
+    a message since `since`, the moment the first part started to read the chat list.
+    `went_on_from`: in a later part, the last-message time of the group it went on after."""
 
     lines: tuple[MentionLine, ...]
     more: int
-    not_checked: int
+    not_yet: int
     limited: bool
     defaulted: bool
     defaults: NotifyDefaults
     now: datetime.datetime
     capped: int = 0  # checked groups with more mention results than the page cap (spec 054)
+    failed: int = 0
+    new_messages: int = 0
+    next_from: str | None = None
+    since: datetime.datetime | None = None
+    continued: bool = False  # asked with `continue_from`: it covers only the rest
+    went_on_from: datetime.datetime | None = None
 
 
 def validate_mentions(
@@ -299,32 +311,73 @@ def validate_mentions(
     return MentionQuery(limit, start, min_wait, limited, defaulted)
 
 
+# Spec 053: going on in parts. Nothing is stored; `continue_from` is only a position in the
+# list of open groups, which is filtered by access before the position is applied.
+
+_CURSOR = re.compile(r"([01])\.([0-9]{1,10})\.(-?[0-9]{1,20})\.([0-9]{1,10})")
+
+
+def mention_key(chat: ChatInfo) -> tuple[int, bool, int, int]:
+    """The order of spec 031, functional 2.3: groups with unread mentions first, then by newest
+    last message (whole seconds, none last), then chat number."""
+    unread = chat.unread
+    mentions = unread.mentions if unread is not None else 0
+    last = unread.last_date if unread is not None else None
+    seconds = int(last.timestamp()) if last is not None else 0
+    return (0 if mentions > 0 else 1, not seconds, -seconds, chat.chat_id)
+
+
+@dataclass(frozen=True)
+class MentionCursor:
+    """The sort key of the last group handled (`last` 0: no last message) and `first`, the
+    moment the first part started to read the chat list; its period counts from there."""
+
+    rank: int
+    last: int
+    chat_id: int
+    first: int
+
+    def text(self) -> str:
+        return f"{self.rank}.{self.last}.{self.chat_id}.{self.first}"
+
+    def is_before(self, chat: ChatInfo) -> bool:
+        """Is `chat` strictly after this position, so still to be checked?"""
+        return mention_key(chat) > (self.rank, not self.last, -self.last, self.chat_id)
+
+
+def parse_cursor(text: str) -> MentionCursor | None:
+    """`None` for a value that is not in the form `MentionCursor.text` writes."""
+    found = _CURSOR.fullmatch(text)
+    if found is None:
+        return None
+    rank, last, chat_id, first = (int(part) for part in found.groups())
+    return MentionCursor(rank, last, chat_id, first)
+
+
+def needs_request(chat: ChatInfo, start: datetime.datetime) -> bool:
+    """False when the chat list alone shows that the group holds no unanswered mention since
+    `start`: its last message is older, or it has no topics and the owner wrote last (not a
+    service message). Unknown facts mean the group is searched."""
+    state = chat.unread
+    if state is None:
+        return True
+    if state.last_date is not None and state.last_date < start:
+        return False
+    return chat.forum or state.last_out is not True or state.last_service
+
+
 def _mention_candidates(ctx: Context, chat: ChatInfo | None) -> list[ChatInfo]:
-    """The open groups to check, in the order of functional 2.3: groups where the dialog pass
-    counts unread mentions first (newest last message inside), then every other open group by
-    newest last message; a group given by `chat` is the whole list. Excluded and closed chats
-    are out before anything else."""
+    """The open groups to check, in the order of `mention_key`; a group given by `chat` is the
+    whole list. Excluded and closed chats are out before anything else."""
     if chat is not None:
         return [chat]
-
-    def key(chat: ChatInfo) -> tuple[int, bool, float, int]:
-        unread = chat.unread
-        mentions = unread.mentions if unread is not None else 0
-        last = unread.last_date if unread is not None else None
-        return (
-            0 if mentions > 0 else 1,
-            last is None,
-            -(last.timestamp() if last is not None else 0.0),
-            chat.chat_id,
-        )
-
     return sorted(
         (
             chat
             for chat in ctx.chats
             if chat.kind in _GROUP_KINDS and ctx.access.try_check(chat) is not None
         ),
-        key=key,
+        key=mention_key,
     )
 
 
@@ -341,16 +394,29 @@ async def unanswered_mentions(
     since: str | None = None,
     min_waiting_hours: int | None = None,
     chat: str | int | None = None,
+    continue_from: str | None = None,
 ) -> MentionsResult:
     """Mentions and replies to the owner in open groups that the owner has not answered
-    (spec 031, B4). At most `MAX_MENTION_GROUPS` groups are checked per call, for at most
-    `SEARCH_BUDGET` seconds (Telegram's waits not counted); every other open group counts in
-    `not_checked`. A hit passes the access check and the excluded-topic rule before it is
-    grouped, checked or counted, so a closed chat or topic is never searched, listed or
-    counted. The reply path of functional 2.7 is not built: it waits for the Phase A probe.
+    (spec 031, B4). At most `MAX_MENTION_GROUPS` groups that need a request (spec 053) are
+    checked per call, for at most `SEARCH_BUDGET` seconds (Telegram's waits not counted); the
+    first one always is. The rest count in `not_yet`, and `continue_from` takes the
+    `next_from` of the result to go on with them. A call over all groups reads the chat list
+    again, never the cached one, because it skips and counts groups by that list. A hit passes
+    the access check and the excluded-topic rule before it is grouped, checked or counted, so
+    a closed chat or topic is never searched, listed or counted. The reply path of functional
+    2.7 is not built: it waits for the Phase A probe.
     """
     now = now or datetime.datetime.now(datetime.UTC)
     query = validate_mentions(limit, since_hours, since, min_waiting_hours, now)
+    cursor = None
+    if continue_from is not None:
+        if chat is not None:
+            raise InvalidInput(errors.CHAT_OR_CONTINUE)
+        cursor = parse_cursor(continue_from)
+        if cursor is None:
+            raise InvalidInput(errors.BAD_CONTINUE_FROM)
+    if chat is None and cache is not None:
+        cache.drop()  # spec 053: a list from before now could hide a mention without a word
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         defaults = await waiter.call(ctx.client.notify_defaults)
         target = None
@@ -363,8 +429,24 @@ async def unanswered_mentions(
         if target is not None:
             by_id.setdefault(target.chat_id, target)
         candidates = _mention_candidates(ctx, target)
-        taken = candidates[:MAX_MENTION_GROUPS]
-        not_checked = len(candidates) - len(taken)
+        # `now` was taken before the list was read, so a message the list missed is not older.
+        first, start = now, query.start
+        if cursor is not None:
+            first = min(datetime.datetime.fromtimestamp(cursor.first, datetime.UTC), now)
+            if since is None:  # a period in hours counts from the first part
+                start = max(query.start - (now - first), _EPOCH)
+        new_messages = 0
+        if cursor is not None:
+            new_messages = sum(
+                1
+                for one in candidates
+                if not cursor.is_before(one)
+                and one.unread is not None
+                and one.unread.last_date is not None
+                and one.unread.last_date >= first  # Telegram dates are whole seconds
+                and needs_request(one, start)
+            )
+            candidates = [one for one in candidates if cursor.is_before(one)]
         began = clock()
         waited_at_start = waiter.waited
 
@@ -374,16 +456,28 @@ async def unanswered_mentions(
         me = ctx.me
         pending: list[tuple[ChatInfo, MessageInfo]] = []
         capped = 0
-        for rank, group in enumerate(taken):
-            if rank > 0 and over():
-                not_checked += 1
+        requested = failed = not_yet = 0
+        handled: ChatInfo | None = None
+        next_from = None
+        for index, group in enumerate(candidates):
+            # A group given by `chat` is always searched: its list may be 60 seconds old.
+            if target is None and not needs_request(group, start):
+                handled = group
                 continue
+            if requested and (requested >= MAX_MENTION_GROUPS or over()):
+                not_yet = sum(needs_request(one, start) for one in candidates[index:])
+                if handled is not None:  # always set here: one group was already checked
+                    rank, _, last, chat_id = mention_key(handled)
+                    next_from = MentionCursor(rank, -last, chat_id, int(first.timestamp())).text()
+                break
+            requested += 1
+            handled = group
             try:
-                hits, cut = await _collect_group_mentions(ctx, waiter, group, query.start, me)
+                hits, cut = await _collect_group_mentions(ctx, waiter, group, start, me)
                 if hits:
                     open_ones, complete = await _unanswered_in(ctx, waiter, group, hits)
                     if not complete:
-                        not_checked += 1
+                        failed += 1
                         cut = False  # the group is named once, as not checked
                     # Without topics, an answered mention means every older one is answered too.
                     if not group.forum and len(open_ones) < len(hits):
@@ -394,8 +488,7 @@ async def unanswered_mentions(
                 if type(exc) is not TgError:
                     raise
                 _log.warning("mention check failed: %s", exc.error_name)
-                not_checked += 1
-                continue
+                failed += 1
         eligible = sorted(
             (
                 (chat_, m)
@@ -410,12 +503,22 @@ async def unanswered_mentions(
     return MentionsResult(
         lines,
         len(eligible) - len(chosen),
-        not_checked,
+        not_yet,
         limited,
         query.defaulted,
         defaults,
         now,
-        capped,
+        capped=capped,
+        failed=failed,
+        new_messages=new_messages,
+        next_from=next_from,
+        since=first,
+        continued=cursor is not None,
+        went_on_from=(
+            datetime.datetime.fromtimestamp(cursor.last, datetime.UTC)
+            if cursor is not None and cursor.last
+            else None
+        ),
     )
 
 
@@ -483,9 +586,6 @@ async def _unanswered_in(
     scan was cut off while holding only service events: a real owner message may sit beyond
     it, so the mentions cannot be called answered or unanswered (review finding 2; the
     OWNER_SCAN window of decision 3 stays)."""
-    state = chat.unread
-    if not chat.forum and state is not None and state.last_out is True and not state.last_service:
-        return [], True  # the owner's message is the group's last one: everything is answered
     readable = ctx.access.check(chat)
     owner = ctx.me.user_id
     if not chat.forum:
@@ -585,25 +685,26 @@ def mention_line(line: MentionLine, result: MentionsResult) -> str:
 
 
 def unanswered_mentions_answer(result: MentionsResult) -> Answer:
-    """Header, one line per mention, "<n> more mentions." and "Not checked: <n> groups." last;
-    with no line a no-match text without a header (functional 2.3). `shown` counts mention
+    """Header, one line per mention, "<n> more mentions." and the closing lines of spec 054
+    and spec 053, "Not checked yet" last; with no line a no-match text without a header.
+    A later part never says that the whole period was covered. `shown` counts mention
     lines."""
-    notes = [errors.capped_mention_groups(result.capped)] if result.capped else []
-    if result.not_checked:
-        notes.append(errors.not_checked_groups(result.not_checked))  # always the last line
+    notes = _closing_notes(result)
     if not result.lines:
-        if notes:
-            text = "\n".join([errors.NO_MENTIONS_CHECKED, *notes])
+        unchecked = result.not_yet or result.failed or result.capped
+        if result.continued and not unchecked:
+            text = errors.NO_MENTIONS_REMAINING
+        elif unchecked:
+            text = errors.NO_MENTIONS_CHECKED
         elif result.limited:
             text = errors.NO_MENTIONS_WITH_LIMITS
         else:
             text = errors.NO_MENTIONS_DEFAULT
-        return Answer(text, 0)
+        return Answer("\n".join([text, *notes]), 0)
     lines = [mention_line(line, result) for line in result.lines]
     reserve = (
         len(errors.more_mentions(result.more + len(lines)))
-        + len(errors.not_checked_groups(result.not_checked or 1))
-        + len(errors.capped_mention_groups(result.capped or 1))
+        + sum(len(note) + 1 for note in notes)
         + _CLOSING_MARGIN
     )
     parts = [header()]
@@ -613,3 +714,22 @@ def unanswered_mentions_answer(result: MentionsResult) -> Answer:
     if left:
         parts.append(errors.more_mentions(left))
     return Answer("\n".join([*parts, *notes]), shown)
+
+
+def _closing_notes(result: MentionsResult) -> list[str]:
+    def stamp(moment: datetime.datetime) -> str:
+        return f"{moment.astimezone():%Y-%m-%d %H:%M}"
+
+    notes = []
+    if result.capped:
+        notes.append(errors.capped_mention_groups(result.capped))
+    if result.failed:
+        notes.append(errors.could_not_check(result.failed))
+    if result.new_messages and result.since is not None:
+        notes.append(errors.new_message_groups(result.new_messages, stamp(result.since)))
+    if result.continued:
+        point = result.went_on_from
+        notes.append(errors.went_on_after(None if point is None else stamp(point)))
+    if result.not_yet and result.next_from is not None:
+        notes.append(errors.not_yet_groups(result.not_yet, result.next_from))  # always last
+    return notes

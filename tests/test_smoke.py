@@ -2,4 +2,4 @@ import tg_reader
 
 
 def test_package_version() -> None:
-    assert tg_reader.__version__ == "1.9.1"
+    assert tg_reader.__version__ == "1.10.0"
