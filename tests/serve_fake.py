@@ -929,6 +929,12 @@ def main() -> None:
 
     add_scene(fake)
 
+    # Spec 050 (additive, default off): the picture messages of `picture_scene`.
+    if os.environ.get("TG_FAKE_PICTURE_SCENE"):
+        from picture_scene import add_pictures
+
+        add_pictures(fake)
+
     # Spec 035 verify (additive, default off): messages 101 to 104 (XLSX, PPTX, old formats).
     if os.environ.get("TG_FAKE_ATT_OFFICE"):
         from attachment_scene import add_office_scene
@@ -1307,9 +1313,11 @@ def main() -> None:
                 "people_counts",
                 "read_period", "poll_voters",
                 "message_reactions",  # spec 038
+                "view_picture",  # spec 050
                 "waiting_chats",  # spec 028
                 "unanswered_mentions",  # spec 031
                 "folder_digest",  # spec 034
+                "search_in_files",  # spec 052
             }
         ),
     )  # fmt: skip

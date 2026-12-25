@@ -9,7 +9,7 @@ import contextlib
 import zipfile
 import zlib
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from typing import IO
 from xml.etree import ElementTree
@@ -23,7 +23,8 @@ from pypdf.errors import (
     WrongPasswordError,
 )
 
-from tg_reader.attachments import MAX_EXPANDED_BYTES, Kind, normalize_text
+from tg_reader.attachments import MAX_EXPANDED_BYTES, WINDOW, Kind, normalize_text
+from tg_reader.text_match import Passage
 
 
 class NoText(Exception):
@@ -53,11 +54,27 @@ class Extracted:
 
     From the XLSX and PPTX readers and from the child process `text` is only the part from
     `start` and `total` is the length of the whole text; from the other readers `total` is
-    `None` and `text` is the whole text."""
+    `None` and `text` is the whole text.
+
+    `marks`: the parts (start, end) of `text` that the reader wrote itself, such as
+    "[page 2]" and "Row 3: A=", in text order; a search looks past them (spec 052)."""
 
     text: str
     pages: int | None = None
     total: int | None = None
+    marks: tuple[tuple[int, int], ...] = field(default=(), compare=False)
+
+
+@dataclass(frozen=True)
+class Searched:
+    """What a search of one file's text found (spec 052): the passages (none: not every word
+    is there), the length of the whole text, of which only the first
+    `text_match.MAX_SEARCHED` characters are searched, and the count of pages, sheets or
+    slides."""
+
+    passages: tuple[Passage, ...]
+    total: int
+    pages: int | None = None
 
 
 _UTF16_MARKS = (b"\xff\xfe", b"\xfe\xff")
@@ -82,6 +99,8 @@ def read_pdf(data: bytes) -> Extracted:
     """Text of each page after `[page N]`, pages joined by one line break. Locked, damaged and
     too big files raise their exception; a file with no text on any page raises `NoText`."""
     parts: list[str] = []
+    marks: list[tuple[int, int]] = []
+    place = 0
     has_text = False
     size = 0
     try:
@@ -92,8 +111,14 @@ def read_pdf(data: bytes) -> Extracted:
         for number, page in enumerate(reader.pages, start=1):
             page_text = _trim_breaks(page.extract_text())
             has_text = has_text or bool(page_text.strip(" \t\r\n\f\v"))
-            parts.append(f"[page {number}]" + (f"\n{page_text}" if page_text else ""))
-            size += len(parts[-1]) + 1
+            mark = f"[page {number}]"
+            part = mark + (f"\n{page_text}" if page_text else "")
+            size += len(part) + 1
+            # Each page is made ready for showing by itself, so the place of its mark is
+            # known. The guards keep `normalize_text` from trimming the ends of the page.
+            parts.append(normalize_text(f"x{part}x")[1:-1])
+            marks.append((place, place + len(mark)))
+            place += len(parts[-1]) + 1
             if size > MAX_EXPANDED_BYTES:
                 raise TooBigOpened
     except LimitReachedError as exc:
@@ -104,7 +129,7 @@ def read_pdf(data: bytes) -> Extracted:
         raise Damaged from exc
     if not has_text:
         raise NoText
-    return Extracted(normalize_text("\n".join(parts)), pages)
+    return Extracted("\n".join(parts).strip("\n"), pages, marks=tuple(marks))
 
 
 _OLE_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")
@@ -263,13 +288,14 @@ def read_docx(data: bytes) -> Extracted:
     return Extracted(text)
 
 
-def extract(kind: Kind, data: bytes, start: int = 1) -> Extracted:
-    """The text of a file of `kind`. For XLSX and PPTX only the window from `start` is kept, and
-    `total` says how long the whole text is; the other kinds give the whole text."""
+def extract(kind: Kind, data: bytes, start: int = 1, window: int = WINDOW) -> Extracted:
+    """The text of a file of `kind`. For XLSX and PPTX only the window from `start` is kept, at
+    most `window` characters, and `total` says how long the whole text is; the other kinds give
+    the whole text."""
     if kind in ("xlsx", "pptx"):
         from tg_reader import attachment_office  # here: it imports this module
 
-        return attachment_office.read_office(kind, data, start)
+        return attachment_office.read_office(kind, data, start, window)
     if kind == "text":
         return read_text_file(data)
     if kind == "pdf":

@@ -27,7 +27,7 @@ from collections.abc import (
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from tg_reader import (
     access,
@@ -38,6 +38,7 @@ from tg_reader import (
     errors,
     known_chats,
     marks,
+    pictures,
     secrets_store,
     voice,
 )
@@ -1186,6 +1187,9 @@ async def _reader_call[T](
         if type(exc) is TgError and exc.error_name == "ChatNotFound":
             raise ChatNotFound(str(chat).strip()) from exc
         raise
+
+
+reader_call = _reader_call  # for the modules beside this one (`file_search`)
 
 
 async def read_around(
@@ -4484,6 +4488,34 @@ def _window_of(extracted: attachment_extract.Extracted, start: int) -> attachmen
     return attachments.Window(extracted.text, start, last, extracted.total, last < extracted.total)
 
 
+async def _message_facts(
+    ctx: Context,
+    waiter: FloodWaiter,
+    chat: str | int,
+    readable: Readable,
+    numbers: tuple[int, ...],
+    missing: list[int],
+) -> dict[int, AttachmentFacts]:
+    """The facts of every message before any download: numbers with no message go to `missing`;
+    a message of an excluded topic refuses the whole call."""
+    found: dict[int, AttachmentFacts] = {}
+    for number in numbers:
+        facts = None
+        if number <= MAX_MESSAGE_NUMBER:
+            facts = await _reader_call(
+                chat,
+                waiter,
+                functools.partial(ctx.client.attachment_facts, readable, message=number),
+            )
+        if facts is None:
+            missing.append(number)
+            continue
+        if not readable.allows(facts.message):  # before any download or notice
+            raise TopicExcluded("TopicExcluded")
+        found[number] = facts
+    return found
+
+
 async def attachment_text(
     chat: str | int,
     messages: list[int | float] | None,
@@ -4511,21 +4543,7 @@ async def attachment_text(
             note.chat = target.chat_id
         ctx = current(ctx)
         readable = ctx.access.check(target)
-        found: dict[int, AttachmentFacts] = {}
-        for number in query.numbers:
-            facts = None
-            if number <= MAX_MESSAGE_NUMBER:
-                facts = await _reader_call(
-                    chat,
-                    waiter,
-                    functools.partial(ctx.client.attachment_facts, readable, message=number),
-                )
-            if facts is None:
-                missing.append(number)
-                continue
-            if not readable.allows(facts.message):  # before any download or notice
-                raise TopicExcluded("TopicExcluded")
-            found[number] = facts
+        found = await _message_facts(ctx, waiter, chat, readable, query.numbers, missing)
 
         outcomes: dict[int, AttachmentItem] = {}
         started: float | None = None
@@ -4872,3 +4890,157 @@ async def voice_text(
             replace(item, message=message) for item, message in zip(items, hidden, strict=True)
         )
     return VoiceResult(shown, tuple(missing))
+
+
+# --- Spec 050: view a picture ------------------------------------------------------------------
+
+
+Reduced = Literal["file", "shared"]
+
+
+@dataclass(frozen=True)
+class PictureItem:
+    """One found message: either `picture` or `notice` (one line in its place). `reduced`: a
+    smaller copy is shown, because the file alone is too large ("file") or because the
+    pictures of the answer share one limit ("shared")."""
+
+    message: MessageInfo
+    picture: pictures.Cleaned | None = None
+    notice: str | None = None
+    reduced: Reduced | None = None
+
+
+@dataclass(frozen=True)
+class PictureResult:
+    """`items` newest first; `missing`: the numbers that do not exist, highest first."""
+
+    items: tuple[PictureItem, ...]
+    missing: tuple[int, ...]
+
+
+type PictureFetch = Callable[[str | None, int], Awaitable[bytes | None]]
+
+
+async def _load_picture(facts: AttachmentFacts, share: int, fetch: PictureFetch) -> PictureItem:
+    """The picture of one message in at most `share` bytes of the answer's limit.
+    `fetch(size, cap)` downloads the file itself (`size` None) or one size Telegram offers of
+    it, at most `cap` bytes. A picture or a copy that would fit an answer of its own, but not
+    its share, is what the shared lines tell about."""
+    assert facts.picture is not None  # noqa: S101 - `pictures.classify` saw it
+    is_file = facts.picture.kind == "file"
+    whole = pictures.MAX_ALL_BYTES
+    shared = False  # something was passed over only because the pictures share the limit
+    try:
+        if is_file and (facts.size is None or facts.size <= pictures.MAX_FILE_DOWNLOAD):
+            data = await fetch(None, pictures.MAX_FILE_DOWNLOAD)
+            if data is not None:
+                cleaned = pictures.clean(data)
+                side = max(cleaned.width, cleaned.height)
+                if len(cleaned.data) <= whole and side <= pictures.MAX_FILE_SIDE:
+                    if len(cleaned.data) <= share:
+                        return PictureItem(facts.message, cleaned)
+                    shared = True
+        for size in pictures.usable_sizes(facts.picture.sizes, whole):
+            if size.size > share:
+                shared = True
+                continue
+            data = await fetch(size.key, share)
+            if data is None:  # larger than Telegram said
+                shared = shared or share < whole
+                continue
+            cleaned = pictures.clean(data)
+            if max(cleaned.width, cleaned.height) > pictures.MAX_PHOTO_SIDE:
+                continue
+            if len(cleaned.data) > share:
+                shared = shared or len(cleaned.data) <= whole
+                continue
+            reduced: Reduced | None = "shared" if shared else "file" if is_file else None
+            return PictureItem(facts.message, cleaned, reduced=reduced)
+    except pictures.BadStructure:
+        return PictureItem(facts.message, notice=errors.PICTURE_BAD_STRUCTURE)
+    notice = errors.PICTURE_SHARED_NONE if shared else errors.PICTURE_TOO_LARGE
+    return PictureItem(facts.message, notice=notice)
+
+
+async def view_picture(
+    chat: str | int,
+    messages: list[int | float] | None,
+    client_factory: ClientFactory,
+    waiter: FloodWaiter,
+    exclusion_path: Path | None = None,
+    cache: ChatListCache | None = None,
+    note: ChatNote | None = None,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    budget: float = attachments.ATTACHMENT_BUDGET,
+) -> PictureResult:
+    """The pictures of 1 to 3 messages of a chat that is not excluded and not closed (spec 050).
+    The order of checks is that of `attachment_text`: the numbers, the chat and its access, the
+    facts of every message (an excluded topic refuses the call), and only then a download."""
+    query = validate_attachment_request(messages, None)
+    missing: list[int] = []
+    async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
+        target = await resolve_chat(ctx, waiter, chat)
+        if note is not None:
+            note.chat = target.chat_id
+        ctx = current(ctx)
+        readable = ctx.access.check(target)
+        found = await _message_facts(ctx, waiter, chat, readable, query.numbers, missing)
+        notices = {n: pictures.classify(f, target.protected) for n, f in found.items()}
+        waiting_for = sum(1 for notice in notices.values() if notice is None)
+        left = pictures.MAX_ALL_BYTES
+        outcomes: dict[int, PictureItem] = {}
+        started: float | None = None
+        waited_at_start = 0.0
+
+        def remaining() -> float:
+            """Seconds left of the budget: time spent, not counting the waits Telegram asked."""
+            assert started is not None  # noqa: S101 - set before the first fetch
+            return budget - (clock() - started - (waiter.waited - waited_at_start))
+
+        for number, facts in found.items():
+            notice = notices[number]
+            if notice is not None:
+                outcomes[number] = PictureItem(facts.message, notice=notice)
+                continue
+            share = pictures.share(left, waiting_for)
+            waiting_for -= 1
+            if started is None:
+                started, waited_at_start = clock(), waiter.waited
+            if remaining() <= 0:
+                outcomes[number] = PictureItem(facts.message, notice=errors.NOT_READ_TIME)
+                continue
+
+            async def fetch(size: str | None, cap: int, number: int = number) -> bytes | None:
+                async def attempt() -> bytes | None:
+                    async with asyncio.timeout(remaining()):
+                        if size is None:
+                            return await ctx.client.fetch_file(
+                                readable, message=number, max_bytes=cap
+                            )
+                        return await ctx.client.fetch_picture(
+                            readable, message=number, size=size, max_bytes=cap
+                        )
+
+                return await _reader_call(chat, waiter, attempt)
+
+            try:
+                item = await _load_picture(facts, share, fetch)
+            except TimeoutError:
+                item = PictureItem(facts.message, notice=errors.NOT_READ_TIME)
+            except (SignInInvalid, LongWait):
+                raise
+            except TgError:
+                item = PictureItem(facts.message, notice=errors.FILE_NOT_DELIVERED)
+            if item.picture is not None:
+                left -= len(item.picture.data)
+            outcomes[number] = item
+        by_number = {c.chat_id: c for c in ctx.chats}
+        order = [n for n in query.numbers if n in outcomes]
+        hidden = hide_excluded_names(
+            ctx.access, by_number, target.chat_id, [outcomes[n].message for n in order]
+        )
+        items = tuple(
+            replace(outcomes[n], message=message) for n, message in zip(order, hidden, strict=True)
+        )
+    return PictureResult(items, tuple(missing))

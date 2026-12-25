@@ -28,6 +28,7 @@ TOOL_ORDER = (
     "read_replies",
     "search_chat",
     "search_all_chats",
+    "search_in_files",  # spec 052
     "search_public_posts",
     "unread_chats",
     "unanswered_chats",
@@ -38,6 +39,7 @@ TOOL_ORDER = (
     "folder_chats",
     "folder_digest",  # spec 034
     "attachment_text",
+    "view_picture",  # spec 050
     "voice_text",  # spec 044
     "voice_model_download",  # spec 046
     "voice_model_status",  # spec 046

@@ -287,6 +287,26 @@ class CommentsPage:
 
 
 @dataclass(frozen=True)
+class PictureSize:
+    """One size Telegram offers of a picture (spec 050). `key` is Telegram's letter for it."""
+
+    key: str
+    width: int
+    height: int
+    size: int  # bytes
+
+
+@dataclass(frozen=True)
+class PictureFacts:
+    """The picture of a message (spec 050): a Telegram photo, a JPEG or PNG sent as a file
+    (`sizes` are then the smaller copies Telegram made), another picture type, or the picture of
+    a link preview."""
+
+    kind: Literal["photo", "file", "other", "preview"]
+    sizes: tuple[PictureSize, ...] = ()
+
+
+@dataclass(frozen=True)
 class AttachmentFacts:
     """What is known about one message before any file is fetched (spec 023)."""
 
@@ -301,6 +321,7 @@ class AttachmentFacts:
     speech: Literal["voice", "round", "audio"] | None = None
     duration: float | None = None  # seconds
     speech_size: int | None = None  # bytes
+    picture: PictureFacts | None = None  # spec 050
 
 
 @dataclass(frozen=True)
@@ -451,6 +472,8 @@ class ContentPage:
     messages: tuple[MessageInfo, ...]
     next_offset_id: int | None  # None: no more pages
     oldest: datetime.datetime | None  # date of the oldest message of the page, kept or not
+    # Spec 052: of a page of files, one per message of `messages`, in the same order.
+    facts: tuple[AttachmentFacts, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

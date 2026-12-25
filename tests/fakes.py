@@ -209,6 +209,7 @@ class FakeTelegram:
         # are built from the message in `messages` (a file label gives a file with no name).
         self.facts: dict[tuple[int, int], AttachmentFacts] = {}
         self.files: dict[tuple[int, int], FakeFile] = {}
+        self.pictures: dict[tuple[int, int, str], FakeFile] = {}  # spec 050
         # Spec 018: the topic table per forum chat number -> topic number -> topic. The forum
         # flag lives on `ChatInfo.forum`, the topic number on `MessageInfo.topic_id`.
         self.topics: dict[int, dict[int, FakeTopic]] = {}
@@ -404,6 +405,11 @@ class FakeTelegram:
         found = next((m for m in self.messages.get(key[0], []) if m.id == message), None)
         if found is None:
             return None
+        return self._facts_of(key[0], found)
+
+    def _facts_of(self, chat_id: int, found: MessageInfo) -> AttachmentFacts:
+        if (chat_id, found.id) in self.facts:
+            return self.facts[(chat_id, found.id)]
         label = found.media_label or ""
         # Spec 025: labels carry a length and a size, so match the word, not the whole label.
         has_file = label.startswith(("[file", "[video]", "[video:", "[audio]", "[audio:"))
@@ -412,6 +418,19 @@ class FakeTelegram:
     async def fetch_file(self, chat: Readable, *, message: int, max_bytes: int) -> bytes | None:
         self._record("fetch_file", chat.chat.chat_id, message, max_bytes)
         file = self.files.get((chat.chat.chat_id, message))
+        if file is None:
+            raise TgError("FileNotFound")
+        if file.delay:
+            await asyncio.sleep(file.delay)
+        if file.fail is not None:
+            raise file.fail
+        return None if len(file.content) > max_bytes else file.content
+
+    async def fetch_picture(
+        self, chat: Readable, *, message: int, size: str, max_bytes: int
+    ) -> bytes | None:
+        self._record("fetch_picture", chat.chat.chat_id, message, size, max_bytes)
+        file = self.pictures.get((chat.chat.chat_id, message, size))
         if file is None:
             raise TgError("FileNotFound")
         if file.delay:
@@ -503,7 +522,10 @@ class FakeTelegram:
         following = page[-1].id if len(found) > 100 else None
         oldest = page[-1].date if page else None
         kept = tuple(m for m in page if chat.allows(m) and by_sender(m))
-        return ContentPage(kept, following, oldest)
+        facts: tuple[AttachmentFacts, ...] = ()
+        if content is Content.FILES:  # spec 052: the facts that `attachment_facts` would give
+            facts = tuple(self._facts_of(chat.chat.chat_id, m) for m in kept)
+        return ContentPage(kept, following, oldest, facts)
 
     async def search_global_page(
         self,

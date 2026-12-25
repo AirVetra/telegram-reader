@@ -7,8 +7,8 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "mcp_smoke.py"
 
 
-def test_serve_starts_with_empty_lists_and_lists_27_tools() -> None:
+def test_serve_starts_with_empty_lists_and_lists_29_tools() -> None:
     done = subprocess.run(  # noqa: S603 - our own script
         [sys.executable, str(SCRIPT)], capture_output=True, text=True, timeout=90
     )
-    assert (done.returncode, done.stdout) == (0, "tools: 27\n"), done.stderr
+    assert (done.returncode, done.stdout) == (0, "tools: 29\n"), done.stderr

@@ -624,6 +624,57 @@ ROWS: tuple[Row, ...] = (
         "attachment_text",
         {"chat": CLIENT_X.chat_id, "messages": [5]},
     ),
+    # search_in_files (spec 052; changed on purpose by spec 052): the closed group and person,
+    # the excluded chat by number and folder, the forwarded file of "Anna Test" and the file
+    # that the new person sent in "Client Project X".
+    Row(
+        "files_group_by_number",
+        "search_in_files",
+        {"chat": Y_GROUP.chat_id, "words": "milk"},
+        refused=True,
+    ),
+    Row(
+        "files_person_by_number",
+        "search_in_files",
+        {"chat": Y_PERSON.chat_id, "words": "milk"},
+        refused=True,
+    ),
+    Row(
+        "files_excluded_by_number",
+        "search_in_files",
+        {"chat": BORIS.chat_id, "words": "hello"},
+        excluded=f"{BORIS.chat_id} Boris Test\n",
+    ),
+    Row(
+        "files_excluded_by_folder",
+        "search_in_files",
+        {"chat": BORIS.chat_id, "words": "hello"},
+        excluded=f"folder: {WORK_FOLDER}\n",
+    ),
+    Row("files_forward_in_anna", "search_in_files", {"chat": ANNA.chat_id, "words": "milk"}),
+    Row(
+        "files_sender_in_client_x", "search_in_files", {"chat": CLIENT_X.chat_id, "words": "hello"}
+    ),
+    # view_picture (spec 050; changed on purpose by spec 050): the same reads by number.
+    Row(
+        "picture_group_by_number",
+        "view_picture",
+        {"chat": Y_GROUP.chat_id, "messages": [1]},
+        refused=True,
+    ),
+    Row("picture_forward_in_anna", "view_picture", {"chat": ANNA.chat_id, "messages": [4]}),
+    Row(
+        "picture_person_by_number",
+        "view_picture",
+        {"chat": Y_PERSON.chat_id, "messages": [1]},
+        refused=True,
+    ),
+    Row(
+        "picture_excluded_by_number",
+        "view_picture",
+        {"chat": BORIS.chat_id, "messages": [1]},
+        excluded=f"{BORIS.chat_id} Boris Test\n",
+    ),
     # voice_text (spec 044; changed on purpose by spec 044): the closed group and person by
     # number, the excluded chat by number and folder, and the forwarded message of "Anna Test".
     # No speech model in these runs: an open chat answers with the question about the download.
@@ -784,6 +835,7 @@ ACCEPTED_RESIDUAL_R3: dict[tuple[str, str, str], str] = {
         "replies_sender_in_client_x",  # changed on purpose by spec 017
         "replies_header_in_client_x",  # changed on purpose by spec 017
         "attachment_forward_in_anna",  # changed on purpose by spec 023
+        "picture_forward_in_anna",  # changed on purpose by spec 050
         "attachment_sender_in_client_x",  # changed on purpose by spec 023
         "search_chat_forward",
         "search_chat_sender_line",

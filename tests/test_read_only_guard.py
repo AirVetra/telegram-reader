@@ -109,7 +109,11 @@ ITER_MESSAGES_KEYWORDS = {
 # Not allowed, on purpose: ids= (messages.getMessages), scheduled= (messages.getScheduledHistory),
 # filter=, wait_time=, entity=None (global search), max_id=, add_offset=, from_user as a bare name.
 ITER_DIALOGS_KEYWORDS = {"folder": "main list or archive", "ignore_migrated": "no old groups"}
-ITER_DOWNLOAD_KEYWORDS = {"limit": "chunk count (20 MB cap)", "request_size": "chunk size"}
+ITER_DOWNLOAD_KEYWORDS = {
+    "limit": "chunk count (20 MB cap)",
+    "request_size": "chunk size",
+    "dc_id": "spec 050: where one size of a picture is stored (still upload.getFile)",
+}
 # `kwargs[...]` assignments that feed `iter_messages(**kwargs)` in `search_messages`
 KWARGS_KEYS = {"search", "limit", "offset_date"}
 
@@ -127,6 +131,7 @@ CALLED_ATTRIBUTES = {
     "_finish_init",
     "_general_from_whole_chat",
     "_hits_and_last",
+    "_loaded",  # spec 050: reads the message that attachment_facts kept
     "_messages_skipping_topics",
     "_signed_in_me",
     "_topic_messages",
@@ -147,6 +152,8 @@ CALLED_ATTRIBUTES = {
     "InputMessagesFilterUrl",  # spec 042: search by type
     "InputMessagesFilterDocument",  # spec 042: search by type
     "InputMessagesFilterPhotos",  # spec 042: search by type
+    "InputDocumentFileLocation",  # spec 050: one copy of a picture file (upload.getFile)
+    "InputPhotoFileLocation",  # spec 050: one size of a photo (upload.getFile)
     "InputNotifyBroadcasts",
     "InputNotifyChats",
     "InputNotifyUsers",
@@ -184,6 +191,9 @@ CALLED_ATTRIBUTES = {
     "warning",
     "PeerUser",  # spec 048: a value, the number of a shared contact
     "isdigit",  # spec 048
+    "lower",  # spec 050: a MIME type and a file name
+    "endswith",  # spec 050: the same
+    "startswith",  # spec 050: an image MIME type
 }
 
 # The sign-in and sign-out methods. Only these two commands may call them.
@@ -509,6 +519,30 @@ async def test_iter_dialogs_sends_only_get_dialogs() -> None:
         async for _ in client.iter_dialogs(folder=folder, ignore_migrated=True):
             pass
     assert set(client.sent) == {"GetDialogsRequest"}
+
+
+async def test_the_download_of_one_picture_size_sends_only_get_file() -> None:
+    """Spec 050: the location and keywords of `fetch_picture`, with the real helper."""
+    requests: list[str] = []
+
+    class _Sender:
+        async def send(self, request: Any) -> Any:
+            raise AssertionError("not used")
+
+    class _Client(_Recorder):
+        async def _call(self, sender: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+            requests.append(type(request).__name__)
+            return types.upload.File(types.storage.FileJpeg(), 0, b"x")
+
+    client = _Client()
+    client._sender = _Sender()
+    location = types.InputPhotoFileLocation(1, 2, b"r", "y")
+    stream = client.iter_download(
+        location, dc_id=client.session.dc_id, limit=2, request_size=512 * 1024
+    )
+    data = [bytes(chunk) async for chunk in stream]
+    await stream.close()
+    assert data == [b"x"] and requests == ["GetFileRequest"] and client.sent == []
 
 
 async def test_the_forbidden_keywords_really_do_change_the_request() -> None:

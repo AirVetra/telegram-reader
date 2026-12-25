@@ -89,7 +89,8 @@ def test_no_write_call_in_feature_modules(module: str) -> None:
 
 
 def test_iter_download_only_inside_fetch_file() -> None:
-    """The one download call sits in `fetch_file`; no other function and no other module has it."""
+    """The download calls sit in `fetch_file` and, since spec 050 (changed on purpose), in
+    `fetch_picture`; no other function and no other module has one."""
     hits: list[tuple[str, str]] = []
     for path in SRC.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -99,7 +100,7 @@ def test_iter_download_only_inside_fetch_file() -> None:
             for node in ast.walk(func):
                 if isinstance(node, ast.Attribute) and node.attr == "iter_download":
                     hits.append((path.name, func.name))
-    assert set(hits) == {("reader.py", "fetch_file")}
+    assert set(hits) == {("reader.py", "fetch_file"), ("reader.py", "fetch_picture")}
 
 
 @pytest.mark.parametrize("word", ["download_media", "download_file"])
@@ -261,7 +262,8 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
 async def test_every_other_tool_sends_no_download(fake: FakeTelegram, tmp_path: Path) -> None:
     server = serve(fake, lists(tmp_path))
     names = {tool.name for tool in await server.list_tools()}
-    assert names - {"attachment_text"} == set(OTHER_TOOL_ARGS)
+    # spec 052 and spec 050 (changed on purpose): these two download files too.
+    assert names - {"attachment_text", "search_in_files", "view_picture"} == set(OTHER_TOOL_ARGS)
     for name, args in OTHER_TOOL_ARGS.items():
         await call(server, name, **args)
     assert downloads(fake) == []
