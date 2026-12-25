@@ -174,7 +174,7 @@ async def test_a_next_part_of_a_period_without_messages_gives_nothing_after(
         "No more messages in this period after message 7.",
     )
     # A period that starts after the newest message of the chat: no message follows it at all.
-    assert await read(server, since="2026-12-18", after_message=7) == (
+    assert await read(server, since="2026-12-18", until="2026-12-19", after_message=7) == (
         False,
         "No more messages in this period after message 7.",
     )

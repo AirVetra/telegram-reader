@@ -83,6 +83,7 @@ from tg_reader.telegram.models import (
     HIDDEN_SENDER,
     ActivityItem,
     AfterChunk,
+    AttachmentFacts,
     CallInfo,
     CallResult,
     ChatInfo,
@@ -4402,8 +4403,9 @@ async def attachment_text(
 ) -> AttachmentResult:
     """The text of the files attached to 1 to 3 messages of a chat that is not excluded and not
     closed (functional 2.1 to 2.3). The numbers and `start` are checked before any connection;
-    the access check comes before any request for a message; a file is fetched only when
-    `classify` says it is readable."""
+    the access check comes before any request for a message. The facts of every message come
+    first: a message of an excluded topic refuses the whole call before any download. A file is
+    fetched only when `classify` says it is readable."""
     query = validate_attachment_request(messages, start)
     missing: list[int] = []
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
@@ -4412,6 +4414,22 @@ async def attachment_text(
             note.chat = target.chat_id
         ctx = current(ctx)
         readable = ctx.access.check(target)
+        found: dict[int, AttachmentFacts] = {}
+        for number in query.numbers:
+            facts = None
+            if number <= MAX_MESSAGE_NUMBER:
+                facts = await _reader_call(
+                    chat,
+                    waiter,
+                    functools.partial(ctx.client.attachment_facts, readable, message=number),
+                )
+            if facts is None:
+                missing.append(number)
+                continue
+            if not readable.allows(facts.message):  # before any download or notice
+                raise TopicExcluded("TopicExcluded")
+            found[number] = facts
+
         outcomes: dict[int, AttachmentItem] = {}
         started: float | None = None
         waited_at_start = 0.0
@@ -4421,18 +4439,7 @@ async def attachment_text(
             assert started is not None  # noqa: S101 - set before the first fetch
             return budget - (clock() - started - (waiter.waited - waited_at_start))
 
-        for number in query.numbers:
-            if number > MAX_MESSAGE_NUMBER:
-                missing.append(number)
-                continue
-            facts = await _reader_call(
-                chat,
-                waiter,
-                functools.partial(ctx.client.attachment_facts, readable, message=number),
-            )
-            if facts is None:
-                missing.append(number)
-                continue
+        for number, facts in found.items():
             verdict = attachments.classify(facts, target.protected)
             if isinstance(verdict, attachments.Notice):
                 outcomes[number] = AttachmentItem(facts.message, notice=verdict.text)

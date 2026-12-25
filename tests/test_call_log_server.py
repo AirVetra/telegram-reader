@@ -426,7 +426,9 @@ async def test_unanswered_mentions_logs_a_dash_and_the_lines_shown(tmp_path: Pat
     """Spec 031, tech spec 2.5: `<tool> | - | <shown> | ok`; the chat column stays a dash even
     with the `chat` input."""
     fake = scene()
-    fake.mentions_hits[GROUP.chat_id] = [msg(30, "ping", ANNA, names_owner=True)]
+    recent = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=1)
+    ping = replace(msg(30, "ping", ANNA, names_owner=True), date=recent)  # in the default 7 days
+    fake.mentions_hits[GROUP.chat_id] = [ping]
     server, folder = logged_server(fake, tmp_path)
     await call(server, "unanswered_mentions")
     await call(server, "unanswered_mentions", chat=GROUP.chat_id)
