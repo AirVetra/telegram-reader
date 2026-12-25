@@ -369,7 +369,8 @@ In a group with topics, `list_topics` shows the unread messages and the unread
 mentions of each topic. With `unread_only`, it lists only the topics that have
 them. The reader checks at most 1,000 topics of one group, and it shows no counts
 for a public group that you have not joined. A topic name is looked for among the same
-1,000 topics. When it is not among them, the answer says so; use the topic number.
+1,000 topics. When the group has more and the name is not among them, the answer says so;
+use the topic number.
 
 ### Who reacted to a message
 
@@ -518,7 +519,9 @@ search tools return 20 results by default and cap requests at 50 or 100, dependi
 on the tool. `unanswered_mentions` returns 20 mentions by default and at most
 50, checks at most 30 groups per call, and stops after 15 seconds; groups not
 reached are counted in the last line of the answer. In one group it looks at the newest
-300 mentions, and a line says when a group has more. The 300 are counted before excluded
+300 mentions, and a line says when a group has more. In a group without topics that line is
+left out when you have answered one of the 300, because the older ones are then answered
+too. The 300 are counted before excluded
 topics are left out, so that line can appear when all of them are in an excluded topic.
 The closing lines come in this order: "\<n> more mentions.", the line about the 300
 mentions, "Not checked: \<n> groups." Messages are shortened when
