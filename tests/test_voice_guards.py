@@ -65,10 +65,20 @@ def readme_section() -> str:
     return readme.split("\n### Voice text\n")[1].split("\n### ")[0]
 
 
-def test_the_readme_says_how_to_switch_it_on_and_names_the_licences() -> None:
-    text = readme_section()
+def test_the_readme_explains_the_model_and_names_the_licences() -> None:
+    """Spec 046: the explanation, and no step with the extra or a restart."""
+    text = " ".join(readme_section().split())
+    for words in ("--extra voice", "Quit the app fully", "switch it on", "off by default"):
+        assert words.casefold() not in text.casefold(), words
     for words in (
-        "uv sync --extra voice",
+        "#### The speech model",
+        "a speech recognition program by NVIDIA",
+        "1.6 GB of memory",
+        "a few seconds",
+        "25 European languages",
+        "can contain errors",
+        "No restart is needed",
+        "voice_model_download",
         "tg-reader voice setup",
         "tg-reader voice status",
         "tg-reader voice remove",
@@ -78,7 +88,7 @@ def test_the_readme_says_how_to_switch_it_on_and_names_the_licences() -> None:
         "Silero VAD",
         "MIT",
         "synthetic",
-        "Windows and Linux are not tested",
+        "not tried through a real client on Windows and Linux",
     ):
         assert words in text, words
 

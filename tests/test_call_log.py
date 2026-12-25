@@ -378,10 +378,9 @@ def test_warning_holds_no_path_or_chat(
     assert all(record.args == ("EACCES",) for record in caplog.records)
 
 
-def test_held_lock_fails_within_200_ms(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """Row v: another process holding the lock costs this call 0.2 s at most on macOS (2 s on
-    Windows and Linux, spec 036), then ELOCKED. The name keeps the number of spec 020."""
-    wait = 0.2 if platforms.system() == "macos" else 2.0
+def test_held_lock_fails_after_2_s(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Row v: another process holding the lock costs this call 2 s at most, then ELOCKED."""
+    wait = 2.0
     folder = tmp_path / "log"
     make(folder).write(line())
     fd = os.open(folder / "calls.lock", os.O_RDWR)
@@ -400,6 +399,26 @@ def test_held_lock_fails_within_200_ms(tmp_path: Path, caplog: pytest.LogCapture
     assert warnings_of(caplog) == [PREFIX + "ELOCKED"]
     assert (folder / "calls.failed").exists()
     assert "find_chats" not in (folder / "calls.log").read_text()
+
+
+def test_a_lock_held_for_half_a_second_loses_no_line_on_macos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A slow computer: another writer holds the lock for longer than 0.2 s."""
+    monkeypatch.setattr(platforms, "system", lambda: "macos")
+    folder = tmp_path / "log"
+    make(folder).write(line())
+    fd = os.open(folder / "calls.lock", os.O_RDWR)
+    assert platforms.try_lock(fd)
+    releaser = threading.Timer(0.5, os.close, args=(fd,))
+    releaser.start()
+    try:
+        with caplog.at_level(logging.WARNING):
+            make(folder).write(line("find_chats", "all", 1))
+    finally:
+        releaser.join()
+    assert counts(folder / "calls.log") == [20, 1]
+    assert warnings_of(caplog) == []
 
 
 @unix_only

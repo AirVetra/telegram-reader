@@ -626,7 +626,7 @@ ROWS: tuple[Row, ...] = (
     ),
     # voice_text (spec 044; changed on purpose by spec 044): the closed group and person by
     # number, the excluded chat by number and folder, and the forwarded message of "Anna Test".
-    # No voice extra in these runs: an open chat answers that voice text is not installed.
+    # No speech model in these runs: an open chat answers with the question about the download.
     Row(
         "voice_group_by_number",
         "voice_text",
@@ -731,6 +731,9 @@ ROWS: tuple[Row, ...] = (
         excluded=f"folder: {WORK_FOLDER}\n",
     ),
     Row("status_default", "status"),
+    # spec 046: no chat is read; in the tests the download cannot reach the network.
+    Row("voice_model_download_default", "voice_model_download"),
+    Row("voice_model_status_default", "voice_model_status"),
 )
 
 

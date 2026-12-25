@@ -1190,22 +1190,18 @@ wheels = [
 
 [[package]]
 name = "telegram-reader"
-version = "1.7.0"
+version = "1.8.0"
 source = { editable = "." }
 dependencies = [
+    { name = "av", marker = "platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version) or sys_platform != 'darwin'" },
     { name = "keyring" },
     { name = "mcp" },
+    { name = "numpy", marker = "platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version) or sys_platform != 'darwin'" },
     { name = "pydantic" },
     { name = "pypdf" },
     { name = "qrcode" },
+    { name = "sherpa-onnx", marker = "platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version) or sys_platform != 'darwin'" },
     { name = "telethon" },
-]
-
-[package.optional-dependencies]
-voice = [
-    { name = "av" },
-    { name = "numpy" },
-    { name = "sherpa-onnx" },
 ]
 
 [package.dev-dependencies]
@@ -1218,14 +1214,14 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "av", marker = "extra == 'voice'", specifier = ">=19,<20" },
+    { name = "av", marker = "platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version) or sys_platform != 'darwin'", specifier = ">=19,<20" },
     { name = "keyring", specifier = ">=25.7.0" },
     { name = "mcp", specifier = ">=2.3,<3" },
-    { name = "numpy", marker = "extra == 'voice'", specifier = ">=2.5,<3" },
+    { name = "numpy", marker = "platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version) or sys_platform != 'darwin'", specifier = ">=2.5,<3" },
     { name = "pydantic", specifier = ">=2.14,<3" },
     { name = "pypdf", specifier = ">=7.4,<8" },
     { name = "qrcode", specifier = ">=8.2" },
-    { name = "sherpa-onnx", marker = "extra == 'voice'", specifier = ">=2.0.4,<3" },
+    { name = "sherpa-onnx", marker = "platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version) or sys_platform != 'darwin'", specifier = ">=2.0.4,<3" },
     { name = "telethon", specifier = ">=1.45,<2" },
 ]
 provides-extras = ["voice"]

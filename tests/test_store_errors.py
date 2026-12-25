@@ -112,7 +112,8 @@ async def test_every_tool_answers_with_the_store_text(
     expected = state(monkeypatch)
     server = build_server(no_client)
     names = {tool.name for tool in await server.list_tools()}
-    assert names == {*ARGUMENTS, "status"}
+    # Changed on purpose by spec 046: the two tools of the speech model need no sign-in.
+    assert names == {*ARGUMENTS, "status", "voice_model_download", "voice_model_status"}
     answers = {
         name: text_of(await server.call_tool(name, arguments))
         for name, arguments in ARGUMENTS.items()

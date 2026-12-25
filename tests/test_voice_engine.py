@@ -1,4 +1,4 @@
-"""Spec 044, slice 5: what needs the voice extra. Skipped as a whole without it. The sound files
+"""Spec 044, slice 5: what needs the speech packages. Skipped as a whole without it. The sound files
 are made here (a tone), so no model and no recording is needed.
 
 The last test runs the real child process with a real model. It is off unless
@@ -22,7 +22,7 @@ import pytest
 from tg_reader import voice, voice_child
 
 if any(importlib.util.find_spec(name) is None for name in ("av", "numpy", "sherpa_onnx")):
-    pytest.skip("the voice extra is not installed", allow_module_level=True)
+    pytest.skip("the speech packages are not installed", allow_module_level=True)
 
 av: Any = importlib.import_module("av")
 np: Any = importlib.import_module("numpy")

@@ -161,7 +161,7 @@ def test_setup_without_the_extra_downloads_nothing(
     monkeypatch.setattr(voice_model, "extra_installed", lambda: False)
     fetch = Fetch()
     code, said = setup(tmp_path, fetch)
-    assert code == 1 and fetch.urls == [] and said == [errors.VOICE_NOT_INSTALLED]
+    assert code == 1 and fetch.urls == [] and said == [errors.VOICE_UNAVAILABLE]
 
 
 def test_remove_deletes_the_model_only(tmp_path: Path) -> None:
@@ -179,7 +179,7 @@ def test_status_says_where_and_whether_installed(
 ) -> None:
     monkeypatch.setattr(voice_model, "extra_installed", lambda: False)
     said = status(tmp_path)
-    assert "Voice extra: not installed" in said and f"Folder: {tmp_path}" in said
+    assert "Speech packages: not installed" in said and f"Folder: {tmp_path}" in said
 
 
 def test_status_hashes_the_files(tmp_path: Path) -> None:
@@ -200,7 +200,7 @@ def test_the_local_engine_states_what_is_missing(
     (platforms.model_folder() / voice.OPTIONS_FILE).unlink()
     assert engine.problem() == errors.VOICE_NO_MODEL
     monkeypatch.setattr(voice_model, "extra_installed", lambda: False)
-    assert engine.problem() == errors.VOICE_NOT_INSTALLED
+    assert engine.problem() == errors.VOICE_UNAVAILABLE
 
 
 def test_the_real_files_are_pinned(monkeypatch: pytest.MonkeyPatch) -> None:

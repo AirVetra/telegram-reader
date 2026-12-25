@@ -1,6 +1,6 @@
 [project]
 name = "telegram-reader"
-version = "1.7.0"
+version = "1.8.0"
 description = "Unofficial read-only Telegram MCP server for your own account: no send, edit, delete or mark-as-read calls."
 requires-python = ">=3.13"
 readme = "README.md"
@@ -19,21 +19,24 @@ classifiers = [
     "Topic :: Communications :: Chat",
 ]
 dependencies = [
+    "av>=19,<20; sys_platform != 'darwin' or platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version)",
     "keyring>=25.7.0",
     "mcp>=2.3,<3",
+    "numpy>=2.5,<3; sys_platform != 'darwin' or platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version)",
     "pydantic>=2.14,<3",
     "pypdf>=7.4,<8",
     "qrcode>=8.2",
+    "sherpa-onnx>=2.0.4,<3; sys_platform != 'darwin' or platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version)",
     "telethon>=1.45,<2",
 ]
 
 [project.optional-dependencies]
-# Voice messages as text on the owner's computer (spec 044). Not part of the default install.
-voice = [
-    "av>=19,<20",
-    "numpy>=2.5,<3",
-    "sherpa-onnx>=2.0.4,<3",
-]
+# Empty since spec 046: the speech packages are dependencies, and commands with
+# telegram-reader[voice] still work. The markers leave them out on Apple-chip Macs
+# with macOS 13 or older (Darwin 20 to 22), where `av` has no ready package. They test
+# `platform_version` as plain text: an ordered comparison on the system release fails
+# the install on Linux with packaging 22 to 25 (pip up to 25.3).
+voice = []
 
 [project.scripts]
 tg-reader = "tg_reader.cli:main"

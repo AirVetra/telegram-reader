@@ -85,7 +85,7 @@ def test_a_replace_that_never_works_is_a_failed_write(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     windows(monkeypatch)
-    monkeypatch.setattr(call_log, "LOCK_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(call_log, "REPLACE_WAIT_SECONDS", 0.05)
     log = a_log(tmp_path / "log")
     log.write(line())
     refusing_replace(monkeypatch, 10_000)
@@ -158,7 +158,7 @@ def test_a_line_is_kept_when_the_clean_up_of_its_write_cannot_replace(
 ) -> None:
     """A write that is due for a clean-up must not lose its line because the file is open."""
     windows(monkeypatch)
-    monkeypatch.setattr(call_log, "LOCK_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(call_log, "REPLACE_WAIT_SECONDS", 0.05)
     clock = [NOW]
     folder = tmp_path / "log"
     log = CallLog(folder, lambda: clock[0], actions=["find_chats"])
@@ -200,10 +200,11 @@ def test_on_windows_a_writer_that_waits_behind_a_busy_one_loses_no_line(
 ) -> None:
     """Slow file operations, as on a Windows runner: one writer takes the lock again at once,
     so the other one waits far longer than one operation. The wait is longer than the real
-    2 s (tested below): a busy macOS runner stretches the sleeps, and one writer then holds
-    the lock for more than 2 s in total."""
+    2 s (tested by `test_held_lock_fails_after_2_s` in `tests/test_call_log.py`): a busy macOS
+    runner stretches the sleeps, and one writer then holds the lock for more than 2 s in
+    total."""
     windows(monkeypatch)
-    monkeypatch.setattr(call_log, "SLOW_LOCK_WAIT_SECONDS", 30.0)
+    monkeypatch.setattr(call_log, "LOCK_WAIT_SECONDS", 30.0)
     real = os.write
 
     def slow(fd: int, data: bytes) -> int:
@@ -219,14 +220,6 @@ def test_on_windows_a_writer_that_waits_behind_a_busy_one_loses_no_line(
 def test_two_writers_on_windows_many_times(tmp_path: Path) -> None:
     for round_ in range(40):
         assert two_writers(tmp_path / str(round_)) == ALL_SIXTY, f"round {round_}"
-
-
-def test_the_lock_waits_200_ms_on_macos_and_2_s_elsewhere(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(platforms, "system", lambda: "macos")
-    assert call_log._lock_wait() == 0.2
-    for name in ("windows", "linux"):
-        monkeypatch.setattr(platforms, "system", lambda name=name: name)
-        assert call_log._lock_wait() == 2.0
 
 
 # --- the record of known chats ---------------------------------------------------------------

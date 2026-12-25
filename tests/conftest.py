@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -62,6 +63,13 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ[secrets_store.TEST_MODE_ENV] = "1"
     secrets_store.forbid_real_keychain()
     keyring.set_keyring(SESSION_BACKEND)
+    # No test downloads anything (spec 046). Set for the whole run and never undone, so that a
+    # download thread that outlives its test cannot reach the network either.
+    urllib.request.OpenerDirector.open = _no_network  # type: ignore[method-assign]
+
+
+def _no_network(*_args: object, **_kwargs: object) -> None:
+    raise AssertionError("a test asked the network")
 
 
 @pytest.fixture(autouse=True)
