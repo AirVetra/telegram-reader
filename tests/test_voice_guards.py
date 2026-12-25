@@ -87,7 +87,7 @@ def test_the_readme_explains_the_model_and_names_the_licences() -> None:
         "NVIDIA",
         "Silero VAD",
         "MIT",
-        "synthetic",
+        "Accuracy on many real voices is not measured",
         "not tried through a real client on Windows and Linux",
     ):
         assert words in text, words

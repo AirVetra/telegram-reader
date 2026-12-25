@@ -395,7 +395,7 @@ are installed with the reader, and `telegram-reader[voice]` still works.
 
 1. Ask Claude what a voice message says. Claude asks whether to download the model.
 2. Say yes. Your app may ask you to allow `voice_model_download`.
-3. The download runs in the background: 13 seconds on a fast connection, minutes on a slow
+3. The download runs in the background: about 14 seconds on a fast connection, minutes on a slow
    one. Then Claude reads the message. No restart is needed. If Claude ends its answer
    before a slow download is done, ask again.
 
@@ -414,8 +414,8 @@ uvx telegram-reader voice status
 uvx telegram-reader voice remove
 ```
 
-With `uv tool` or a copy of the source code, the commands are `tg-reader voice setup`,
-`tg-reader voice status` and `tg-reader voice remove`.
+With `uv tool`, the commands are `tg-reader voice setup`, `tg-reader voice status` and
+`tg-reader voice remove`. In a copy of the source code, put `uv run` before them.
 
 **A message from someone else cannot say yes for you, with one exception.** In Claude
 Code, `voice_model_download` needs your approval on every call. Other apps may ignore that
@@ -435,8 +435,8 @@ What to expect:
   show an invented word, for example "Yeah.". A single very quiet word can be missed.
 - Accuracy on many real voices is not measured. Checked on 25 December 2026: on macOS, the
   whole way from the question to the text in the Claude desktop app; on GitHub's Windows and
-  Ubuntu computers, the real model with synthetic (computer) voices in English, German,
-  Spanish and French. Voice text was not tried through a real client on Windows and Linux.
+  Ubuntu computers, the download through the new tool and the real model with sample
+  recordings in English, German, Spanish and French. Voice text was not tried through a real client on Windows and Linux.
 - A separate short-lived process opens the audio. On macOS and Linux the helper process cannot write files.
   On Windows no limit does that. It is not a full sandbox on any system, so keep the
   packages up to date.
