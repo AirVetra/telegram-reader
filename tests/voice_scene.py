@@ -23,6 +23,7 @@ class Spoken:
     total: float = 0.0
     fail: Exception | None = None
     cut: bool = False
+    gaps: bool = False
 
 
 class Clock:
@@ -64,7 +65,7 @@ class FakeSession:
             engine.clock.now += remaining
             return voice.Heard(script.part, script.done, script.total, False, script.cut)
         engine.clock.now += script.cost
-        return voice.Heard(script.text, script.total, script.total, True, script.cut)
+        return voice.Heard(script.text, script.total, script.total, True, script.cut, script.gaps)
 
     async def close(self) -> None:
         self.engine.closed += 1
@@ -94,7 +95,11 @@ def add_speech(
         sender.name if sender else chat.name,
         None,
         caption,
-        media_label=f"[{words} message: {length}]" if words else "[photo]",
+        media_label=(
+            f"[audio: {length}]"
+            if speech == "audio"
+            else (f"[{words} message: {length}]" if words else "[photo]")
+        ),
         sender_source=sender,
         topic_id=topic,
         link=f"https://t.me/c/4200/{number}",

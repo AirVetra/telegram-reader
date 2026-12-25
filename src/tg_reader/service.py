@@ -4587,6 +4587,7 @@ class VoiceItem:
     text: str | None = None
     notice: str | None = None
     cut: bool = False  # only the first 5 minutes of the sound were read
+    gaps: bool = False  # a damaged part of the sound was left out
 
 
 @dataclass(frozen=True)
@@ -4601,11 +4602,11 @@ def _voice_item(message: MessageInfo, heard: voice.Heard) -> VoiceItem:
     text = voice.shorten(voice.clean(heard.text))
     if heard.complete:
         notice = None if text else errors.NO_WORDS
-        return VoiceItem(message, text or None, notice, heard.cut)
+        return VoiceItem(message, text or None, notice, heard.cut, heard.gaps)
     if not heard.done:
         return VoiceItem(message, notice=errors.NOT_READ_TIME)
     stopped = errors.stopped_after(voice.clock_words(heard.done), voice.clock_words(heard.total))
-    return VoiceItem(message, text or None, stopped)  # not read to its end: no cut line
+    return VoiceItem(message, text or None, stopped, gaps=heard.gaps)  # not to its end: no cut
 
 
 async def voice_text(
@@ -4621,10 +4622,10 @@ async def voice_text(
     clock: Callable[[], float] = time.monotonic,
     budget: float = voice.VOICE_BUDGET,
 ) -> VoiceResult:
-    """The words of 1 to 3 voice messages or round videos of a chat that is not excluded and not
-    closed (spec 044, functional 2.2 to 2.4). Order: the numbers, the chat and its access, the
-    engine, the facts of every message (an excluded topic refuses the call before any fetch),
-    then one message at a time: fetch and recognise."""
+    """The words of 1 to 3 voice messages, round videos or audio files of a chat that is not
+    excluded and not closed (spec 044, functional 2.2 to 2.4; spec 047). Order: the numbers,
+    the chat and its access, the engine, the facts of every message (an excluded topic refuses
+    the call before any fetch), then one message at a time: fetch and recognise."""
     query = validate_attachment_request(messages, None)
     missing: list[int] = []
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
@@ -4697,6 +4698,8 @@ async def voice_text(
                     notice = errors.SOUND_NOT_READ
                 except voice.EngineStopped:
                     notice = errors.ENGINE_STOPPED
+                except voice.TooMuchMemory:
+                    notice = errors.VOICE_TOO_MUCH_MEMORY
                 except voice.NoLimits:
                     notice = errors.VOICE_NO_LIMITS
                 except TgError:

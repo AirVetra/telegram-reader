@@ -30,12 +30,11 @@ TMP_NAME = "calls.log.tmp"
 FAILED_NAME = "calls.failed"  # present while the last write failed (technical spec 2.7)
 CLEAN_UP_EVERY = datetime.timedelta(hours=24)
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-LOCK_WAIT_SECONDS = 0.2
+# How long a writer tries for the lock. A writer that waits can miss every short gap of one that
+# writes again at once, so on a slow machine 0.2 s lost a line (specs 020 and 036).
+LOCK_WAIT_SECONDS = 2.0
 LOCK_STEP_SECONDS = 0.01
-# Where the file operations under the lock can be slow (seen on Windows and Linux), a writer
-# that waits can miss every short gap of one that writes again at once: its line was lost
-# after 0.2 s. macOS keeps 0.2 s (spec 020).
-SLOW_LOCK_WAIT_SECONDS = 2.0
+REPLACE_WAIT_SECONDS = 0.2  # Windows: another program has the log open
 
 # One line of the log (technical spec 2.2). The log command and the clean-up use it too.
 LINE_PATTERN = re.compile(
@@ -70,7 +69,7 @@ def state(folder: Path) -> Literal["ok", "not writable"]:
 
 def _replace(tmp: Path, path: Path) -> None:
     """`os.replace`, tried again on Windows while another process has the log open."""
-    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    deadline = time.monotonic() + REPLACE_WAIT_SECONDS
     while True:
         try:
             os.replace(tmp, path)
@@ -79,10 +78,6 @@ def _replace(tmp: Path, path: Path) -> None:
             if platforms.system() != "windows" or time.monotonic() >= deadline:
                 raise
             time.sleep(LOCK_STEP_SECONDS)
-
-
-def _lock_wait() -> float:
-    return LOCK_WAIT_SECONDS if platforms.system() == "macos" else SLOW_LOCK_WAIT_SECONDS
 
 
 def _local_now() -> datetime.datetime:
@@ -403,7 +398,7 @@ class CallLog:
 
     @staticmethod
     def _lock(fd: int) -> None:
-        deadline = time.monotonic() + _lock_wait()
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
         while not platforms.try_lock(fd):
             if time.monotonic() >= deadline:
                 raise TimeoutError("the call log lock is busy")

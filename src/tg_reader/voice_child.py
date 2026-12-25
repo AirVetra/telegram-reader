@@ -10,9 +10,11 @@ connections.
 Entry: `python -I -B -m tg_reader.voice_child`. Standard input: one JSON line
 (`{"model": <folder>}`), then for each message a line with a length and that many bytes.
 Standard output: for each message `{"total": seconds}` (with `"cut": true` when the sound is
-longer than is decoded), one `{"piece": text, "done": seconds}` per piece and `{"end": true}`,
-or `{"fail": "unreadable" | "no_limits"}`. The pieces done stay with the parent when it kills
-the process at the deadline. The parent side is `ChildSession`.
+longer than is decoded and `"gaps": true` when a part could not be read), one
+`{"piece": text, "done": seconds}` per piece and `{"end": true}`, or
+`{"fail": "unreadable" | "no_limits"}`. The pieces done stay with the parent when it kills the
+process at the deadline. The parent side is `ChildSession`; on macOS and Linux it also watches
+the memory of the child and kills it above a limit (spec 047).
 
 The engine, FFmpeg and numpy are imported only here, in the child, and only when a message is
 read, so no default install needs them.
@@ -29,7 +31,7 @@ import sys
 from pathlib import Path
 from typing import IO, Any, Protocol, TextIO
 
-from tg_reader import platforms, voice, windows_job
+from tg_reader import platforms, voice, voice_check, windows_job
 
 THREADS = min(4, os.cpu_count() or 1)
 CPU_SECONDS = 4 * int(voice.VOICE_BUDGET) + 30
@@ -45,6 +47,21 @@ VAD_PAD = 16 * 512
 # lost real short or quiet words and removed few invented ones; 0.9 removed under half of the
 # invented ones and lost the most real words.
 VAD_THRESHOLD = 0.5
+# What FFmpeg may do while it opens a file from outside. Without the first it decodes cover
+# pictures and video tracks (1 MB of file, over 1 GB of memory); each stream also costs memory.
+MAX_STREAMS = 64
+OPEN_OPTIONS = {"max_pixels": "1", "max_streams": str(MAX_STREAMS)}
+MAX_BAD_PACKETS = 1_000  # damaged packets skipped before the reading of a file stops
+MAX_SHAPES = 32  # changes of rate or channels in one file, as in files joined together
+# The parent's limits on macOS and Linux (Windows has its job limit). While a file is opened
+# and decoded the child may grow by this much; a model already loaded is not counted again.
+DECODE_GROWTH = 384 * 1024**2
+MEMORY_CEILING = 2560 * 1024**2  # with the model; the peak seen is 1.6 GB
+WATCH_EVERY = 0.02  # seconds between two looks
+MAX_ZERO_TAIL = 64 * 1024  # bytes of zeros at the end of a stream that may be no sound
+# Seconds by which the clock of a file may run ahead of the sound before a part is called
+# missing. FFmpeg drops some damaged parts itself; only the times of the frames after show it.
+MAX_CLOCK_JUMP = 0.1
 BAD_END = "speech engine ended without an answer"
 
 _log = logging.getLogger(__name__)
@@ -54,6 +71,8 @@ _log = logging.getLogger(__name__)
 
 
 class Parts(Protocol):
+    gaps: bool  # a part of the sound of the last `decode` could not be read
+
     def decode(self, data: bytes) -> Any:
         """One channel of samples at `voice.RATE`; `voice.Unreadable` if there is none. One
         sample more than `voice.DECODE_SECONDS` says that sound was dropped."""
@@ -72,38 +91,99 @@ class SherpaParts:
     def __init__(self, model: Path) -> None:
         self.model = model
         self._recognizer: Any = None
+        self.gaps = False
 
     def decode(self, data: bytes) -> Any:
-        demuxer = voice.container_format(data)
-        if demuxer is None:
-            raise voice.Unreadable
+        self.gaps = False
+        data, demuxer = voice_check.prepare(data)
+        # FFmpeg skips a long run of zeros at the end of a stream without a word.
+        if demuxer in ("mp3", "aac") and _zeros_at_end(data) > MAX_ZERO_TAIL:
+            self.gaps = True
         av: Any = importlib.import_module("av")
         np: Any = importlib.import_module("numpy")
         cap = voice.DECODE_SECONDS * voice.RATE
         chunks: list[Any] = []
-        count = 0
         try:
             # The demuxer is forced: a file cannot make FFmpeg treat it as a playlist that
             # opens other files or addresses.
-            with av.open(io.BytesIO(data), mode="r", format=demuxer) as container:
-                resampler = av.AudioResampler(format="s16", layout="mono", rate=voice.RATE)
-                for frame in container.decode(container.streams.audio[0]):
-                    if not voice.frame_allowed(frame.sample_rate, frame.samples):
-                        raise voice.Unreadable
-                    for out in resampler.resample(frame):
-                        chunks.append(out.to_ndarray()[0])
-                        count += len(chunks[-1])
-                    if count > cap:
-                        break
-                else:
-                    chunks.extend(out.to_ndarray()[0] for out in resampler.resample(None))
-        except MemoryError:
+            with av.open(
+                io.BytesIO(data), mode="r", format=demuxer, options=OPEN_OPTIONS
+            ) as container:
+                self._decode_stream(av, container, chunks, cap)
+        except av.error.MemoryError as exc:  # FFmpeg's word for "too many streams" too
+            raise voice.Unreadable from exc
+        except (MemoryError, voice.Unreadable):
             raise
         except Exception as exc:  # noqa: BLE001 - any failure of a foreign file is that file's
-            raise voice.Unreadable from exc
+            if not chunks:
+                raise voice.Unreadable from exc
+            self.gaps = True  # what was read before the damage is kept
         if not chunks:
             raise voice.Unreadable
         return np.concatenate(chunks)[: cap + 1].astype(np.float32) / 32768
+
+    def _decode_stream(self, av: Any, container: Any, chunks: list[Any], cap: int) -> None:
+        """Add the samples of the first audio stream to `chunks`, up to just over `cap`. A
+        packet that cannot be decoded is skipped."""
+        resampler: Any = None
+        shape: tuple[object, ...] = ()
+        count = bad = shapes = 0
+        tail = False  # a packet that is no sound was skipped; more sound makes it a gap
+        zeros = 0  # of those packets
+        clock: float | None = None  # where the last frame ended, in the times of the file
+
+        def take(frames: list[Any]) -> None:
+            nonlocal count
+            for out in frames:
+                chunks.append(out.to_ndarray()[0])
+                count += len(chunks[-1])
+
+        for packet in container.demux(container.streams.audio[0]):
+            try:
+                frames = packet.decode()
+            except av.error.MemoryError:
+                raise
+            except av.error.FFmpegError:
+                skipped = bytes(packet)
+                if _is_no_sound(skipped):
+                    tail = True
+                    zeros += skipped.count(0)
+                    self.gaps |= zeros > MAX_ZERO_TAIL
+                else:
+                    self.gaps = True
+                bad += 1
+                if bad > MAX_BAD_PACKETS:
+                    break
+                continue
+            for frame in frames:
+                if not voice.frame_allowed(frame.sample_rate, frame.samples):
+                    self.gaps = True  # left out; a file of only such frames gives no sound
+                    continue
+                self.gaps |= tail
+                length = frame.samples / frame.sample_rate
+                if frame.pts is not None and frame.time_base is not None:
+                    start = float(frame.pts * frame.time_base)
+                    # Back is no gap: joined files start their clocks again.
+                    self.gaps |= clock is not None and start - clock > MAX_CLOCK_JUMP
+                    clock = start + length
+                elif clock is not None:
+                    clock += length
+                found = (frame.sample_rate, frame.format.name, frame.layout.name)
+                if found != shape:  # one resampler takes one shape only
+                    shapes += 1
+                    if shapes > MAX_SHAPES:
+                        self.gaps = True
+                        return
+                    if resampler is not None:
+                        take(resampler.resample(None))
+                    resampler = av.AudioResampler(format="s16", layout="mono", rate=voice.RATE)
+                    shape = found
+                frame.pts = None  # joined files start their clocks again
+                take(resampler.resample(frame))
+                if count > cap:
+                    return
+        if resampler is not None:
+            take(resampler.resample(None))
 
     def pauses(self, samples: Any) -> list[tuple[int, int]]:
         sherpa: Any = importlib.import_module("sherpa_onnx")
@@ -155,6 +235,18 @@ class SherpaParts:
         return str(stream.result.text).strip()
 
 
+def _is_no_sound(packet: bytes) -> bool:
+    """Zeros or a tag of the APE kind, as they can stand at the end of an MP3 file."""
+    return not packet.strip(b"\0") or b"APETAGEX" in packet
+
+
+def _zeros_at_end(data: bytes) -> int:
+    """How many zero bytes end the stream, before an old MP3 tag of 128 bytes if there is one."""
+    end = len(data) - 128 if data[-128:-125] == b"TAG" else len(data)
+    sound = data[:end].rstrip(b"\0")
+    return end - len(sound)
+
+
 def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
     """Read one message after another from `source` until its end."""
 
@@ -172,7 +264,8 @@ def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
         cap = voice.DECODE_SECONDS * voice.RATE
         cut = len(samples) > cap
         samples = samples[:cap]
-        say(total=len(samples) / voice.RATE, **({"cut": True} if cut else {}))
+        marks = {"cut": cut, "gaps": parts.gaps}
+        say(total=len(samples) / voice.RATE, **{name: True for name, on in marks.items() if on})
         for start, end in voice.cut_ranges(parts.pauses(samples), len(samples)):
             text = parts.recognize(samples[start:end])[:MAX_PIECE_TEXT]
             say(piece=text, done=end / voice.RATE)
@@ -240,6 +333,41 @@ async def _send(stdin: asyncio.StreamWriter, *payload: bytes) -> None:
         pass  # the child ended; its missing answer tells the rest
 
 
+class _Watch:
+    """The parent's look at the memory of the child while one message is read."""
+
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        start = platforms.memory_of(proc.pid)
+        self.limit = (start or 0) + DECODE_GROWTH
+        self.over = False
+        self._proc = proc
+        self.task = asyncio.create_task(self._look()) if start is not None else None
+
+    def decoded(self) -> None:
+        """The file is open and decoded; the speech model may be loaded now."""
+        self.limit = MEMORY_CEILING
+
+    async def _look(self) -> None:
+        over = False  # at the last look
+        while (used := platforms.memory_of(self._proc.pid)) is not None:
+            if used <= self.limit:
+                over = False
+            elif over:
+                self.over = True
+                with contextlib.suppress(ProcessLookupError):
+                    self._proc.kill()
+                return
+            else:
+                # The child loads the model right after it says so. If the event loop was
+                # blocked, that line may still wait: the reading task takes it first.
+                over = True
+            await asyncio.sleep(WATCH_EVERY)
+
+    def stop(self) -> None:
+        if self.task is not None:
+            self.task.cancel()
+
+
 class ChildSession:
     """One call's child process: started at the first message, fed one message at a time,
     killed at the deadline or on a cancel, and started anew after it failed."""
@@ -272,10 +400,11 @@ class ChildSession:
         pieces: list[str] = []
         count = kept = 0
         done = total = 0.0
-        cut = keep = False
+        cut = gaps = keep = False
+        watch = _Watch(proc)
 
         def heard(done: float, complete: bool) -> voice.Heard:
-            return voice.Heard("\n".join(pieces), done, total, complete, cut)
+            return voice.Heard("\n".join(pieces), done, total, complete, cut, gaps)
 
         try:
             async with asyncio.timeout(remaining):
@@ -294,11 +423,13 @@ class ChildSession:
                     elif "total" in answer:
                         total = _seconds(answer["total"])
                         cut = answer.get("cut") is True
+                        gaps = answer.get("gaps") is True
+                        watch.decoded()
                     elif answer.get("end") is True:
-                        keep = True
+                        keep = not watch.over
                         return heard(total, complete=True)
                     elif answer["fail"] == "unreadable":
-                        keep = True
+                        keep = not watch.over
                         raise voice.Unreadable
                     elif answer["fail"] == "no_limits":
                         raise voice.NoLimits
@@ -307,10 +438,13 @@ class ChildSession:
         except TimeoutError:
             return heard(done, complete=False)
         except (ValueError, KeyError, TypeError, RecursionError, OverflowError):
+            if watch.over:  # it was stopped here: no answer is its own doing
+                raise voice.TooMuchMemory from None
             _log.warning(BAD_END)
             raise voice.EngineStopped from None
         finally:
             feeder.cancel()
+            watch.stop()
             if not keep:
                 await self.close()
 

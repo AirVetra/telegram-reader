@@ -97,7 +97,10 @@ def test_stdout_is_only_json_rpc_and_the_wait_notice_is_on_stderr() -> None:
         "search_public_posts",
         "unread_chats",
     }
-    assert all(t["annotations"]["readOnlyHint"] is True for t in tools)
+    # Changed on purpose by spec 046: the download of the speech model is not read only.
+    assert [t["name"] for t in tools if t["annotations"]["readOnlyHint"] is not True] == [
+        "voice_model_download"
+    ]
 
     result = by_id[3]["result"]
     assert not result.get("isError")

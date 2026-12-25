@@ -1,4 +1,4 @@
-"""Spec 044, slice 5: what needs the voice extra. Skipped as a whole without it. The sound files
+"""Spec 044, slice 5: what needs the speech packages. Skipped as a whole without it. The sound files
 are made here (a tone), so no model and no recording is needed.
 
 The last test runs the real child process with a real model. It is off unless
@@ -10,19 +10,22 @@ import importlib.util
 import io
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import unix_only
 
 from tg_reader import voice, voice_child
 
 if any(importlib.util.find_spec(name) is None for name in ("av", "numpy", "sherpa_onnx")):
-    pytest.skip("the voice extra is not installed", allow_module_level=True)
+    pytest.skip("the speech packages are not installed", allow_module_level=True)
 
 av: Any = importlib.import_module("av")
 np: Any = importlib.import_module("numpy")
@@ -260,3 +263,227 @@ async def test_one_quiet_word_is_heard(
     quiet = (loud * 10 ** (decibels / 20)).astype(np.float32)
     heard = await said(encode(quiet, voice.RATE, "ogg", "libopus"))
     assert heard.lower().strip(" .!?") == expected
+
+
+# --- spec 047: audio files -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("container", "codec", "rate"),
+    [
+        ("mp3", "libmp3lame", 44_100),
+        ("ipod", "aac", 44_100),
+        ("ipod", "alac", 44_100),
+        ("adts", "aac", 44_100),
+        ("ogg", "libopus", 48_000),
+        ("wav", "pcm_s16le", 8_000),
+        ("wav", "pcm_s16le", 44_100),
+        ("flac", "flac", 96_000),
+    ],
+)
+def test_the_formats_of_audio_files_are_decoded(
+    parts: voice_child.SherpaParts, container: str, codec: str, rate: int
+) -> None:
+    samples = parts.decode(audio_file(tone(2.0, rate), rate, container, codec))
+    assert samples.ndim == 1 and not parts.gaps
+    assert abs(len(samples) / voice.RATE - 2.0) < 0.2
+    assert float(np.abs(samples).max()) > 0.1
+
+
+def audio_file(samples: Any, rate: int, container: str, codec: str) -> bytes:
+    """Like `encode`, for codecs that want their own sample format."""
+    out = io.BytesIO()
+    with av.open(out, mode="w", format=container) as file:
+        stream = file.add_stream(codec, rate=rate)
+        stream.layout = "mono"
+        wanted = stream.codec_context.codec.audio_formats[0].name
+        size = stream.codec_context.frame_size or 1024
+        resampler = av.AudioResampler(format=wanted, layout="mono", rate=rate, frame_size=size)
+        frame = av.AudioFrame.from_ndarray(
+            (samples * 32767).astype(np.int16).reshape(1, -1), format="s16", layout="mono"
+        )
+        frame.sample_rate = rate
+        for piece in [*resampler.resample(frame), *resampler.resample(None)]:
+            for packet in stream.encode(piece):
+                file.mux(packet)
+        for packet in stream.encode(None):
+            file.mux(packet)
+    return out.getvalue()
+
+
+def test_an_amr_recording_is_decoded(parts: voice_child.SherpaParts) -> None:
+    # 100 frames of 20 ms, mode 12.2 kbit/s: the bytes of a phone recorder.
+    samples = parts.decode(b"#!AMR\n" + (b"\x3c" + bytes(31)) * 100)
+    assert abs(len(samples) / voice.RATE - 2.0) < 0.2
+
+
+def wav(
+    rate: int = 16_000, channels: int = 1, data: bytes = bytes(32_000), size: int = -1
+) -> bytes:
+    """A WAV file with a header that can lie about the length of its data."""
+    fmt = struct.pack(
+        "<HHIIHH", 1, channels, rate, rate * channels * 2 % 2**32, channels * 2 % 2**16, 16
+    )
+    length = len(data) if size < 0 else size
+    body = b"WAVEfmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", length) + data
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+@pytest.mark.parametrize("size", [0xFFFF_FFF0, 2])
+def test_a_wrong_declared_length_does_not_get_past_the_bytes(
+    parts: voice_child.SherpaParts, size: int
+) -> None:
+    samples = parts.decode(wav(size=size))
+    assert len(samples) <= voice.RATE
+
+
+def test_a_long_file_with_a_short_declared_length_is_still_capped(
+    parts: voice_child.SherpaParts,
+) -> None:
+    seconds = voice.DECODE_SECONDS + 30
+    data = wav(8_000, data=bytes(2 * 8_000 * seconds), size=16_000)
+    assert len(parts.decode(data)) <= voice.DECODE_SECONDS * voice.RATE + 1
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        wav(rate=2_000_000_000),
+        wav(rate=1_000_000),
+        wav(rate=100),
+        wav(channels=65),
+        wav(channels=65_535),
+        wav()[:30],
+        b"fLaC" + bytes(200),
+        b"#!AMR\n",
+        b"\xff\xf1" + bytes(200),
+    ],
+    ids=[
+        "rate-2GHz",
+        "rate-1MHz",
+        "rate-100Hz",
+        "65-channels",
+        "65535-channels",
+        "cut-header",
+        "damaged-flac",
+        "empty-amr",
+        "damaged-aac",
+    ],
+)
+def test_damaged_and_lying_audio_files_are_unreadable(
+    parts: voice_child.SherpaParts, data: bytes
+) -> None:
+    with pytest.raises(voice.Unreadable):
+        parts.decode(data)
+
+
+def png(side: int) -> bytes:
+    """A blank picture of `side` x `side` pixels; small as a file, large once decoded."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    packer = zlib.compressobj(9)
+    row = bytes(1 + side * 4)
+    packed = b"".join(packer.compress(row) for _ in range(side)) + packer.flush()
+    head = struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", packed) + chunk(b"IEND", b"")
+    )
+
+
+def flac_with_covers(covers: int, side: int) -> bytes:
+    flac = audio_file(tone(2.0, 48_000), 48_000, "flac", "flac")
+    picture = png(side)
+    block = (
+        struct.pack(">II", 3, 9)
+        + b"image/png"
+        + struct.pack(">IIIIII", 0, 0, 0, 0, 0, len(picture))
+        + picture
+    )
+    # After the stream description (4 bytes of block header, 34 of data).
+    last = flac[4] & 0x80
+    blocks = [bytes([6]) + len(block).to_bytes(3, "big") + block for _ in range(covers)]
+    blocks[-1] = bytes([6 | last]) + blocks[-1][1:]
+    return flac[:4] + bytes([flac[4] & 0x7F]) + flac[5:42] + b"".join(blocks) + flac[42:]
+
+
+def video_and_sound(side: int) -> bytes:
+    """An MP4 with a picture track of `side` x `side` pixels before its sound."""
+    out = io.BytesIO()
+    with av.open(out, mode="w", format="mp4") as file:
+        video = file.add_stream("libx264", rate=1)
+        video.width, video.height, video.pix_fmt = side, side, "yuv420p"
+        sound = file.add_stream("aac", rate=48_000)
+        sound.layout = "mono"
+        frame = av.VideoFrame(side, side, "yuv420p")
+        for plane in frame.planes:
+            plane.update(bytes(plane.buffer_size))
+        for packet in [*video.encode(frame), *video.encode(None)]:
+            file.mux(packet)
+        resampler = av.AudioResampler(format="fltp", layout="mono", rate=48_000, frame_size=1024)
+        samples = av.AudioFrame.from_ndarray(
+            (tone(2.0) * 32767).astype(np.int16).reshape(1, -1), format="s16", layout="mono"
+        )
+        samples.sample_rate = 48_000
+        for piece in [*resampler.resample(samples), *resampler.resample(None)]:
+            for packet in sound.encode(piece):
+                file.mux(packet)
+        for packet in sound.encode(None):
+            file.mux(packet)
+    return out.getvalue()
+
+
+PEAK = """
+import resource, sys
+from pathlib import Path
+from tg_reader import voice, voice_child
+data = Path(sys.argv[1]).read_bytes()
+samples = voice_child.SherpaParts(Path(".")).decode(data)
+if sys.platform == "linux":  # ru_maxrss there starts with the memory of the parent
+    with open("/proc/self/status") as status:
+        peak = next(int(x.split()[1]) for x in status if x.startswith("VmHWM"))
+else:
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+print(len(samples) // voice.RATE, peak // (1024 if sys.platform == "darwin" else 1))
+"""
+
+
+@unix_only
+@pytest.mark.parametrize(
+    "make",
+    [lambda: flac_with_covers(6, 12_000), lambda: video_and_sound(8192)],
+    ids=["cover-pictures", "video-inside"],
+)
+def test_pictures_in_an_audio_file_are_not_decoded(tmp_path: Path, make: Any) -> None:
+    """macOS and Linux set no memory limit; a few hundred KB must not take gigabytes."""
+    file = tmp_path / "file.bin"
+    file.write_bytes(make())
+    done = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", PEAK, str(file)], capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+    seconds, kilobytes = map(int, done.stdout.split())
+    assert seconds == 2
+    assert kilobytes < 150 * 1024
+
+
+def test_a_file_with_too_many_streams_is_unreadable(parts: voice_child.SherpaParts) -> None:
+    """Each stream costs memory. FFmpeg says `MemoryError` at the limit; that is the file's
+    fault, not a computer that is short of memory."""
+    out = io.BytesIO()
+    with av.open(out, mode="w", format="mp4") as file:
+        streams = [file.add_stream("aac", rate=48_000) for _ in range(voice_child.MAX_STREAMS + 1)]
+        for stream in streams:  # all before the first packet opens the file
+            stream.layout = "mono"
+        for stream in streams:
+            frame = av.AudioFrame.from_ndarray(
+                np.zeros((1, 1024), np.float32), format="fltp", layout="mono"
+            )
+            frame.sample_rate = 48_000
+            for packet in [*stream.encode(frame), *stream.encode(None)]:
+                file.mux(packet)
+    with pytest.raises(voice.Unreadable):
+        parts.decode(out.getvalue())

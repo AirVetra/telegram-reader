@@ -206,9 +206,12 @@ async def test_the_tool_list_offers_search_public_posts_as_a_fifth_read_only_act
         "search_public_posts",
         "unread_chats",
     }
-    assert all(
-        t.annotations is not None and t.annotations.read_only_hint is True for t in tools.values()
-    )
+    # Changed on purpose by spec 046: the download of the speech model is not read only.
+    assert [
+        name
+        for name, t in tools.items()
+        if t.annotations is None or t.annotations.read_only_hint is not True
+    ] == ["voice_model_download"]
     tool = tools["search_public_posts"]
     description = tool.description or ""
     assert "Public Telegram channels" in description

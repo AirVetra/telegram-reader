@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import unix_only
 
-from tg_reader import voice, voice_child
+from tg_reader import platforms, voice, voice_child
 
 if sys.platform != "win32":
     import resource
@@ -35,6 +35,24 @@ while True:
         break
     data = inp.read(int(line))
     word = data.split()[0]
+    if word == b"hog":
+        held = b"x" * (300 * 1024 * 1024)
+        time.sleep(30)
+    if word == b"hoglate":
+        say(total=1.0)
+        held = b"x" * (300 * 1024 * 1024)
+        time.sleep(0.3)
+        say(end=True)
+        continue
+    if word == b"hogunreadable":
+        held = b"x" * (300 * 1024 * 1024)
+        time.sleep(0.5)
+        say(fail="unreadable")
+        continue
+    if word == b"gaps":
+        say(total=1.0, gaps=True)
+        say(end=True)
+        continue
     if word == b"die":
         os._exit(3)
     if word == b"junk":
@@ -241,6 +259,8 @@ async def test_cancel_kills_the_child(pids: list[int], tmp_path: Path) -> None:
 
 
 class Parts:
+    gaps = False
+
     """Scripted decoder, voice detector and recogniser over a list of "samples"."""
 
     def __init__(self, samples: int, speech: list[tuple[int, int]]) -> None:
@@ -362,6 +382,13 @@ def test_an_unreadable_sound_does_not_end_the_loop() -> None:
         (b"\x00\x00\x00\x20ftypisom", "mp4"),
         (b"ID3\x04rest", "mp3"),
         (b"\xff\xfbrest", "mp3"),
+        (b"\xff\xf1rest", "aac"),  # spec 047: AAC without a container, not MP3
+        (b"\xff\xf9rest", "aac"),
+        (b"RIFF\x24\x00\x00\x00WAVEfmt ", "wav"),
+        (b"RIFF\x24\x00\x00\x00AVI LIST", None),
+        (b"fLaCrest", "flac"),
+        (b"#!AMR\nrest", "amr"),
+        (b"#!AMR-WB\nrest", "amr"),
         (b"#EXTM3U\nhttp://example.invalid/x", None),
         (b"ffconcat version 1.0\nfile /etc/passwd", None),
         (b"", None),
@@ -395,3 +422,111 @@ def test_windows_limits_are_larger(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(voice_child.windows_job, "limit_self", lambda dll, **kw: seen.update(kw))
     voice_child.set_limits()
     assert seen["memory_bytes"] == 4 * 1024**3
+
+
+# --- spec 047: the memory of the child, watched by the parent --------------------------------
+
+watched = pytest.mark.skipif(sys.platform == "win32", reason="Windows has a job limit")
+MB = 1024 * 1024
+
+
+@watched
+def test_the_memory_of_a_process_can_be_read() -> None:
+    before = platforms.memory_of(os.getpid())
+    held = b"x" * (100 * MB)
+    after = platforms.memory_of(os.getpid())
+    assert before is not None and after is not None and after - before > 80 * MB
+    del held
+
+
+@watched
+async def test_a_child_that_takes_too_much_memory_is_killed_and_the_next_one_reads(
+    monkeypatch: pytest.MonkeyPatch, pids: list[int], tmp_path: Path
+) -> None:
+    monkeypatch.setattr(voice_child, "DECODE_GROWTH", 100 * MB)
+    session = voice_child.ChildSession(tmp_path)
+    try:
+        with pytest.raises(voice.TooMuchMemory):
+            await session.read(b"hog", 20)
+        assert is_gone(pids[0])
+        assert (await session.read(b"word", 20)).complete
+    finally:
+        await session.close()
+
+
+@watched
+async def test_recognition_has_the_larger_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(voice_child, "DECODE_GROWTH", 100 * MB)
+    session = voice_child.ChildSession(tmp_path)
+    try:
+        assert (await session.read(b"hoglate", 20)).complete
+        monkeypatch.setattr(voice_child, "MEMORY_CEILING", 100 * MB)
+        with pytest.raises(voice.TooMuchMemory):
+            await session.read(b"hoglate", 20)
+    finally:
+        await session.close()
+
+
+async def test_gaps_in_the_sound_are_reported(tmp_path: Path) -> None:
+    session = voice_child.ChildSession(tmp_path)
+    try:
+        assert (await session.read(b"gaps", 20)).gaps
+    finally:
+        await session.close()
+
+
+@watched
+async def test_a_killed_child_is_not_used_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The answer can be on its way when the child is stopped."""
+    monkeypatch.setattr(voice_child, "DECODE_GROWTH", 100 * MB)
+    session = voice_child.ChildSession(tmp_path)
+    try:
+        with pytest.raises((voice.TooMuchMemory, voice.Unreadable)):
+            await session.read(b"hogunreadable", 20)
+        assert (await session.read(b"word", 20)).complete
+    finally:
+        await session.close()
+
+
+class Grown:
+    """A process whose memory is over the first limit, but under the one for recognition."""
+
+    pid = 0
+    killed = False
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def grown(monkeypatch: pytest.MonkeyPatch) -> Grown:
+    sizes = iter([0])
+    used = voice_child.DECODE_GROWTH + 1
+    monkeypatch.setattr(voice_child.platforms, "memory_of", lambda pid: next(sizes, used))
+    return Grown()
+
+
+async def test_a_waiting_total_line_is_taken_before_the_kill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a blocked event loop the watch can run before the reading task."""
+    proc = grown(monkeypatch)
+    watch = voice_child._Watch(proc)  # type: ignore[arg-type]
+    await asyncio.sleep(0)  # the watch looks first
+    watch.decoded()
+    await asyncio.sleep(5 * voice_child.WATCH_EVERY)
+    watch.stop()
+    assert not proc.killed and not watch.over
+
+
+async def test_a_process_that_stays_over_the_limit_is_stopped_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proc = grown(monkeypatch)
+    watch = voice_child._Watch(proc)  # type: ignore[arg-type]
+    await asyncio.sleep(5 * voice_child.WATCH_EVERY)
+    watch.stop()
+    assert proc.killed and watch.over

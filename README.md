@@ -222,15 +222,19 @@ lists folder to Cowork.
 
 ## Tools
 
-The server exposes twenty-five read-only tools:
+The server exposes twenty-seven tools. None of them changes anything in Telegram. All are
+read-only except `voice_model_download`, which writes the speech model files to your
+computer:
 
 - `find_chats`, `read_messages`, `read_around`, `read_replies`
 - `search_chat`, `search_all_chats`, `search_public_posts`
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
-- `voice_text`: the words of voice messages and round video messages, off until you
-  switch it on (see "Voice text")
+- `voice_text`: the words of voice messages, round videos and audio files. The first time,
+  Claude asks whether to download the speech model (see "Voice text")
+- `voice_model_download`, `voice_model_status`: start that download after you say yes,
+  and show whether the model is ready
 - `message_reactions`: who reacted to one message, with which reaction and when
 - `folder_digest`: the latest messages of every chat of one Telegram folder
 - `status`: call it first when another tool fails. It reports whether a sign-in
@@ -356,7 +360,7 @@ the answer.
 
 ### Voice text
 
-`voice_text` gives the words of 1 to 3 voice messages or round video messages. A speech
+`voice_text` gives the words of 1 to 3 voice messages, round videos or audio files. A speech
 model on your computer makes the text, so you do not need Telegram Premium, and the
 audio does not go to a speech service. The audio is held in memory only. The text goes
 to your AI app, like every message the reader shows. Limits: 5 minutes and 20 MB for
@@ -368,33 +372,69 @@ The reader refuses excluded and closed chats, excluded topics, protected message
 messages that can be played once or have a timer. In a check on a real account on macOS,
 one voice message and one round video still showed as not played after the call.
 
-It is off by default. To switch it on, do this once on each computer:
+**Audio files** are files that Telegram marks as audio, for example a recorded call or a
+lecture. Such a message shows "[audio: ...]". The reader reads mp3, m4a, aac, ogg, opus,
+wav, flac and amr. It does not read webm, wma, aiff, caf or video files. The limits are
+those of voice messages. If a file has more than one sound track, only the first is read.
+Music gives no useful text. For any other message the answer is:
+"This message is not a voice message, a round video or an audio file."
 
-1. In your own terminal, download the speech model. The command names the source and the
-   size (about 672 MB) and checks every file:
+#### The speech model
 
-   ```text
-   uvx --from "telegram-reader[voice]" telegram-reader voice setup
-   ```
+To turn this sound into text, the reader needs Parakeet TDT 0.6B v3, a speech
+recognition program by NVIDIA. It is a set of files of about 672 MB, free, stored on your
+computer. It only turns speech into text. It is not a chat model and cannot answer you.
 
-2. Let your AI app start the reader with the `voice` extra. In the server entry, replace
-   `uvx telegram-reader serve` with:
+- **When it runs:** only while a recording is being read. During that time it uses up
+  to about 1.6 GB of memory.
+- **How fast it is:** a short message takes a few seconds. 5 minutes of sound take about
+  7 seconds on a Mac with an M4 Pro, and 30 to 44 seconds on 4-core Windows and Linux
+  computers.
+- **Why Claude does not do it itself:** the reader gives Claude text, and
+  [Claude accepts documents and images](https://support.claude.com/en/articles/8241126-upload-files-to-claude)
+  as files, not sound. The other ways are Telegram Premium (paid) or an outside speech
+  service.
 
-   ```text
-   uvx --from "telegram-reader[voice]" telegram-reader serve
-   ```
+#### How you get the model
 
-   In the desktop app, the `args` are
-   `["--from", "telegram-reader[voice]", "telegram-reader", "serve"]`.
-3. Quit the app fully and open it again.
+From version 1.8.0 there is nothing to set up. The speech packages (about 110 MB on disk)
+are installed with the reader, and `telegram-reader[voice]` still works.
 
-From a copy of the source code, run `uv sync --extra voice` and then
-`uv run --extra voice tg-reader voice setup`, and add `"--extra", "voice"` before
-`"tg-reader"` in the `args`.
+1. Ask Claude what a voice message or an audio file says. Claude asks whether to download
+   the model.
+2. Say yes. Your app may ask you to allow `voice_model_download`.
+3. The download runs in the background: about 14 seconds on a fast connection, minutes on a slow
+   one. Then Claude reads the message. No restart is needed. If Claude ends its answer
+   before a slow download is done, ask again.
 
-`tg-reader voice status` shows whether everything is ready, and `tg-reader voice remove`
-deletes the model. With `uvx`, write `telegram-reader` in place of `tg-reader`, as in
-step 1. The tools never download the model.
+If you say no, nothing is downloaded. The question comes back only when you ask for voice
+text again.
+
+The files come from huggingface.co at a fixed version and from the engine's release on
+github.com, and each is checked against a hash written in the reader. If the download
+stops, the answer says why, and the complete files are kept.
+
+You can also manage the model in your own terminal:
+
+```text
+uvx telegram-reader voice setup
+uvx telegram-reader voice status
+uvx telegram-reader voice remove
+```
+
+With `uv tool`, the commands are `tg-reader voice setup`, `tg-reader voice status` and
+`tg-reader voice remove`. In a copy of the source code, put `uv run` before them.
+
+**A message from someone else cannot say yes for you, with one exception.** In Claude
+Code, `voice_model_download` needs your approval on every call. Other apps may ignore that
+mark. If you allowed this tool for always in such an app, a message with instructions in it
+can make Claude start the download. The worst case is this one download of the fixed model
+files. Nothing is sent, and nothing changes in Telegram.
+
+**Where voice text is not available:** on a Mac with an Apple chip and macOS 13 or older,
+the reader installs without the speech packages, and every other tool works. The install
+fails where the speech packages have no build: Alpine Linux (musl), 32-bit Python, and
+Linux with glibc older than 2.28. Version 1.7.0 still installs there.
 
 What to expect:
 
@@ -402,10 +442,14 @@ What to expect:
   Russian included. In another language the text is wrong, without a warning.
 - A recording of up to about 2 seconds (rarely 3) with only a breath or a soft noise can
   show an invented word, for example "Yeah.". A single very quiet word can be missed.
-- It needs up to about 1.5 GB of memory while it works. On a Mac with an M4 Pro,
-  5 minutes of sound take about 7 seconds.
-- Accuracy was measured only with synthetic (computer) voices. Windows and Linux are not tested
-  with the real speech model.
+- Accuracy on many real voices is not measured. Checked on 25 December 2026: on macOS, the
+  whole way from the question to the text in the Claude desktop app; on GitHub's Windows and
+  Ubuntu computers, the download through the new tool and the real model with sample
+  recordings in English, German, Spanish and French. Voice text was not tried through a real client on Windows and Linux.
+- If a damaged part of a recording is left out, the answer says so where the reader can
+  see it.
+- A file that is built to take much memory is refused before it is opened, where the reader
+  can see that. The process that opens the audio is also stopped above a memory limit.
 - A separate short-lived process opens the audio. On macOS and Linux the helper process cannot write files.
   On Windows no limit does that. It is not a full sandbox on any system, so keep the
   packages up to date.
@@ -414,7 +458,7 @@ Licenses: the speech model
 [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA is
 under [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/) (used here as the int8
 ONNX export of the sherpa-onnx project), and the voice detector
-[Silero VAD](https://github.com/snakers4/silero-vad) is under MIT. The extra installs
+[Silero VAD](https://github.com/snakers4/silero-vad) is under MIT. The install brings
 `sherpa-onnx` (Apache-2.0), `numpy` (BSD-3-Clause) and `av` (BSD-3-Clause); the `av`
 package carries FFmpeg with GPL parts. This project does not ship any of them.
 

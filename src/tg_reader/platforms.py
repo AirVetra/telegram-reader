@@ -156,3 +156,27 @@ def unlock(fd: int) -> None:
         import fcntl
 
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def memory_of(pid: int) -> int | None:
+    """Bytes of memory a process holds, compressed or swapped pages included, read without
+    starting a program. `None` when it cannot be read, and on Windows (spec 047)."""
+    if sys.platform == "darwin":
+        # `rusage_info_v0` of libproc: a 16-byte id, then 10 numbers of 8 bytes.
+        usage = (ctypes.c_uint64 * 12)()
+        library = ctypes.CDLL("/usr/lib/libproc.dylib")
+        if library.proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0:
+            return None
+        return int(usage[9])  # the physical footprint
+    if sys.platform == "linux":
+        try:
+            status = Path(f"/proc/{pid}/status").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            return None  # the process ended
+        sizes = [
+            int(line.split()[1])
+            for line in status.splitlines()
+            if line.startswith(("VmRSS:", "VmSwap:"))
+        ]
+        return 1024 * sum(sizes) if sizes else None
+    return None

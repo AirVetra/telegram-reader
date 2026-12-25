@@ -28,7 +28,14 @@ def texts(system: str) -> dict[str, str]:
 
 @pytest.mark.parametrize("system", ["windows", "linux"])
 def test_no_mac_words_outside_macos(system: str) -> None:
-    found = {k: v for k, v in texts(system).items() if "Mac" in v or "Keychain" in v}
+    # Changed on purpose by spec 046: the explanation of the speech model gives a time measured
+    # "on a Mac with an M4 Pro" next to the times of Windows and Linux computers.
+    measured = "on a Mac with an M4 Pro"
+    found = {
+        k: v
+        for k, v in texts(system).items()
+        if "Mac" in v.replace(measured, "") or "Keychain" in v
+    }
     assert found == {}
 
 

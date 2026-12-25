@@ -261,7 +261,7 @@ async def test_missing_numbers(fake, engine, tmp_path: Path) -> None:  # type: i
     assert text == "\n".join(errors.no_message_in_chat(n) for n in (500, 400))
 
 
-@pytest.mark.parametrize("problem", [errors.VOICE_NOT_INSTALLED, errors.VOICE_NO_MODEL])
+@pytest.mark.parametrize("problem", [errors.VOICE_UNAVAILABLE, errors.VOICE_NO_MODEL])
 async def test_setup_missing_asks_for_no_message(fake, engine, tmp_path: Path, problem) -> None:  # type: ignore[no-untyped-def]
     engine.broken = problem
     is_error, text = await ask(fake, engine, tmp_path, 57)

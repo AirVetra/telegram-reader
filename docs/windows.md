@@ -209,7 +209,7 @@ Add these rules to `%USERPROFILE%\.claude\settings.json`; merge them into the `p
 }
 ```
 
-The rules do not allow the reader's tools in advance, so Claude Code asks before it uses one. To stop these questions, add `"mcp__telegram-reader__*"` to `permissions.allow` yourself.
+The rules do not allow the reader's tools in advance, so Claude Code asks before it uses one. To stop these questions, add `"mcp__telegram-reader__*"` to `permissions.allow` yourself. One tool still asks each time: `voice_model_download`, which downloads the speech model.
 
 Limits of these rules. They match the text of a command, so they are a guard against accidents and against instructions hidden in chat text, not a security boundary. A command wrapped in another shell, a command built from variables, or a script is not caught. The `login` command also refuses to run without a terminal.
 

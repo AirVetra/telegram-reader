@@ -39,6 +39,8 @@ TOOL_ORDER = (
     "folder_digest",  # spec 034
     "attachment_text",
     "voice_text",  # spec 044
+    "voice_model_download",  # spec 046
+    "voice_model_status",  # spec 046
     "list_topics",
     "people_counts",
     "read_period",
