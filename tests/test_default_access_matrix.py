@@ -780,6 +780,11 @@ ACCEPTED_RESIDUAL_R3: dict[tuple[str, str, str], str] = {
         "unread_per_chat_named",
         "unread_per_chat_numbers",
         "unread_per_chat_folder",
+        # spec 034: the digest shows the same forward and sender lines as read_messages. These
+        # rows answered nothing (and so passed) while the clock was past their 24-hour period.
+        "folder_digest_family",
+        "folder_digest_all_groups",
+        "folder_digest_family_excluded_folder",
     )
 }
 
@@ -807,8 +812,10 @@ class _DatetimeType(type):
 @pytest.fixture
 def one_moment(monkeypatch: pytest.MonkeyPatch) -> None:
     """Both runs of a row read the same clock: a heading holds the current minute and a waiting
-    time the current hour, so two runs on either side of one would differ."""
-    moment = datetime.datetime.now(datetime.UTC)
+    time the current hour, so two runs on either side of one would differ. The clock stands just
+    after the world's messages, so a default period (`read_period`: 7 days) holds them on any
+    day the tests run."""
+    moment = WHEN + datetime.timedelta(hours=1)
 
     class Frozen(datetime.datetime, metaclass=_DatetimeType):
         @classmethod

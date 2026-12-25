@@ -373,6 +373,10 @@ pictures, SmartArt and comments are not read, and a hidden sheet or slide is onl
 named. A file can be at most 20 MB, and one request returns at most 15,000
 characters of each file. Files are read in memory and are not retained.
 
+If one of the requested messages is in an excluded topic of a group, the whole request
+is refused and no file is downloaded. Versions 1.6.0 and earlier did not check the topic
+here: update to 1.6.1 if you exclude single topics.
+
 ## Tests and development
 
 The test suite uses a scripted Telegram client and an in-memory keyring. It never
