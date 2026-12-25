@@ -378,7 +378,8 @@ your AI app can go on with it until all groups are checked.
 
 A message that arrives while the parts run can be missed. The answer says when groups got new
 messages in the meantime; ask again without `continue_from` to check them. A group that you
-read elsewhere between two parts can be shown twice.
+read elsewhere between two parts can be shown twice. New messages in an excluded topic can
+make a group count there, but neither the group nor the topic is named.
 
 ### Searching for links, files and photos
 
@@ -482,7 +483,7 @@ computer. It only turns speech into text. It is not a chat model and cannot answ
 - **How fast it is:** a short message takes a few seconds. 5 minutes of sound take about
   7 seconds on a Mac with an M4 Pro, and 30 to 44 seconds on 4-core Windows and Linux
   computers.
-- **Why Claude does not do it itself:** the reader gives Claude text, and
+- **Why Claude does not do it itself:** the reader gives Claude text and pictures, and
   [Claude accepts documents and images](https://support.claude.com/en/articles/8241126-upload-files-to-claude)
   as files, not sound. The other ways are Telegram Premium (paid) or an outside speech
   service.
