@@ -13,7 +13,7 @@ import enum
 import logging
 import re
 import struct
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, Protocol
@@ -76,6 +76,7 @@ from tg_reader.telegram.models import (
     EventInfo,
     EventKind,
     GlobalPage,
+    GroupSuccessors,
     Hit,
     Link,
     Me,
@@ -466,6 +467,13 @@ class TelegramPort(Protocol):
         the supergroup. No request."""
         ...
 
+    async def group_successors(self, numbers: Sequence[int]) -> GroupSuccessors:
+        """What became of these basic groups (spec 055; `messages.getChats`, by number
+        alone, at most 100 in a request). A batch with an invalid number is asked again in
+        halves. Raises `TgError("UnknownAnswerType")` for an answer it cannot
+        read, `NotAnswering` after 10 seconds without one."""
+        ...
+
     def export_peers(self) -> dict[int, Any]:
         """The chat number -> peer index built by `list_dialogs`, for a later client."""
         ...
@@ -601,6 +609,12 @@ async def _translating() -> AsyncIterator[None]:
         raise translated from exc
 
 
+GROUP_LOOKUP_BATCH = 100  # numbers in one `messages.getChats` (our choice, spec 055)
+GROUP_LOOKUP_TIMEOUT = 10  # seconds for one answer
+_INVALID_NUMBER = (errors.ChatIdInvalidError, errors.PeerIdInvalidError)
+_INPUT_CHANNELS = (types.InputChannel, types.InputChannelFromMessage)
+
+
 class TelethonReader:
     """`TelegramPort` backed by a Telethon client."""
 
@@ -717,6 +731,7 @@ class TelethonReader:
                         deleted=isinstance(entity, types.User) and entity.deleted is True,
                         protected=_is_protected(entity),
                         forum=_is_forum(entity),
+                        forbidden=isinstance(entity, types.ChatForbidden),
                     )
         return list(chats.values())
 
@@ -1843,6 +1858,58 @@ class TelethonReader:
 
     def upgraded_groups(self) -> dict[int, int]:
         return dict(self._upgraded)
+
+    async def group_successors(self, numbers: Sequence[int]) -> GroupSuccessors:
+        upgraded: dict[int, int] = {}
+        unexplained: set[int] = set()
+        async with _translating():
+            for start in range(0, len(numbers), GROUP_LOOKUP_BATCH):
+                batch = numbers[start : start + GROUP_LOOKUP_BATCH]
+                found = await self._chats_of_batch(batch)
+                for number in batch:
+                    match found.get(number):
+                        case types.Chat() as chat:
+                            target = chat.migrated_to
+                            if isinstance(target, _INPUT_CHANNELS):
+                                channel = types.PeerChannel(target.channel_id)
+                                upgraded[number] = utils.get_peer_id(channel)
+                            elif chat.deactivated or chat.left:
+                                unexplained.add(number)
+                        case None | types.ChatEmpty() | types.ChatForbidden():
+                            unexplained.add(number)
+                        case _:
+                            raise TgError("UnknownAnswerType")
+        return GroupSuccessors(upgraded, frozenset(unexplained))
+
+    async def _chats_of_batch(self, batch: Sequence[int]) -> dict[int, Any]:
+        """`_chats_by_number`, splitting a batch that Telegram refuses for an invalid number
+        in halves. A number refused alone is left out of the result."""
+        try:
+            return await self._chats_by_number(batch)
+        except _INVALID_NUMBER:
+            if len(batch) == 1:
+                return {}
+        middle = len(batch) // 2
+        first = await self._chats_of_batch(batch[:middle])
+        return first | await self._chats_of_batch(batch[middle:])
+
+    async def _chats_by_number(self, numbers: Sequence[int]) -> dict[int, Any]:
+        """One `messages.getChats`: chat number -> what Telegram returned for it."""
+        request = functions.messages.GetChatsRequest([-number for number in numbers])
+        try:
+            async with asyncio.timeout(GROUP_LOOKUP_TIMEOUT):
+                result = await self._client(request)
+        except TimeoutError as exc:
+            raise NotAnswering("NotAnswering") from exc
+        if not isinstance(result, types.messages.Chats | types.messages.ChatsSlice):
+            raise TgError("UnknownAnswerType")
+        found: dict[int, Any] = {}
+        for chat in result.chats:
+            number = -int(chat.id)
+            # of two entries for one number, the one that names a new number stays
+            if not isinstance(getattr(found.get(number), "migrated_to", None), _INPUT_CHANNELS):
+                found[number] = chat
+        return found
 
     def export_peers(self) -> dict[int, Any]:
         return dict(self._peers)

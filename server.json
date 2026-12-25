@@ -3,7 +3,7 @@
   "name": "io.github.AirVetra/telegram-reader",
   "description": "Unofficial read-only Telegram MCP server for your own account.",
   "title": "Unofficial Telegram Reader",
-  "version": "1.10.0",
+  "version": "1.10.1",
   "repository": {
     "url": "https://github.com/AirVetra/telegram-reader",
     "source": "github"
@@ -13,7 +13,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "telegram-reader",
-      "version": "1.10.0",
+      "version": "1.10.1",
       "runtimeHint": "uvx",
       "packageArguments": [
         {

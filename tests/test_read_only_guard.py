@@ -77,6 +77,7 @@ REQUESTS = {
     "GetMessageReactionsListRequest": "spec 038: who reacted",
     "GetRichMessageRequest": "spec 040: the rest of a partial rich post in read_around",
     "GetRepliesRequest": "spec 043: one page of the comments of a post",
+    "GetChatsRequest": "spec 055: what became of a basic group on the exclusion list",
 }
 
 # Requests Telethon sends INSIDE an allowed helper. They never appear in `src/`, so no AST
@@ -126,6 +127,8 @@ CALLED_ATTRIBUTES = {
     *CLIENT_METHODS,
     *REQUESTS,
     # our own private helpers and the port's own methods
+    "_chats_by_number",  # spec 055: one getChats
+    "_chats_of_batch",  # spec 055: the same, a refused batch in halves
     "_client",
     "_clock",
     "_finish_init",
@@ -194,6 +197,7 @@ CALLED_ATTRIBUTES = {
     "lower",  # spec 050: a MIME type and a file name
     "endswith",  # spec 050: the same
     "startswith",  # spec 050: an image MIME type
+    "timeout",  # spec 055: asyncio.timeout around getChats
 }
 
 # The sign-in and sign-out methods. Only these two commands may call them.

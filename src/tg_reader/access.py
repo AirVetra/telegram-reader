@@ -339,6 +339,7 @@ class Access:
     _gate: "Gate | None" = None
     _topics: TopicState = TopicState()
     _upgraded: Mapping[int, int] = MappingProxyType({})  # old group number -> new number
+    _unexplained: frozenset[int] = frozenset()  # spec 055: asked, no new number
 
     def __init__(self, exclusions: ExclusionList, folders: Iterable[FolderRule] = ()) -> None:
         self._exclusions = exclusions
@@ -363,15 +364,28 @@ class Access:
         """The chat's number and the number it had before an upgrade."""
         return (chat_id, *(old for old, new in self._upgraded.items() if new == chat_id))
 
+    def missing_groups(self, chats: Iterable[ChatInfo]) -> list[int]:
+        """The basic group numbers that the exclusion list names (number lines, topic lines,
+        chats of excluded folders) and that are neither in the chat list as a group the
+        owner has access to nor known as upgraded.
+        Telegram is asked what became of them (spec 055)."""
+        listed = set(self._exclusions.notes) | set(self._exclusions.topics)
+        for rule in self._listed_rules():
+            listed |= rule.included_ids
+        # a group the owner has no access to is still listed and may live on elsewhere
+        known = {chat.chat_id for chat in chats if not chat.forbidden} | set(self._upgraded)
+        return sorted(n for n in listed - known if _BASIC_GROUPS_FROM < n < 0)
+
+    def with_unexplained(self, numbers: Iterable[int]) -> "Access":
+        """A copy that knows for which group numbers Telegram gave no new number."""
+        copied = copy.copy(self)
+        copied._unexplained = frozenset(numbers)
+        return copied
+
     def lost_groups(self, chats: Iterable[ChatInfo]) -> int:
-        """How many basic group numbers on the list are neither in the chat list nor known
-        as upgraded. Such a group may live on under a number that nothing closes."""
-        known = {chat.chat_id for chat in chats} | set(self._upgraded)
-        return sum(
-            1
-            for number in self._exclusions.notes
-            if _BASIC_GROUPS_FROM < number < 0 and number not in known
-        )
+        """How many listed group numbers are missing and have no new number from Telegram.
+        Such a group may live on under a number that nothing closes."""
+        return len(self._unexplained.intersection(self.missing_groups(chats)))
 
     def with_topics(self, state: TopicState) -> "Access":
         """A copy that knows the topic check of this call; its problem joins `problem`."""
@@ -381,15 +395,18 @@ class Access:
         return checked
 
     def is_unchecked(self, chat: ChatInfo) -> bool:
-        """A topic group without a passed check this call (closed by default)."""
-        if chat.chat_id not in self._exclusions.topics:
-            return False
-        return chat.chat_id in self._topics.unchecked or chat.chat_id not in self._topics.checked
+        """A topic group without a passed check this call (closed by default). A topic line
+        on the number a group had before an upgrade closes the new group whole (spec 055): a
+        basic group has no topics, so that line never passes a check."""
+        listed = [n for n in self._numbers_of(chat.chat_id) if n in self._exclusions.topics]
+        return any(n in self._topics.unchecked or n not in self._topics.checked for n in listed)
 
     def listed_topics(self, chat_id: int) -> frozenset[int]:
         """The topic numbers the exclusion list names for a group (spec 040): checked or
-        not, for an address that points at one of them."""
-        return frozenset(self._exclusions.topics.get(chat_id, {}))
+        not, for an address that points at one of them. Lines on the number the group had
+        before an upgrade count too (spec 055)."""
+        topics = self._exclusions.topics
+        return frozenset(t for n in self._numbers_of(chat_id) for t in topics.get(n, {}))
 
     def excluded_topics(self, chat: ChatInfo) -> frozenset[int]:
         """The excluded topic numbers of a checked topic group, else empty."""

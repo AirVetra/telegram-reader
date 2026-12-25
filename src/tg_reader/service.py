@@ -84,6 +84,7 @@ from tg_reader.errors import (
     TgError,
     TopicExcluded,
     TopicNameNotUnique,
+    UpgradeCheckFailed,
     VoiceUnavailable,
 )
 from tg_reader.forum_unread import ForumUnread, forum_unread
@@ -161,6 +162,16 @@ MAX_SHARED_GROUPS = 30  # shared groups searched per request; the one-to-one cha
 _PUBLIC_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")
 
 
+@dataclass
+class GroupLookup:
+    """What Telegram was asked about basic groups that are not in one chat list, and what
+    it answered (spec 055). Kept with that list and no longer; a failed request adds nothing."""
+
+    asked: set[int] = field(default_factory=set)
+    upgraded: dict[int, int] = field(default_factory=dict)
+    unexplained: set[int] = field(default_factory=set)
+
+
 @dataclass(frozen=True)
 class CachedChats:
     """The dialog-pass result: the chat list and the peer index reads need."""
@@ -168,6 +179,7 @@ class CachedChats:
     chats: list[ChatInfo]
     peers: dict[int, Any]
     upgraded: dict[int, int] = field(default_factory=dict)  # spec 054: old group -> new
+    lookup: GroupLookup = field(default_factory=GroupLookup)  # spec 055
 
 
 class ChatListCache:
@@ -223,6 +235,8 @@ class Context:
     refresher: "_Refresher | None" = field(default=None, compare=False)
     # Spec 024: the owner's folders, set only with `read_folders=True` (never cached).
     rules: tuple[FolderRule, ...] = ()
+    lookup: GroupLookup = field(default_factory=GroupLookup, compare=False)  # spec 055
+    upgrade_unchecked: bool = False  # only with `tolerate_folders_failure=True`
 
 
 @dataclass
@@ -233,6 +247,33 @@ class _Refresher:
     cache: ChatListCache
     session: str
     fresh: Context | None = None
+
+
+async def follow_upgrades(
+    client: TelegramPort,
+    waiter: FloodWaiter,
+    checker: Access,
+    chats: list[ChatInfo],
+    lookup: GroupLookup,
+) -> Access:
+    """`checker` with what became of the listed basic groups that are not in `chats` (spec
+    055). Only numbers that `lookup` does not hold yet are asked; `lookup` is changed only
+    after an answer. Raises `UpgradeCheckFailed`, `LongWait`, `Offline`, `ApiKeysRejected`
+    and `SignInInvalid`: without the answer nothing may be read."""
+    numbers = tuple(n for n in checker.missing_groups(chats) if n not in lookup.asked)
+    if numbers:
+        try:
+            found = await waiter.call(functools.partial(client.group_successors, numbers))
+        except SessionEnded as exc:
+            raise SignInInvalid("SignInInvalid") from exc
+        except (ApiKeysRejected, LongWait, Offline, SignInInvalid):
+            raise
+        except TgError as exc:
+            raise UpgradeCheckFailed("UpgradeCheckFailed") from exc
+        lookup.asked.update(numbers)
+        lookup.upgraded.update(found.upgraded)
+        lookup.unexplained.update(found.unexplained)
+    return checker.with_upgrades(lookup.upgraded).with_unexplained(lookup.unexplained)
 
 
 async def refresh_context(ctx: Context) -> Context:
@@ -250,10 +291,15 @@ async def refresh_context(ctx: Context) -> Context:
         return refresher.fresh
     chats = await refresher.waiter.call(ctx.client.list_dialogs)
     upgraded = ctx.client.upgraded_groups()
-    refresher.cache.put(refresher.session, CachedChats(chats, ctx.client.export_peers(), upgraded))
+    lookup = GroupLookup()  # a new list: ask again
+    checker = await follow_upgrades(
+        ctx.client, refresher.waiter, ctx.access.with_upgrades(upgraded), chats, lookup
+    )
+    entry = CachedChats(chats, ctx.client.export_peers(), upgraded, lookup)
+    refresher.cache.put(refresher.session, entry)
     fresh_gate = replace(gate, account_ids=frozenset(chat.chat_id for chat in chats))
-    fresh_access = ctx.access.with_upgrades(upgraded).with_gate(fresh_gate)
-    refresher.fresh = replace(ctx, access=fresh_access, chats=chats)
+    fresh_access = checker.with_gate(fresh_gate)
+    refresher.fresh = replace(ctx, access=fresh_access, chats=chats, lookup=lookup)
     return refresher.fresh
 
 
@@ -409,21 +455,51 @@ async def build_context(
         client.load_peers(cached.peers)
         chats = cached.chats
         checker = checker.with_upgrades(cached.upgraded)
+        lookup = cached.lookup
     else:
         chats = await waiter.call(client.list_dialogs)
         checker = checker.with_upgrades(client.upgraded_groups())
-    if not unreadable and checker.problem is None and exclusions.topics:
+        lookup = GroupLookup()
+    unchecked_upgrades = False
+    if not unreadable and checker.problem is None:
+        try:  # before the topic check, the gate and any read
+            checker = await follow_upgrades(client, waiter, checker, chats, lookup)
+        except UpgradeCheckFailed:
+            if not tolerate_folders_failure:
+                raise
+            checker = Access(ExclusionList(), rules)  # owner's `dialogs`: no marks
+            unchecked_upgrades = True
+    if not (unreadable or unchecked_upgrades) and checker.problem is None and exclusions.topics:
         checker = checker.with_topics(
             await _check_topics(client, waiter, exclusions, checker, chats)
         )
     if not gated or opened is None or checker.problem is not None:
         # mode A, or an exclusion mistake (it closes everything and wins): no gate, no seed
-        return Context(client, me, exclusions, checker, chats, unreadable, rules=kept)
+        return Context(
+            client,
+            me,
+            exclusions,
+            checker,
+            chats,
+            unreadable,
+            rules=kept,
+            lookup=lookup,
+            upgrade_unchecked=unchecked_upgrades,
+        )
     gate, result = await _build_gate(
         opened, record, me, rules, folders_read or not opened.folders, chats
     )
     return Context(
-        client, me, exclusions, checker.with_gate(gate), chats, unreadable, result, rules=kept
+        client,
+        me,
+        exclusions,
+        checker.with_gate(gate),
+        chats,
+        unreadable,
+        result,
+        rules=kept,
+        lookup=lookup,
+        upgrade_unchecked=unchecked_upgrades,
     )
 
 
@@ -503,6 +579,8 @@ def problem_text(ctx: Context) -> str | None:
     """The text for `ctx.folders_unreadable` or `ctx.access.problem`, else `None`."""
     if ctx.folders_unreadable:
         return errors.FOLDERS_UNREADABLE
+    if ctx.upgrade_unchecked:
+        return errors.UPGRADE_CHECK_FAILED
     if ctx.access.problem is not None:
         return ctx.access.problem.message
     return None
@@ -562,7 +640,9 @@ async def call_context(
                 read_folders=read_folders,
             )
             if cache is not None and cached is None:
-                entry = CachedChats(ctx.chats, client.export_peers(), client.upgraded_groups())
+                entry = CachedChats(
+                    ctx.chats, client.export_peers(), client.upgraded_groups(), ctx.lookup
+                )
                 cache.put(session, entry)
             if ctx.access.problem is not None:
                 raise ctx.access.problem.error()

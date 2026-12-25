@@ -3,7 +3,7 @@
 import asyncio
 import dataclasses
 import datetime
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from tg_reader import secrets_store
@@ -23,6 +23,7 @@ from tg_reader.telegram.models import (
     Content,
     ContentPage,
     GlobalPage,
+    GroupSuccessors,
     Me,
     MentionsPage,
     MessageInfo,
@@ -295,6 +296,11 @@ class FakeTelegram:
 
     def upgraded_groups(self) -> dict[int, int]:
         return {}
+
+    async def group_successors(self, numbers: Sequence[int]) -> GroupSuccessors:
+        """No group was upgraded: every number that is asked has no new one (spec 055)."""
+        self._record("group_successors", tuple(numbers))
+        return GroupSuccessors({}, frozenset(numbers))
 
     async def list_folders(self) -> list[FolderRule]:
         self._record("list_folders")

@@ -153,6 +153,7 @@ ERROR: frozenset[type[BaseException]] = frozenset(
         errors.FloodWait,
         errors.LongWait,
         errors.FoldersUnreadable,
+        errors.UpgradeCheckFailed,  # spec 055
         errors.TopicsUnchecked,
         errors.ContentRefused,  # spec 042
         errors.ExclusionListProblem,
