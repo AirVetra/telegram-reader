@@ -1,6 +1,6 @@
 [project]
 name = "telegram-reader"
-version = "1.9.0"
+version = "1.9.1"
 description = "Unofficial read-only Telegram MCP server for your own account: no send, edit, delete or mark-as-read calls."
 requires-python = ">=3.13"
 readme = "README.md"

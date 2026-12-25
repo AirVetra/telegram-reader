@@ -5,7 +5,7 @@ import io
 import sys
 from collections.abc import Callable
 
-from tg_reader import platforms, secrets_store, voice_model
+from tg_reader import errors, platforms, safe_log, secrets_store, voice_model
 from tg_reader.commands import calls, dialogs, login, logout, serve, status
 from tg_reader.terminal import Terminal
 
@@ -100,7 +100,15 @@ def _utf8_output() -> None:
             stream.reconfigure(encoding="utf-8")
 
 
+def _crashed(error: Exception) -> int:
+    """An error no command expected: its class and place in the code, never its text, which
+    can hold message text (spec 054)."""
+    print(errors.unexpected_error(safe_log.describe(error)), file=sys.stderr)
+    return EXIT_FAILED
+
+
 def main(argv: list[str] | None = None) -> int:
+    safe_log.install()
     _utf8_output()
     words = sys.argv[1:] if argv is None else argv
     if words[:1] == ["calls"]:
@@ -109,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
             return calls.run(words[1:])
         except KeyboardInterrupt:
             return EXIT_INTERRUPTED
+        except Exception as error:  # noqa: BLE001 - reported, with no text of the error
+            return _crashed(error)
     args = build_parser().parse_args(argv)
     secrets_store.allow_unlock_prompt(args.command in _MAY_PROMPT and Terminal().is_owner_mode())
     try:
@@ -122,3 +132,5 @@ def main(argv: list[str] | None = None) -> int:
         return HANDLERS[key]()
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED  # the Ctrl-C message comes in slice 2
+    except Exception as error:  # noqa: BLE001 - reported, with no text of the error
+        return _crashed(error)

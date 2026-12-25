@@ -292,6 +292,17 @@ def excluded_chats_line(n: int, a: int, b: int) -> str:
     return f"Excluded chats: {n} (by number: {a}, by folder: {b})"
 
 
+def lost_excluded_groups(n: int) -> str:
+    """spec 054: a basic group on the exclusion list that the chat list no longer holds."""
+    what = "1 group number" if n == 1 else f"{n} group numbers"
+    verb = "is" if n == 1 else "are"
+    return (
+        f"Warning: {what} on the exclusion list that {verb} not in your chat list. If Telegram "
+        "upgraded such a group, it has a new number that is not excluded: find the group with "
+        "the dialogs command and add its new number."
+    )
+
+
 def code_wrong(attempts_left: int) -> str:
     return f"That code is not correct. Try again (attempts left: {attempts_left})."
 
@@ -310,6 +321,12 @@ def already_signed_in(name: str) -> str:
 
 def telegram_error(error_name: str) -> str:
     return f"Telegram returned an error ({error_name}). Nothing was changed."
+
+
+def unexpected_error(described: str) -> str:
+    """A command of the terminal stopped on an error no one expected (spec 054): `described`
+    holds classes and places in the code only."""
+    return f"Unexpected error.\n{described}"
 
 
 def status_sessions(count: int) -> str:
@@ -468,6 +485,10 @@ def not_searched(chat_ids: Iterable[int]) -> str:
 
 NO_MESSAGES = "No messages."
 NO_MESSAGES_IN_PERIOD = "No messages in this period."
+NO_COUNTS_WITH_LIMITS = (
+    "No message was counted, and not the whole period was looked at. "
+    "Ask for a period that ends earlier (until)."
+)
 # Spec 017, messages around a message (functional 2.1).
 ASK_AROUND_COUNTS = "Ask for between 0 and 25 messages before and after."
 SHORTENED_WINDOW = "Shortened: some of the requested messages are left out."
@@ -658,6 +679,10 @@ def more_unread_topics(count: int) -> str:
 
 NO_SUCH_TOPIC = "No topic with this number in this chat."
 NO_TOPIC_NAME = "No topic with this name in this chat."
+NO_TOPIC_NAME_IN_FIRST = (
+    "No topic with this name among the first 1,000 topics of this chat; only those were "
+    "checked. Use the topic number."
+)
 TOPIC_NAME_NOT_UNIQUE = "More than one topic has this name; use the topic number."
 TOPIC_EXCLUDED = "This topic is excluded by the owner, so it cannot be read."
 TOPICS_UNCHECKED = (
@@ -1020,6 +1045,10 @@ class NoTopicName(TgError):
     """No live topic of the forum group has this name (spec 018)."""
 
 
+class NoTopicNameInFirst(NoTopicName):
+    """No topic among the first 1,000 has this name, and the group has more (spec 054)."""
+
+
 class TopicNameNotUnique(TgError):
     """More than one live topic of the forum group has this name (spec 018)."""
 
@@ -1100,6 +1129,7 @@ _FIXED: dict[type[TgError], str] = {
     NoTopics: NO_TOPICS,
     NoSuchTopic: NO_SUCH_TOPIC,
     NoTopicName: NO_TOPIC_NAME,
+    NoTopicNameInFirst: NO_TOPIC_NAME_IN_FIRST,
     TopicNameNotUnique: TOPIC_NAME_NOT_UNIQUE,
     TopicExcluded: TOPIC_EXCLUDED,
     TopicsUnchecked: TOPICS_UNCHECKED,
@@ -1155,6 +1185,7 @@ _MCP_FIXED: dict[type[TgError], str] = {
     NoTopics: NO_TOPICS,
     NoSuchTopic: NO_SUCH_TOPIC,
     NoTopicName: NO_TOPIC_NAME,
+    NoTopicNameInFirst: NO_TOPIC_NAME_IN_FIRST,
     TopicNameNotUnique: TOPIC_NAME_NOT_UNIQUE,
     TopicExcluded: TOPIC_EXCLUDED,
     TopicsUnchecked: TOPICS_UNCHECKED,
@@ -1312,6 +1343,12 @@ NO_MENTIONS_CHECKED = "No unanswered mentions in the checked groups."
 
 def more_mentions(n: int) -> str:
     return "1 more mention." if n == 1 else f"{n} more mentions."
+
+
+def capped_mention_groups(n: int) -> str:
+    groups = "1 group" if n == 1 else f"{n} groups"
+    each = "" if n == 1 else " of each"
+    return f"In {groups} only the newest 300 mentions{each} were looked at."
 
 
 def not_checked_groups(n: int) -> str:

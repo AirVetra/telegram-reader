@@ -63,6 +63,9 @@ async def _excluded_line(
     if problem is not None:  # a listed folder the owner does not have
         return problem, None
     line = errors.excluded_chats_line(*ctx.access.counts(ctx.chats))
+    lost = ctx.access.lost_groups(ctx.chats)
+    if lost:
+        line = f"{line}\n{errors.lost_excluded_groups(lost)}"
     if record is None:
         return line, None
     result = ctx.record

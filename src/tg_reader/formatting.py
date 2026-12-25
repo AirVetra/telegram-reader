@@ -1252,7 +1252,8 @@ def people_counts_answer(result: PeopleResult) -> Answer:
     one row per sender, the folded senders, the replies that were not counted. Numbers and
     names only, no rank word. No counted message gives the no-messages text without header."""
     if result.counted == 0:
-        return Answer(errors.NO_MESSAGES_IN_PERIOD, 0)
+        empty = errors.NO_COUNTS_WITH_LIMITS if result.unfinished else errors.NO_MESSAGES_IN_PERIOD
+        return Answer(empty, 0)
     chat = result.chat
     # After a limit stop the start is the oldest counted message, to the second.
     start = moment_text(result.limited_from) if result.limited_from else _minute_text(result.start)

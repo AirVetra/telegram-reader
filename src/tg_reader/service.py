@@ -68,6 +68,7 @@ from tg_reader.errors import (
     NotAReply,
     NotMember,
     NoTopicName,
+    NoTopicNameInFirst,
     NoTopics,
     NotSignedIn,
     NotVoted,
@@ -85,7 +86,7 @@ from tg_reader.errors import (
     VoiceUnavailable,
 )
 from tg_reader.forum_unread import ForumUnread, forum_unread
-from tg_reader.links import chat_target, compose
+from tg_reader.links import ChatTarget, chat_targets, compose
 from tg_reader.names import SAVED_MESSAGES, display_name, fold_variants, folds
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import (
@@ -165,6 +166,7 @@ class CachedChats:
 
     chats: list[ChatInfo]
     peers: dict[int, Any]
+    upgraded: dict[int, int] = field(default_factory=dict)  # spec 054: old group -> new
 
 
 class ChatListCache:
@@ -246,9 +248,11 @@ async def refresh_context(ctx: Context) -> Context:
     if refresher.fresh is not None:
         return refresher.fresh
     chats = await refresher.waiter.call(ctx.client.list_dialogs)
-    refresher.cache.put(refresher.session, CachedChats(chats, ctx.client.export_peers()))
+    upgraded = ctx.client.upgraded_groups()
+    refresher.cache.put(refresher.session, CachedChats(chats, ctx.client.export_peers(), upgraded))
     fresh_gate = replace(gate, account_ids=frozenset(chat.chat_id for chat in chats))
-    refresher.fresh = replace(ctx, access=ctx.access.with_gate(fresh_gate), chats=chats)
+    fresh_access = ctx.access.with_upgrades(upgraded).with_gate(fresh_gate)
+    refresher.fresh = replace(ctx, access=fresh_access, chats=chats)
     return refresher.fresh
 
 
@@ -403,8 +407,10 @@ async def build_context(
     if cached is not None:
         client.load_peers(cached.peers)
         chats = cached.chats
+        checker = checker.with_upgrades(cached.upgraded)
     else:
         chats = await waiter.call(client.list_dialogs)
+        checker = checker.with_upgrades(client.upgraded_groups())
     if not unreadable and checker.problem is None and exclusions.topics:
         checker = checker.with_topics(
             await _check_topics(client, waiter, exclusions, checker, chats)
@@ -555,7 +561,8 @@ async def call_context(
                 read_folders=read_folders,
             )
             if cache is not None and cached is None:
-                cache.put(session, CachedChats(ctx.chats, client.export_peers()))
+                entry = CachedChats(ctx.chats, client.export_peers(), client.upgraded_groups())
+                cache.put(session, entry)
             if ctx.access.problem is not None:
                 raise ctx.access.problem.error()
             gate = ctx.access.gate
@@ -822,21 +829,25 @@ def _chat_hidden(access: Access, by_number: dict[int, ChatInfo], chats: Iterable
 
 
 def _address_hidden(access: Access, by_number: dict[int, ChatInfo], address: str) -> bool:
-    """True when an address points at an excluded or closed chat or an excluded topic, as
-    far as the exclusion list and the chat list of this call tell. No request is made."""
-    target = chat_target(address)
-    if target is None:
-        return False
+    """True when an address names an excluded or closed chat or an excluded topic, as far as
+    the exclusion list and the chat list of this call tell, or cannot be decided. No request
+    is made."""
+    return any(_target_hidden(access, by_number, t) for t in chat_targets(address))
+
+
+def _target_hidden(access: Access, by_number: dict[int, ChatInfo], target: ChatTarget) -> bool:
     if target.chat_id is not None:
         chats = _numbered(target.chat_id)
         if target.channel_id is not None:
             chats += _numbered(target.channel_id)
     elif target.username is not None:
         chats = tuple(
-            c for c in by_number.values() if (c.username or "").casefold() == target.username
+            c
+            for c in by_number.values()
+            if target.username in {n.casefold() for n in (c.username, *c.usernames) if n}
         )
     else:
-        return True  # it could not be read: show less
+        return True  # it cannot be decided: show less
     if _chat_hidden(access, by_number, chats):
         return True
     return any(access.listed_topics(c.chat_id) & target.topics for c in chats)
@@ -3289,6 +3300,7 @@ async def resolve_topic(
     wanted = display_name(text).casefold()
     matches: list[int] = []
     cursor: TopicsCursor | None = None
+    total = 0
     for _ in range(MAX_TOPIC_PAGES):
         page = await _reader_call(
             chat.chat_id,
@@ -3297,10 +3309,13 @@ async def resolve_topic(
         )
         matches += [t.number for t in page.topics if display_name(t.name).casefold() == wanted]
         cursor = page.next
+        total = page.total
         if cursor is None:
             break
     _refuse_excluded_topics(readable, matches)
     if not matches:
+        if cursor is not None and total > MAX_TOPIC_PAGES * 100:  # the cap, as for the list
+            raise NoTopicNameInFirst("NoTopicNameInFirst")
         raise NoTopicName("NoTopicName")
     if len(set(matches)) > 1:
         raise TopicNameNotUnique("TopicNameNotUnique")
@@ -4012,6 +4027,7 @@ class PeopleResult:
     hidden: analytics.SenderRow | None = None  # slice 4: the merged row of hidden senders
     limited_from: datetime.datetime | None = None  # slice 3: set when a limit stopped the count
     wait_stop: str | None = None  # spec 027: the wait time text when a wait stopped the count
+    unfinished: bool = False  # a limit or a wait stopped the count before the period's start
 
 
 async def people_counts(
@@ -4104,9 +4120,17 @@ async def people_counts(
                     counted += 1
                     oldest = item.date
                 items.append(item)
-            if limited or reached_start or page.end or not page.items:
+            if limited or reached_start or page.end:
                 break
-            cursor = min(item.id for item in page.items)
+            # A page can be wholly in an excluded topic: it has no item, and the count goes on.
+            if page.last_date is not None and page.last_date < start:
+                break
+            looked = page.last_id
+            if looked is None:
+                looked = min((item.id for item in page.items), default=None)
+            if looked is None or (cursor is not None and looked >= cursor):
+                break
+            cursor = looked
     result = analytics.tally(items)
     # The hidden test runs once per distinct sender source, before any row is built. The chat's
     # own sender (a channel post, an anonymous admin) is never hidden. A hidden key gets no
@@ -4137,6 +4161,7 @@ async def people_counts(
         hidden=None if hidden_counts is None else analytics.SenderRow(None, hidden_counts),
         limited_from=oldest.replace(microsecond=0) if (limited or stopped) and oldest else None,
         wait_stop=stopped,
+        unfinished=bool(limited or stopped),
     )
 
 

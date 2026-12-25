@@ -9,6 +9,7 @@ import ctypes
 import io
 import json
 import os
+import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -435,13 +436,31 @@ watched = pytest.mark.skipif(sys.platform == "win32", reason="Windows has a job 
 MB = 1024 * 1024
 
 
+# Says when it has started, takes 100 MB at a line on its input, and holds it until the next.
+HOLDER = """
+import sys
+print(flush=True)
+sys.stdin.readline()
+held = b"x" * (100 * 1024 * 1024)
+print(flush=True)
+sys.stdin.readline()
+"""
+
+
 @watched
 def test_the_memory_of_a_process_can_be_read() -> None:
-    before = platforms.memory_of(os.getpid())
-    held = b"x" * (100 * MB)
-    after = platforms.memory_of(os.getpid())
+    """Of a fresh process: this one can hold freed memory and use it again without growing."""
+    with subprocess.Popen(  # noqa: S603
+        [sys.executable, "-I", "-c", HOLDER], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as holder:
+        assert holder.stdin is not None and holder.stdout is not None
+        assert holder.stdout.readline()
+        before = platforms.memory_of(holder.pid)
+        holder.stdin.write(b"\n")
+        holder.stdin.flush()
+        assert holder.stdout.readline()
+        after = platforms.memory_of(holder.pid)
     assert before is not None and after is not None and after - before > 80 * MB
-    del held
 
 
 @watched

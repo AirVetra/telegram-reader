@@ -172,6 +172,7 @@ class ChatInfo:
     # The chat forbids saving and forwarding (`noforwards` of a group or channel; spec 023).
     protected: bool = False
     forum: bool = False  # supergroup only: topics are turned on (spec 018)
+    usernames: tuple[str, ...] = ()  # every active @name of the chat (spec 054)
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,15 +467,34 @@ class MentionsPage:
 
     messages: tuple[MessageInfo, ...]
     next_offset_id: int | None  # None: no more pages
+    total: int | None = None  # Telegram's count of all matches, also those of other pages
+
+
+# The topic number of a message whose reply header says "a topic message" and does not tell the
+# topic (spec 054). Never a real topic number.
+UNKNOWN_TOPIC = -1
 
 
 def topic_of(chat: ChatInfo, message: MessageInfo) -> int | None:
     """The topic of a message: its topic number, or 1 (General) in a forum group; `None` in
-    any other chat. The one place the General rule lives (spec 018).
+    any other chat. The one place the General rule lives (spec 018). An unknown topic shows
+    as General, which only a group without excluded topics can see (`in_excluded_topic`).
     """
     if not chat.forum:
         return None
+    if message.topic_id == UNKNOWN_TOPIC:
+        return 1
     return message.topic_id or 1
+
+
+def in_excluded_topic(topic_id: int | None, excluded: frozenset[int]) -> bool:
+    """True when a message with this topic number must be left out (spec 018): no number is
+    General (1). A message of an unknown topic may be in any topic, so it is left out whenever
+    the group has excluded topics (spec 054).
+    """
+    if topic_id == UNKNOWN_TOPIC:
+        return bool(excluded)
+    return (topic_id or 1) in excluded
 
 
 def message_link(chat: ChatInfo, message_id: int) -> str | None:
@@ -536,6 +556,9 @@ class ActivityItem:
 class ActivityPage:
     items: tuple[ActivityItem, ...]  # newest first
     end: bool  # the history has no older message than the last item
+    # The lowest message looked at, also one of an excluded topic: the next page starts here.
+    last_id: int | None = None
+    last_date: datetime.datetime | None = None
 
 
 @dataclass(frozen=True)

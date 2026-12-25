@@ -102,6 +102,13 @@ mode; a missing file closes every chat on purpose:
 touch excluded-chats.txt opened-chats.txt
 ```
 
+**Upgraded groups.** When Telegram makes a supergroup of a basic group, the group gets a
+new chat number. The reader keeps such a group excluded while Telegram still lists the
+old group, or while the upgrade is the last message of the new one. After that it cannot
+know the new number. `status`, run in your own terminal, then warns about a group number
+on the list that is not in your chat list. Find the group with `dialogs` and add its new
+number to the list. Versions 1.9.0 and earlier did not follow an upgrade.
+
 Sign in interactively:
 
 ```sh
@@ -338,8 +345,15 @@ them as text. Telegram sends only the first part of a long post of this kind;
 
 When a link stands behind words, the answer has a "Hidden link:" line with the words
 and the address. The reader masks parts of an address that look like a key or a token,
-but it cannot recognize every secret. For a link to an excluded chat, it shows
-"a hidden chat" in place of the address.
+but it cannot recognize every secret.
+
+For a link to an excluded chat, the reader shows "a hidden chat" in place of the
+address. This covers every active @name of the chat, the Telegram web apps, `tg:` links,
+and a link inside another link. A Telegram link that the reader cannot decide shows
+"a hidden chat" too, and so does a link that is too much to check, for example one longer
+than 4,096 characters. A page of another site that only has the name of a chat in its
+address is shown. A few rare forms are not recognized: do not rely on this to keep the
+name of a chat secret.
 
 ### Pinned messages
 
@@ -354,7 +368,9 @@ call looks at no more than 500 pinned messages.
 In a group with topics, `list_topics` shows the unread messages and the unread
 mentions of each topic. With `unread_only`, it lists only the topics that have
 them. The reader checks at most 1,000 topics of one group, and it shows no counts
-for a public group that you have not joined.
+for a public group that you have not joined. A topic name is looked for among the same
+1,000 topics. When the group has more and the name is not among them, the answer says so;
+use the topic number.
 
 ### Who reacted to a message
 
@@ -502,9 +518,24 @@ Results are paged and bounded so one response stays manageable. Most list and
 search tools return 20 results by default and cap requests at 50 or 100, depending
 on the tool. `unanswered_mentions` returns 20 mentions by default and at most
 50, checks at most 30 groups per call, and stops after 15 seconds; groups not
-reached are counted in the last line of the answer. Messages are shortened when
+reached are counted in the last line of the answer. In one group it looks at the newest
+300 mentions, and a line says when a group has more. In a group without topics that line is
+left out when you have answered one of the 300, because the older ones are then answered
+too. The 300 are counted before excluded
+topics are left out, so that line can appear when all of them are in an excluded topic.
+The closing lines come in this order: "\<n> more mentions.", the line about the 300
+mentions, "Not checked: \<n> groups." Messages are shortened when
 needed and responses are capped at about 40,000 characters. Public-post search
 is limited to hashtag searches and never joins a channel.
+
+`people_counts` counts at most 10,000 messages, newest first, for at most 2 minutes.
+When nothing was counted by then, because the newest messages are all in an excluded
+topic, the answer is "No message was counted, and not the whole period was looked at.
+Ask for a period that ends earlier (until)."
+
+Moments in answers are in local time without an offset. In the hour that the clocks
+repeat when they go back, a next part asked with `before` can skip messages of that
+hour, and nothing says so.
 
 `attachment_text` reads the text of PDF, DOCX, XLSX, PPTX and plain text files
 (txt, md, csv, tsv, json, log). Old formats (XLS, PPT, DOC), macro-enabled files

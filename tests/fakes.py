@@ -292,6 +292,9 @@ class FakeTelegram:
         self._record("list_dialogs")
         return list(self.dialogs)
 
+    def upgraded_groups(self) -> dict[int, int]:
+        return {}
+
     async def list_folders(self) -> list[FolderRule]:
         self._record("list_folders")
         return list(self.folders)
@@ -649,17 +652,16 @@ class FakeTelegram:
         owner_username: str | None,
     ) -> MentionsPage:
         """Pages of `mentions_hits` of one chat, newest first, older than `offset_id`
-        (spec 031)."""
+        (spec 031), paged as the real reader does it (spec 054): the excluded topic is dropped
+        from a page, a full page offers a next one, and `total` counts every match."""
         self._record("mentions_page", chat.chat.chat_id, min_date, offset_id, limit)
         if self.on_mentions_page is not None:
             self.on_mentions_page()
-        found = [
-            m
-            for m in self.mentions_hits.get(chat.chat.chat_id, [])
-            if (offset_id == 0 or m.id < offset_id) and chat.allows(m)
-        ]
-        page = found[:limit]
-        return MentionsPage(tuple(page), page[-1].id if len(found) > limit else None)
+        hits = self.mentions_hits.get(chat.chat.chat_id, [])
+        page = [m for m in hits if offset_id == 0 or m.id < offset_id][:limit]
+        total = sum(1 for m in hits if min_date is None or m.date >= min_date)
+        following = page[-1].id if len(page) >= limit else None
+        return MentionsPage(tuple(m for m in page if chat.allows(m)), following, total)
 
     def export_peers(self) -> dict[int, object]:
         return {c.chat_id: f"peer-{c.chat_id}" for c in self.dialogs}

@@ -259,7 +259,8 @@ async def test_another_value_error_is_not_hidden(
     fake.errors["forum_topics"] = ValueError("a mistake of our own")  # type: ignore[assignment]
     with pytest.raises(Exception, match="Error executing tool unread_chats"):
         await ask(fake, tmp_path)
-    assert "a mistake of our own" in caplog.text
+    assert "ValueError" in caplog.text  # it is logged, by class and place (spec 054)
+    assert "a mistake of our own" not in caplog.text
 
 
 # --- The time limit of the topic step ----------------------------------------

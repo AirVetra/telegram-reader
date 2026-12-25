@@ -7,7 +7,7 @@ refusal goes to stderr (stdout belongs to the MCP protocol) and the exit code is
 import logging
 import sys
 
-from tg_reader import access, server
+from tg_reader import access, safe_log, server
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -15,6 +15,7 @@ EXIT_FAILED = 1
 
 def configure_logging() -> None:
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+    safe_log.install()  # spec 054: stdio clients keep stderr in a file
 
 
 def run() -> int:

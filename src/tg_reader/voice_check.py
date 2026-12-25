@@ -23,6 +23,9 @@ from collections.abc import Iterator
 from tg_reader import voice
 
 MAX_TAGS = 4  # ID3 tags one after another in front of the sound
+# Zero bytes in front of the first frame of an MP3 that has no tag (spec 051); some recorders
+# write them.
+MAX_LEADING_ZEROS = 64 * 1024
 # Samples of all tracks of an MP4 together. 5 minutes of AAC are about 14,000.
 MAX_SAMPLES = 2_000_000
 MAX_TABLES = 100_000  # tables of one MP4; a long recording in fragments has thousands
@@ -62,6 +65,11 @@ def prepare(data: bytes) -> tuple[bytes, str]:
     demuxer = voice.container_format(rest)
     if demuxer is None and start:
         demuxer = "mp3"  # zeros or junk after a tag: the MP3 reader finds the first frame
+    elif demuxer is None:
+        zeros = _leading_zeros(data)
+        # Only an MP3 frame may follow them; anything else stays refused.
+        if zeros and voice.container_format(data[zeros : zeros + 2]) == "mp3":
+            rest, demuxer = data[zeros:], "mp3"
     if demuxer is None:
         raise voice.Unreadable
     if demuxer in ("mp3", "aac") and b"ID3" in rest:
@@ -87,6 +95,14 @@ def _after_tags(data: bytes) -> int:
         if at > len(data):
             break
     raise voice.Unreadable
+
+
+def _leading_zeros(data: bytes) -> int:
+    """How many zero bytes start the file; 0 also for more than `MAX_LEADING_ZEROS`. Only that
+    many bytes are looked at, however large the file is."""
+    head = data[: MAX_LEADING_ZEROS + 1]
+    zeros = len(head) - len(head.lstrip(b"\0"))
+    return zeros if zeros <= MAX_LEADING_ZEROS else 0
 
 
 def _cut_tags(data: bytes) -> bytes:

@@ -325,8 +325,8 @@ async def test_list_dialogs_main_then_archive_with_ignore_migrated() -> None:
     )
     result = await TelethonReader(client).list_dialogs()
     assert client.iter_calls == [
-        {"folder": 0, "ignore_migrated": True},
-        {"folder": 1, "ignore_migrated": True},
+        {"folder": 0, "ignore_migrated": False},
+        {"folder": 1, "ignore_migrated": False},
     ]
     assert [(c.chat_id, c.archived, c.username) for c in result] == [
         (1, False, None),

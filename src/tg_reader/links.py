@@ -1,5 +1,6 @@
 """Links and rich-post text (spec 040). Pure: no Telethon, no service."""
 
+import logging
 import posixpath
 import re
 import unicodedata
@@ -11,23 +12,100 @@ from tg_reader import errors
 from tg_reader.names import LINE_BREAKS, SHORTENED, display_name
 from tg_reader.telegram.models import Link, RichLine, RichRef
 
+_log = logging.getLogger(__name__)
+
 MAX_LINK_LINES = 20  # hidden-link lines of one message
 MAX_WORDS = 80
 MAX_ADDRESS = 500
 
 # Hosts whose path names a Telegram chat; `<name>.<host>` names one too.
-TELEGRAM_HOSTS = ("t.me", "telegram.me", "telegram.dog")
+TELEGRAM_HOSTS = ("t.me", "telegram.me", "telegram.dog", "telesco.pe")
+# Hosts of Telegram's web apps, which name the chat after "#".
+_WEB_HOSTS = ("web.telegram.org", "webk.telegram.org", "webz.telegram.org", "weba.telegram.org")
 _USERNAME = re.compile(r"[A-Za-z0-9_]+")
 _NUMBER = re.compile(r"[0-9]{1,18}")
 _CHANNEL_BASE = -1_000_000_000_000
-# First path words that name no chat.
-_NOT_A_CHAT = frozenset({"joinchat", "addlist", "addstickers", "addemoji", "addtheme"})
+# First path words and `tg:` actions that name no chat (what they carry is still read).
+_NOT_A_CHAT = frozenset(
+    [
+        "joinchat",
+        "addlist",
+        "addstickers",
+        "addemoji",
+        "addtheme",
+        "login",
+        "giftcode",
+        "confirmphone",
+        "proxy",
+        "socks",
+        "setlanguage",
+        "bg",
+        "invoice",
+        "share",
+        "msg",
+    ]
+)
+_TG_NOT_A_CHAT = frozenset(
+    [
+        "join",
+        "addlist",
+        "addstickers",
+        "addemoji",
+        "addtheme",
+        "login",
+        "giftcode",
+        "confirmphone",
+        "proxy",
+        "socks",
+        "setlanguage",
+        "bg",
+        "invoice",
+        "msg",
+        "msg_url",
+        "share",
+        "settings",
+        "passport",
+    ]
+)
+# First path words that lead to someone the address does not name.
+_UNDECIDABLE = frozenset({"contact", "m", "nft", "call"})
+# Inside another address "tg:" begins one where a word begins, with "//" or an action that
+# Telegram has. Anywhere else it needs such an action with "//" before it or "/" or "?" after
+# it: the line break before a link is gone from the joined text. "mtg:lands", "?tag=tg:news"
+# and "Portg:resolve" are words of other sites.
+_TG_ACTIONS = ("resolve", "privatepost", "openmessage", "user", "boost", *sorted(_TG_NOT_A_CHAT))
+_TG_ACTION = f"(?:{'|'.join(_TG_ACTIONS)})"
+_TG_START = (
+    rf"(?:(?<![A-Za-z0-9_])tg:(?=//|{_TG_ACTION}(?![A-Za-z0-9_]))"
+    rf"|tg:(?=//{_TG_ACTION}(?![A-Za-z0-9_])|{_TG_ACTION}[/?]))"
+)
+_TG_INSIDE = re.compile(rf"(?i){_TG_START}")
+_REST = r"""[^\s"'<>]*"""  # the rest of an address inside another one
+# An address inside another one, wherever it starts.
+_INNER = re.compile(rf"(?i)(?=((?:{_TG_START}|intent:|android-app:|https?:[/\\]*){_REST}))")
+_INNER_TG = re.compile(rf"(?i)(?=({_TG_START}{_REST}))")
+# A Telegram host among the words of a parameter, written without a scheme: "join t.me/name".
+_HOST_IN_WORDS = re.compile(
+    r"(?i)(?<![\w.\-/])(?://)?(?:[a-z0-9_-]+\.)?"
+    rf"(?:{'|'.join(map(re.escape, (*TELEGRAM_HOSTS, *_WEB_HOSTS)))})"
+    r"""(?![a-z0-9_-]|\.[a-z0-9])[^\s"'<>]*"""
+)
+_AFTER_A_LINK = ".,;:!?)]}"  # punctuation that ends a sentence, not an address
+_WEB_NUMBER = re.compile(r"(-?[0-9]{1,18})(?:_([0-9]{1,18}))?")
+_LEGACY_PEER = re.compile(r"([ucsg])([0-9]{1,18})(?:_.*)?")
+# What one link may hold before the check stops: the link is then hidden (spec 054). Every
+# limit ends all work, so a link costs a bounded time whatever it holds.
+MAX_CHECKED_ADDRESS = 4096  # characters: a whole message
+_MAX_DEPTH = 5  # addresses inside addresses
+_MAX_ADDRESSES = 30  # addresses read
+_MAX_INNER = 50  # places inside them where an address begins
+_MAX_TARGETS = 30  # chats named
 
 
 @dataclass(frozen=True)
 class ChatTarget:
     """What a Telegram address points at. With neither a name nor a number the address
-    could not be read, and it is treated as a hidden chat."""
+    could not be decided, and it is treated as a hidden chat."""
 
     username: str | None = None
     chat_id: int | None = None  # marked number
@@ -35,100 +113,304 @@ class ChatTarget:
     channel_id: int | None = None  # the same bare number read as a channel or supergroup
 
 
-def chat_target(address: str) -> ChatTarget | None:
-    """The chat an address points at, or `None` for an address that names no Telegram chat.
-    No request is made; only the address is read."""
-    cleaned = "".join(ch for ch in address if ch.isprintable() and not ch.isspace())
-    cleaned = cleaned.replace("\\", "/")
-    lower = cleaned.casefold()
+_UNDECIDED = ChatTarget()
+
+
+class _OverLimit(Exception):
+    """A link holds more than is checked."""
+
+
+def chat_targets(address: str) -> tuple[ChatTarget, ...]:
+    """Every chat an address names (spec 040, spec 054): the one it points at and those of the
+    addresses inside it. Empty when it names no Telegram chat. A `ChatTarget()` stands for a
+    part that cannot be decided. No request is made; only the address is read."""
+    if len(address) > MAX_CHECKED_ADDRESS:
+        return (_UNDECIDED,)
+    reader = _AddressReader()
     try:
-        if lower.startswith("tg:"):
-            return _tg_target(cleaned[3:].lstrip("/"))
-        if re.match(r"(?i)https?:", cleaned):
-            cleaned = "http://" + cleaned.split(":", 1)[1].lstrip("/")
-        elif "://" in cleaned or lower.startswith(("mailto:", "tel:")):
-            return None
-        else:
-            cleaned = "http://" + cleaned.lstrip("/")
-        parts = urlsplit(cleaned)
-        host = unquote(parts.hostname or "").casefold().rstrip(".").removeprefix("www.")
-    except ValueError:
-        return ChatTarget() if any(name in lower for name in TELEGRAM_HOSTS) else None
-    segments = [unquote(s) for s in parts.path.split("/") if s]
-    if host not in TELEGRAM_HOSTS:
-        name, _, rest = host.partition(".")
-        if rest not in TELEGRAM_HOSTS:
-            return None
-        segments = [name, *segments]
-    path = posixpath.normpath("/".join(["", *segments])).split("/")
-    return _path_target([s for s in path if s and s != "."], parse_qs(parts.query))
+        reader.read(address, 0)
+    except _OverLimit:
+        return (_UNDECIDED,)
+    except Exception:  # one link must never fail a whole answer: it is hidden instead
+        _log.warning("a link could not be checked and is hidden")
+        return (_UNDECIDED,)
+    targets = tuple(dict.fromkeys(reader.found))
+    return targets if len(targets) <= _MAX_TARGETS else (_UNDECIDED,)
 
 
 def _numbers(values: Sequence[str]) -> frozenset[int]:
     return frozenset(int(v) for v in values if _NUMBER.fullmatch(v))
 
 
-def _path_target(segments: list[str], query: dict[str, list[str]]) -> ChatTarget | None:
-    if not segments:
-        return None
-    first, rest = segments[0].casefold(), segments[1:]
-    topics = _numbers([*query.get("topic", []), *query.get("thread", [])])
-    if first.startswith(("+", "$")) or first in _NOT_A_CHAT:
-        return None
-    if first == "share":
-        return chat_target(query["url"][0]) if query.get("url") else None
-    if first == "c" or (first == "boost" and not rest):
-        number = rest[0] if first == "c" and rest else (query.get("c") or [""])[0]
-        if not _NUMBER.fullmatch(number):
-            return ChatTarget() if first == "c" else None
-        return ChatTarget(chat_id=_CHANNEL_BASE - int(number), topics=topics | _numbers(rest[1:2]))
-    if first in ("s", "boost"):
-        first, rest = (rest[0].casefold(), rest[1:]) if rest else ("", [])
-    name = first.removeprefix("@")
-    if not _USERNAME.fullmatch(name):
-        return None
-    return ChatTarget(username=name, topics=topics | _numbers(rest[:1]))
+def _host(name: str) -> str:
+    """A host name as a browser reads it: also with full-width letters and other dots."""
+    name = unicodedata.normalize("NFKC", unquote(name)).replace("\u3002", ".")
+    return name.casefold().rstrip(".").removeprefix("www.")
 
 
-def _tg_target(rest: str) -> ChatTarget | None:
-    action, _, query_text = rest.partition("?")
-    action = action.strip("/").casefold()
-    query = {key.casefold(): value for key, value in parse_qs(query_text).items()}
+def _is_web_host(host: str) -> bool:
+    return host in _WEB_HOSTS or host.endswith(".web.telegram.org")
 
-    def first(key: str) -> str:
-        return query.get(key, [""])[0]
 
-    topics = _numbers([first("topic"), first("thread")])
-    if action == "resolve" and first("domain"):
-        return ChatTarget(
-            username=first("domain").casefold().removeprefix("@"),
-            topics=topics | _numbers([first("post")]),
-        )
-    if action == "privatepost":
-        if not _NUMBER.fullmatch(first("channel")):
-            return ChatTarget()
-        # `post` may be a topic number: it is counted as one (show less, never more).
-        return ChatTarget(
-            chat_id=_CHANNEL_BASE - int(first("channel")),
-            topics=topics | _numbers([first("post")]),
-        )
-    if action == "openmessage" and first("chat_id"):
-        # The bare number of a small group, or of a channel or supergroup: both are checked.
-        # With a `user_id` too it is unclear which chat is meant.
-        if first("user_id") or not _NUMBER.fullmatch(first("chat_id")):
-            return ChatTarget()
-        number = int(first("chat_id"))
-        return ChatTarget(
-            chat_id=-number,
-            topics=topics | _numbers([first("message_id")]),
-            channel_id=_CHANNEL_BASE - number,
-        )
-    for key in ("user_id", "id"):
-        if action in ("user", "openmessage") and _NUMBER.fullmatch(first(key)):
-            return ChatTarget(chat_id=int(first(key)))
-    if action == "msg_url" and first("url"):
-        return chat_target(first("url"))
-    return None
+def _is_telegram(address: str) -> bool:
+    """True when the text is itself a Telegram address, with or without a scheme."""
+    lower = address.casefold()
+    if lower.startswith("intent:"):
+        return True
+    if lower.startswith("android-app:"):
+        return "org.telegram." in lower
+    if lower.startswith("tg:"):
+        return _TG_INSIDE.match(lower) is not None
+    rest = re.sub(r"^https?:", "", lower).lstrip("/\\")
+    host = _host(re.split(r"[/\\?#&]", rest, maxsplit=1)[0].rsplit("@", 1)[-1].partition(":")[0])
+    return host in TELEGRAM_HOSTS or host.partition(".")[2] in TELEGRAM_HOSTS or _is_web_host(host)
+
+
+def _compact(address: str) -> str:
+    """`address` without spaces and characters that are not printed."""
+    return "".join(ch for ch in address if ch.isprintable() and not ch.isspace())
+
+
+def _encoded_too_deep(value: str) -> bool:
+    """True when `value` still changes after the five rounds of decoding that are read."""
+    for _ in range(5):
+        decoded = unquote(value)
+        if decoded == value:
+            return False
+        value = decoded
+    return unquote(value) != value
+
+
+def _words(value: str) -> str:
+    """A value percent-decoded and read as text: a line break or a tab is a space, a format
+    character is gone, and full-width letters and dots are plain ones."""
+    for _ in range(5):
+        decoded = unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    kept = (ch for ch in value if unicodedata.category(ch) != "Cf")
+    value = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in kept)
+    return unicodedata.normalize("NFKC", value).replace("\u3002", ".")
+
+
+class _AddressReader:
+    """Collects the chats of one address and of the addresses inside it."""
+
+    def __init__(self) -> None:
+        self.found: list[ChatTarget] = []
+        self._seen: set[str] = set()
+        self._starts = 0
+
+    def read(self, address: str, depth: int) -> None:
+        if address in self._seen:
+            return
+        if depth > _MAX_DEPTH or len(self._seen) >= _MAX_ADDRESSES:
+            raise _OverLimit
+        self._seen.add(address)
+        spaced = address.replace("\\", "/")
+        cleaned = _compact(spaced)
+        if _encoded_too_deep(cleaned):
+            raise _OverLimit
+        try:
+            self._outer(cleaned, depth)
+        except ValueError:
+            lower = cleaned.casefold()
+            if any(name in lower for name in (*TELEGRAM_HOSTS, *_WEB_HOSTS)):
+                self.found.append(_UNDECIDED)
+        self._inside(cleaned, spaced, depth)
+
+    def _count_start(self) -> None:
+        self._starts += 1
+        if self._starts > _MAX_INNER:
+            raise _OverLimit
+
+    def _inside(self, address: str, spaced: str, depth: int) -> None:
+        """The Telegram addresses an address carries: a full one anywhere in it (a redirect,
+        an archive), and one without a scheme in the value of a parameter, as the whole value
+        or among its words. `spaced` still holds the spaces of the address."""
+        joined: set[str] = set()
+        plain = _plain(address)
+        for match in _INNER.finditer(plain, 1):
+            self._count_start()
+            inner = match.group(1)
+            joined.add(inner)
+            if inner.casefold().startswith("http"):
+                head, amp, _ = inner.partition("&")
+                inner = head if amp and "?" not in head else inner
+            if _is_telegram(inner):
+                self.read(inner, depth + 1)
+        # A tg: address that ends at a space or a line break: the joined text runs past it.
+        words = _words(spaced) if "tg:" in plain.casefold() else ""
+        for match in _INNER_TG.finditer(words, 1):
+            inner = match.group(1)
+            if inner in joined:
+                continue
+            joined.add(inner)
+            self._count_start()
+            if _is_telegram(inner):
+                self.read(inner, depth + 1)
+        for piece in re.split(r"[?#&]", spaced)[1:]:
+            name, equals, value = piece.partition("=")
+            value = value if equals else name
+            whole = _plain(_compact(value))
+            if _is_telegram(whole):
+                self.read(whole, depth + 1)
+            for match in _HOST_IN_WORDS.finditer(_words(value)):
+                self._count_start()
+                self.read(match.group().rstrip(_AFTER_A_LINK), depth + 1)
+
+    def _outer(self, cleaned: str, depth: int) -> None:
+        lower = cleaned.casefold()
+        if lower.startswith("tg:"):
+            self._tg(cleaned[3:].lstrip("/"))
+            return
+        if lower.startswith("android-app:") and "org.telegram." in lower:
+            self.found.append(_UNDECIDED)  # Android's address of the Telegram app
+            return
+        if lower.startswith("intent:"):
+            body = cleaned[7:].lstrip("/").partition("#")[0]
+            if "scheme=tg" in lower:
+                self._tg(body)
+                return
+            cleaned = "http://" + body  # Android opens any other as a web address
+        elif re.match(r"(?i)https?:", cleaned):
+            cleaned = "http://" + cleaned.split(":", 1)[1].lstrip("/")
+        elif "://" in cleaned or lower.startswith(("mailto:", "tel:")):
+            return
+        else:
+            cleaned = "http://" + cleaned.lstrip("/")
+        parts = urlsplit(cleaned)
+        host = _host(parts.hostname or "")
+        if _is_web_host(host):
+            self._web(parts.fragment)
+            return
+        segments = [unquote(s) for s in parts.path.split("/") if s]
+        if host not in TELEGRAM_HOSTS:
+            name, _, rest = host.partition(".")
+            if rest not in TELEGRAM_HOSTS:
+                return
+            segments = [name, *segments]
+        path = posixpath.normpath("/".join(["", *segments])).split("/")
+        self._path([s for s in path if s and s != "."], parse_qs(parts.query))
+
+    def _path(self, segments: list[str], query: dict[str, list[str]]) -> None:
+        # One "s" or "boost" before the name is read; a second one is not followed.
+        if len(segments) > 1 and segments[0].casefold() in ("s", "boost"):
+            after = segments[1].casefold()
+            if after in ("s", "boost"):
+                self.found.append(_UNDECIDED)
+                return
+            segments = segments[1:]
+        if not segments:
+            return
+        first, rest = segments[0].casefold(), segments[1:]
+        topics = _numbers([*query.get("topic", []), *query.get("thread", [])])
+        if first.startswith(("+", "$")) or first in _NOT_A_CHAT:
+            return
+        if first == "iv":  # the article of `url`, which is read with what is carried
+            if not query.get("url"):
+                self.found.append(_UNDECIDED)
+            return
+        if first in _UNDECIDABLE:
+            self.found.append(_UNDECIDED)
+            return
+        if first == "c" or (first == "boost" and not rest):
+            number = rest[0] if first == "c" and rest else (query.get("c") or [""])[0]
+            if _NUMBER.fullmatch(number):
+                topics |= _numbers(rest[1:2])
+                self.found.append(ChatTarget(chat_id=_CHANNEL_BASE - int(number), topics=topics))
+            elif first == "c":
+                self.found.append(_UNDECIDED)
+            return
+        if first == "s":  # nothing after it
+            return
+        name = first.removeprefix("@")
+        if not _USERNAME.fullmatch(name):
+            self.found.append(_UNDECIDED)
+            return
+        self.found.append(ChatTarget(username=name, topics=topics | _numbers(rest[:1])))
+
+    def _web(self, fragment: str) -> None:
+        """The part after "#" of a Telegram web app: "@name", a chat number, or the forms of
+        the old app. An address in `tgaddr` is read with what is carried."""
+        fragment = unquote(fragment).lstrip("/")
+        if not fragment:
+            return
+        number = _WEB_NUMBER.fullmatch(fragment)
+        if number is not None:
+            chat = int(number.group(1))
+            topics = _numbers([number.group(2) or ""])
+            # A short negative number is a basic group in one app and a channel in another.
+            channel = _CHANNEL_BASE + chat if _CHANNEL_BASE < chat < 0 else None
+            self.found.append(ChatTarget(chat_id=chat, topics=topics, channel_id=channel))
+            return
+        path, _, query_text = fragment.partition("?")
+        query = parse_qs(query_text)
+        if "tgaddr" in query:
+            return
+        peer = query.get("p", [""])[0] if path.strip("/") == "im" else fragment
+        if peer.startswith("@") and _USERNAME.fullmatch(peer[1:]):
+            self.found.append(ChatTarget(username=peer[1:].casefold()))
+            return
+        legacy = _LEGACY_PEER.fullmatch(peer) if path.strip("/") == "im" else None
+        if legacy is None:
+            self.found.append(_UNDECIDED)
+            return
+        kind, bare = legacy.group(1), int(legacy.group(2))
+        marked = {"u": bare, "g": -bare}.get(kind, _CHANNEL_BASE - bare)
+        self.found.append(ChatTarget(chat_id=marked))
+
+    def _tg(self, rest: str) -> None:
+        action, _, query_text = rest.partition("?")
+        action = action.strip("/").casefold()
+        query = {key.casefold(): value for key, value in parse_qs(query_text).items()}
+
+        def first(key: str) -> str:
+            return query.get(key, [""])[0]
+
+        def username(name: str, topics: frozenset[int]) -> ChatTarget:
+            name = name.removeprefix("@")
+            # A sign after the name would make it match no chat and show the address.
+            if not _USERNAME.fullmatch(name):
+                return _UNDECIDED
+            return ChatTarget(username=name.casefold(), topics=topics)
+
+        def channel(topics: frozenset[int]) -> ChatTarget:
+            if not _NUMBER.fullmatch(first("channel")):
+                return _UNDECIDED
+            return ChatTarget(chat_id=_CHANNEL_BASE - int(first("channel")), topics=topics)
+
+        topics = _numbers([first("topic"), first("thread")])
+        if action == "resolve":
+            domains = query.get("domain", [])
+            topics |= _numbers([first("post")])
+            self.found.extend([username(d, topics) for d in domains] or [_UNDECIDED])
+        elif action == "privatepost":
+            # `post` may be a topic number: it is counted as one (show less, never more).
+            self.found.append(channel(topics | _numbers([first("post")])))
+        elif action == "boost":
+            domain = first("domain")
+            self.found.append(username(domain, topics) if domain else channel(topics))
+        elif action == "openmessage" and first("chat_id"):
+            # The bare number of a small group, or of a channel or supergroup: both are
+            # checked. With a `user_id` too it is unclear which chat is meant.
+            if first("user_id") or not _NUMBER.fullmatch(first("chat_id")):
+                self.found.append(_UNDECIDED)
+                return
+            number = int(first("chat_id"))
+            self.found.append(
+                ChatTarget(
+                    chat_id=-number,
+                    topics=topics | _numbers([first("message_id")]),
+                    channel_id=_CHANNEL_BASE - number,
+                )
+            )
+        elif action in ("user", "openmessage"):
+            peer = next((v for v in (first("user_id"), first("id")) if _NUMBER.fullmatch(v)), "")
+            self.found.append(ChatTarget(chat_id=int(peer)) if peer else _UNDECIDED)
+        elif action not in _TG_NOT_A_CHAT or (action == "msg" and "to" in query):
+            self.found.append(_UNDECIDED)
 
 
 # --- Which links are hidden, and what an address may show (spec 040, B1 and B2) ----------------
@@ -292,7 +574,7 @@ def link_lines(links: Sequence[Link], *, cut: Container[tuple[str, str]] = ()) -
         words = display_name(link.words)[:MAX_WORDS]
         # Closed by default: until the hidden-chat rule has passed a link (`checked`), an
         # address of a Telegram chat is not shown.
-        if link.chat_hidden or (not link.checked and chat_target(link.address) is not None):
+        if link.chat_hidden or (not link.checked and chat_targets(link.address)):
             where = errors.HIDDEN_CHAT
             words = link.stand_in or words
         else:
