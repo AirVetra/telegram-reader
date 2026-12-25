@@ -25,7 +25,7 @@ from mcp.types import (
     TextContent,
     ToolAnnotations,
 )
-from pydantic import BeforeValidator, Field, ValidationError
+from pydantic import Field, ValidationError
 
 from tg_reader import (
     __version__,
@@ -47,6 +47,7 @@ from tg_reader import call_log as call_log_module
 from tg_reader.call_log import CallLog, CallNote, Line, Outcome
 from tg_reader.errors import ApiKeysRejected, TgError
 from tg_reader.names import without_surrogates
+from tg_reader.numeric_inputs import refuse_booleans
 from tg_reader.service import ClientFactory
 from tg_reader.telegram.reader import connect_client
 from tg_reader.waits import FloodWaiter, Sleep
@@ -114,6 +115,10 @@ class _LoggedServer(MCPServer):
 
     _call_log: CallLog
     _now: Callable[[], datetime.datetime]
+
+    def add_tool(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        """Every tool is registered here, so no numeric input misses the check."""
+        super().add_tool(refuse_booleans(fn), *args, **kwargs)
 
     async def _handle_call_tool(self, ctx: Any, params: Any) -> Any:
         """Every answer to a tool call passes here, error texts included. A lone surrogate
@@ -548,8 +553,6 @@ def build_server(
         ] = None,
         older_than: Annotated[
             int | float | None,
-            # pydantic would make `true` the number 1; as 0 it gets the usual refusal.
-            BeforeValidator(lambda value: 0 if isinstance(value, bool) else value),
             Field(
                 description="Go on with older files: the number from the last line of an earlier answer."  # noqa: E501
             ),
@@ -1016,8 +1019,6 @@ def build_server(
         ] = None,
         track: Annotated[
             int | float | str | None,
-            # pydantic would make `true` the track 1; as a word it gets the usual refusal.
-            BeforeValidator(lambda value: str(value) if isinstance(value, bool) else value),
             Field(
                 description='Only for an audio file with several sound tracks, after the person chose: the track number from 1, or "all". Works with one message number (optional).'  # noqa: E501
             ),
@@ -1340,7 +1341,7 @@ def build_server(
             ),
         ] = None,
     ) -> str | CallToolResult:
-        """The messages in the owner's groups that mention the owner or reply to the owner's message and after which the owner has written nothing, newest first, each with the group, topic, message number, mention or reply, sender, time and waiting time; the right tool when you want to know where you are waited on in groups. Mentions in one-to-one chats and channels are not looked for: use `unanswered_chats` for the one-to-one chats that wait and `unread_chats` for channels with unread mentions. The period is the last 168 hours by default; `since_hours` or `since` change it; `min_waiting_hours` keeps mentions waiting at least that long; `chat` checks only one group. `limit` is 20 by default and at most 50; one call checks at most 30 groups that need a request and starts no new one after 15 seconds (a group with many topics can take longer); a group with no message in the period, or a group without topics where the owner wrote last, needs none and does not count. While groups remain, the last line is `Not checked yet: <n> groups. To go on, ask again with continue_from "<value>".`; pass that value in `continue_from`. When the person asked about all groups, go on by yourself, at most 4 parts, then say what is left and ask; stop after a text that Telegram asks to wait. Other closing lines: "Could not check: <n> groups.", "<n> groups got new messages since <time>; ask without continue_from to check them.", and in a later part "Went on from continue_from: ...", which means that only the groups after that point were checked. Excluded chats and topics are left out and excluded people are "a hidden sender"; no message text; never marks as read. The answer is one line per mention (`<number>  <group>[  topic <name>]  message <n>  mention|reply  from <sender>  at <time>  waiting <time>`, with ", muted" and ", archived" when they apply), ending with "<n> more mentions." when there are more, or "No unanswered mentions..." when there are none."""  # noqa: E501
+        """The messages in the owner's groups that mention the owner or reply to the owner's message and after which the owner has written nothing, newest first, each with the group, topic, message number, mention or reply, sender, time and waiting time; the right tool when you want to know where you are waited on in groups. Mentions in one-to-one chats and channels are not looked for: use `unanswered_chats` for the one-to-one chats that wait and `unread_chats` for channels with unread mentions. The period is the last 168 hours by default; `since_hours` or `since` change it; `min_waiting_hours` keeps mentions waiting at least that long; `chat` checks only one group. `limit` is 20 by default and at most 50; one call checks at most 30 groups that need a request and starts no new one after 15 seconds; a group with many topics is cut at about 30 seconds and a line gives the number of its topics not checked and the call that checks that whole group (`chat`, `since`, `limit`, without `continue_from` and `since_hours`); a call with `chat` has no time limit and can be slow; a group with no message in the period, or a group without topics where the owner wrote last, needs none and does not count. While groups remain, the last line is `Not checked yet: <n> groups. To go on, ask again with continue_from "<value>".`; pass that value in `continue_from`. When the person asked about all groups, go on by yourself, at most 4 parts, then say what is left and ask; stop after a text that Telegram asks to wait (after a long wait in the middle of a part the answer keeps what was checked and says so). Other closing lines: "Could not check: <n> groups.", "<n> groups got new messages since <time>; ask without continue_from to check them.", and in a later part "Went on from continue_from: ...", which means that only the groups after that point were checked. Excluded chats and topics are left out and excluded people are "a hidden sender"; no message text; never marks as read. The answer is one line per mention (`<number>  <group>[  topic <name>]  message <n>  mention|reply  from <sender>  at <time>  waiting <time>`, with ", muted" and ", archived" when they apply), ending with "<n> more mentions." when there are more, or "No unanswered mentions..." when there are none."""  # noqa: E501
         note = _note()
         async with lock:
             try:

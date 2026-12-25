@@ -16,12 +16,12 @@ import functools
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from tg_reader import errors
-from tg_reader.errors import ChatNotFound, InvalidInput, TgError
+from tg_reader.errors import ChatNotFound, InvalidInput, LongWait, TgError
 from tg_reader.formatting import MAX_ANSWER, NO_NAME, SEPARATOR, Answer, header, unanswered_line
 from tg_reader.names import display_name
 from tg_reader.service import (
@@ -281,6 +281,10 @@ class MentionsResult:
     defaults: NotifyDefaults
     now: datetime.datetime
     capped: int = 0  # checked groups with more mention results than the page cap (spec 054)
+    wait: str | None = None  # the time of a long wait that ended the checks
+    topics_left: tuple[ChatInfo, int] | None = None  # a group cut inside, topics not checked
+    period_start: datetime.datetime | None = None  # of this call, counted from the first part
+    min_waiting_hours: int | None = None
     failed: int = 0
     new_messages: int = 0
     next_from: str | None = None
@@ -399,7 +403,8 @@ async def unanswered_mentions(
     """Mentions and replies to the owner in open groups that the owner has not answered
     (spec 031, B4). At most `MAX_MENTION_GROUPS` groups that need a request (spec 053) are
     checked per call, for at most `SEARCH_BUDGET` seconds (Telegram's waits not counted); the
-    first one always is. The rest count in `not_yet`, and `continue_from` takes the
+    first one always is. A long wait, or twice that time inside a group with topics, keeps
+    what was checked. The rest count in `not_yet`, and `continue_from` takes the
     `next_from` of the result to go on with them. A call over all groups reads the chat list
     again, never the cached one, because it skips and counts groups by that list. A hit passes
     the access check and the excluded-topic rule before it is grouped, checked or counted, so
@@ -450,8 +455,12 @@ async def unanswered_mentions(
         began = clock()
         waited_at_start = waiter.waited
 
-        def over() -> bool:
-            return clock() - began - (waiter.waited - waited_at_start) >= SEARCH_BUDGET
+        def over(budget: float = SEARCH_BUDGET) -> bool:
+            return clock() - began - (waiter.waited - waited_at_start) >= budget
+
+        def over_inside() -> bool:
+            """No new topic of a started group: twice the budget; never with `chat`."""
+            return target is None and over(2 * SEARCH_BUDGET)
 
         me = ctx.me
         pending: list[tuple[ChatInfo, MessageInfo]] = []
@@ -459,6 +468,15 @@ async def unanswered_mentions(
         requested = failed = not_yet = 0
         handled: ChatInfo | None = None
         next_from = None
+        wait: str | None = None
+        topics_left: tuple[ChatInfo, int] | None = None
+
+        def cursor_after(group: ChatInfo | None) -> str | None:
+            if group is None:
+                return None
+            rank, _, last, chat_id = mention_key(group)
+            return MentionCursor(rank, -last, chat_id, int(first.timestamp())).text()
+
         for index, group in enumerate(candidates):
             # A group given by `chat` is always searched: its list may be 60 seconds old.
             if target is None and not needs_request(group, start):
@@ -466,16 +484,17 @@ async def unanswered_mentions(
                 continue
             if requested and (requested >= MAX_MENTION_GROUPS or over()):
                 not_yet = sum(needs_request(one, start) for one in candidates[index:])
-                if handled is not None:  # always set here: one group was already checked
-                    rank, _, last, chat_id = mention_key(handled)
-                    next_from = MentionCursor(rank, -last, chat_id, int(first.timestamp())).text()
+                next_from = cursor_after(handled)  # set: one group was already checked
                 break
             requested += 1
-            handled = group
             try:
                 hits, cut = await _collect_group_mentions(ctx, waiter, group, start, me)
                 if hits:
-                    open_ones, complete = await _unanswered_in(ctx, waiter, group, hits)
+                    open_ones, complete, unchecked, wait = await _unanswered_in(
+                        ctx, waiter, group, hits, over_inside
+                    )
+                    if unchecked:
+                        topics_left = (group, unchecked)
                     if not complete:
                         failed += 1
                         cut = False  # the group is named once, as not checked
@@ -484,11 +503,23 @@ async def unanswered_mentions(
                         cut = False
                     pending.extend((group, m) for m in open_ones)
                 capped += cut
+            except LongWait as exc:
+                if requested == 1:
+                    raise  # nothing of this part was checked: the usual wait text
+                wait = exc.time_text
+                not_yet = sum(needs_request(one, start) for one in candidates[index:])
+                next_from = cursor_after(handled)
+                break
             except TgError as exc:
                 if type(exc) is not TgError:
                     raise
                 _log.warning("mention check failed: %s", exc.error_name)
                 failed += 1
+            handled = group
+            if wait is not None:  # the wait ended this group after some of its topics
+                not_yet = sum(needs_request(one, start) for one in candidates[index + 1 :])
+                next_from = cursor_after(handled) if not_yet else None
+                break
         eligible = sorted(
             (
                 (chat_, m)
@@ -498,7 +529,8 @@ async def unanswered_mentions(
             key=lambda pair: (-pair[1].date.timestamp(), pair[0].chat_id, -pair[1].id),
         )
         chosen = eligible[: query.limit]
-        lines = await _shown_lines(ctx, waiter, by_id, chosen)
+        lines, names_wait = await _shown_lines(ctx, waiter, by_id, chosen, ask_names=wait is None)
+        wait = wait or names_wait
     limited = query.limited or chat is not None
     return MentionsResult(
         lines,
@@ -509,6 +541,10 @@ async def unanswered_mentions(
         defaults,
         now,
         capped=capped,
+        wait=wait,
+        topics_left=topics_left,
+        period_start=start,
+        min_waiting_hours=min_waiting_hours,
         failed=failed,
         new_messages=new_messages,
         next_from=next_from,
@@ -578,14 +614,22 @@ async def _collect_group_mentions(
 
 
 async def _unanswered_in(
-    ctx: Context, waiter: FloodWaiter, chat: ChatInfo, mentions: list[MessageInfo]
-) -> tuple[list[MessageInfo], bool]:
+    ctx: Context,
+    waiter: FloodWaiter,
+    chat: ChatInfo,
+    mentions: list[MessageInfo],
+    stop: Callable[[], bool],
+) -> tuple[list[MessageInfo], bool, int, str | None]:
     """The mentions of one group after which the owner wrote no message (in the same topic in
     a group with topics), and whether the check covered everything. Message numbers grow
     inside a chat, so "after" compares numbers. The second value is False when the owner's
     scan was cut off while holding only service events: a real owner message may sit beyond
     it, so the mentions cannot be called answered or unanswered (review finding 2; the
-    OWNER_SCAN window of decision 3 stays)."""
+    OWNER_SCAN window of decision 3 stays).
+
+    In a group with topics the check can end early, after at least one topic: by `stop` or by
+    a long wait. The third value counts the topics not checked, whose mentions
+    are not returned; the fourth is the wait time. A wait before that is raised."""
     readable = ctx.access.check(chat)
     owner = ctx.me.user_id
     if not chat.forum:
@@ -601,31 +645,38 @@ async def _unanswered_in(
         )
         answered = _newest_real(page.messages)
         if answered == 0 and page.more:
-            return [], False
-        return [m for m in mentions if m.id > answered], True
+            return [], False, 0, None
+        return [m for m in mentions if m.id > answered], True, 0, None
     by_topic: dict[int, list[MessageInfo]] = {}
     for m in mentions:
         by_topic.setdefault(topic_of(chat, m) or 1, []).append(m)
     left: list[MessageInfo] = []
     complete = True
-    for topic, ones in by_topic.items():
-        topic_page = await waiter.call(
-            functools.partial(
-                ctx.client.search_topic_page,
-                readable,
-                topic=topic,
-                words=None,
-                sender=owner,
-                offset_id=0,
-                max_date=None,
+    for checked, (topic, ones) in enumerate(by_topic.items()):
+        if checked and stop():
+            return left, complete, len(by_topic) - checked, None
+        try:
+            topic_page = await waiter.call(
+                functools.partial(
+                    ctx.client.search_topic_page,
+                    readable,
+                    topic=topic,
+                    words=None,
+                    sender=owner,
+                    offset_id=0,
+                    max_date=None,
+                )
             )
-        )
+        except LongWait as exc:
+            if not checked:
+                raise
+            return left, complete, len(by_topic) - checked, exc.time_text
         answered = _newest_real(topic_page.messages[:OWNER_SCAN])
         if answered == 0 and len(topic_page.messages) > OWNER_SCAN:
             complete = False  # only service events in the window; the topic is not checked
             continue
         left.extend(m for m in ones if m.id > answered)
-    return left, complete
+    return left, complete, 0, None
 
 
 def _newest_real(messages: tuple[MessageInfo, ...] | list[MessageInfo]) -> int:
@@ -633,13 +684,34 @@ def _newest_real(messages: tuple[MessageInfo, ...] | list[MessageInfo]) -> int:
     return next((m.id for m in messages if not m.service), 0)
 
 
+class _NamesWaiter(FloodWaiter):
+    """The call's waiter for the topic names requests. `label_topics` answers with numbers
+    when such a request fails, so a long wait is noted here to be told."""
+
+    def __init__(self, waiter: FloodWaiter) -> None:
+        super().__init__()
+        self._waiter = waiter
+        self.long_wait: str | None = None
+
+    async def call[T](self, fn: Callable[[], Awaitable[T]]) -> T:
+        try:
+            return await self._waiter.call(fn)
+        except LongWait as exc:
+            self.long_wait = exc.time_text
+            raise
+
+
 async def _shown_lines(
     ctx: Context,
     waiter: FloodWaiter,
     by_id: dict[int, ChatInfo],
     chosen: list[tuple[ChatInfo, MessageInfo]],
-) -> tuple[MentionLine, ...]:
-    """Hidden senders and topic labels for the shown mentions only (spec 005, spec 018)."""
+    ask_names: bool,
+) -> tuple[tuple[MentionLine, ...], str | None]:
+    """Hidden senders and topic labels for the shown mentions only (spec 005, spec 018).
+    Without `ask_names` (after a long wait), and after a long wait at a names request, no
+    names are asked: topic numbers are shown. The second value is that last wait."""
+    names = _NamesWaiter(waiter)
     groups = list(dict.fromkeys(chat.chat_id for chat, _ in chosen))
     forums = [cid for cid in groups if by_id[cid].forum]
     named = set(forums[:MAX_NAMED_GROUPS])
@@ -649,9 +721,10 @@ async def _shown_lines(
         messages = hide_excluded_names(
             ctx.access, by_id, chat_id, (m for c, m in chosen if c.chat_id == chat_id)
         )
-        messages = await label_topics(ctx, waiter, chat, messages, named=chat_id in named)
+        ask = ask_names and names.long_wait is None and chat_id in named
+        messages = await label_topics(ctx, names, chat, messages, named=ask)
         done.update(((chat_id, m.id), m) for m in messages)
-    return tuple(
+    lines = tuple(
         MentionLine(
             chat,
             done[(chat.chat_id, m.id)],
@@ -659,6 +732,7 @@ async def _shown_lines(
         )
         for chat, m in chosen
     )
+    return lines, names.long_wait
 
 
 def mention_line(line: MentionLine, result: MentionsResult) -> str:
@@ -692,6 +766,8 @@ def unanswered_mentions_answer(result: MentionsResult) -> Answer:
     notes = _closing_notes(result)
     if not result.lines:
         unchecked = result.not_yet or result.failed or result.capped
+        if result.topics_left is not None:  # no "nothing found" text; the line names a group
+            return Answer("\n".join([header(), *notes]), 0)
         if result.continued and not unchecked:
             text = errors.NO_MENTIONS_REMAINING
         elif unchecked:
@@ -725,11 +801,21 @@ def _closing_notes(result: MentionsResult) -> list[str]:
         notes.append(errors.capped_mention_groups(result.capped))
     if result.failed:
         notes.append(errors.could_not_check(result.failed))
+    if result.topics_left is not None and result.period_start is not None:
+        group, count = result.topics_left
+        name = display_name(group.name) or NO_NAME
+        # Cut to the minute, so never later than the real start; the offset keeps it exact.
+        since = result.period_start.astimezone().isoformat(timespec="minutes")
+        notes.append(
+            errors.mention_topics_left(count, name, group.chat_id, since, result.min_waiting_hours)
+        )
     if result.new_messages and result.since is not None:
         notes.append(errors.new_message_groups(result.new_messages, stamp(result.since)))
     if result.continued:
         point = result.went_on_from
         notes.append(errors.went_on_after(None if point is None else stamp(point)))
+    if result.wait is not None:
+        notes.append(errors.mention_wait(result.wait))
     if result.not_yet and result.next_from is not None:
         notes.append(errors.not_yet_groups(result.not_yet, result.next_from))  # always last
     return notes

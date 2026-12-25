@@ -112,8 +112,8 @@ async def test_ac_32_a_hidden_link_to_a_hidden_chat(tmp_path: Path, address: str
         "tg://user?id=6000",
         "tg://openmessage?chat_id=5004&message_id=5",
         "tg://openmessage?chat_id=5003&topic=1&message_id=9",
-        "https://example.org/t.me/zqsecret_test",
-        "https://t.me.example.org/zqsecret_test",
+        "https://example.org/zqsecret_test",
+        "https://youtube.com/@zqsecret_test",
     ],
 )
 async def test_a_link_to_a_chat_claude_may_read_shows_its_address(
@@ -121,6 +121,19 @@ async def test_a_link_to_a_chat_claude_may_read_shows_its_address(
 ) -> None:
     text = await answer(tmp_path, linked("go here", ("here", address)))
     assert hidden_lines(text) == [f"Hidden link: {address} (under: here)"]
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["https://example.org/t.me/zqsecret_test", "https://t.me.example.org/zqsecret_test"],
+)
+async def test_a_telegram_host_and_a_hidden_name_hide_the_address(
+    tmp_path: Path, address: str
+) -> None:
+    """Spec 056 changed this: a sign of Telegram and a hidden name."""
+    text = await answer(tmp_path, linked("go here", ("here", address)))
+
+    assert hidden_lines(text) == ["Hidden link: a hidden chat (under: here)"]
 
 
 async def test_ac_32_a_closed_chat(tmp_path: Path) -> None:

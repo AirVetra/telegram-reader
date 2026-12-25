@@ -413,6 +413,70 @@ class _AddressReader:
             self.found.append(_UNDECIDED)
 
 
+# --- Names and numbers that stand in an address in any other way (spec 056) ---------------------
+
+# A sign of Telegram. A host counts only where no letter or digit stands before it, so
+# "chat.me" is no "t.me".
+_SIGN = re.compile(
+    r"(?<![a-z0-9])(?:t\.me|telegram\.(?:me|dog|org)|telesco\.pe|tg:)"
+    r"|telegram|challegram|android-app:|ios-app:|intent:"
+)
+_WORD = re.compile(r"[a-z0-9_]+")
+_AT_NAME = re.compile(r"(?<![a-z0-9_])@([a-z0-9_]+)")
+# Where an address writes a chat number: "c/N", "channel=N", "chat_id=N" and "-100N". A bare
+# number is not one: it can be a message number.
+_WRITTEN_NUMBER = re.compile(
+    r"(?:(?<![a-z0-9])(c/|channel=|chat_id=)|(?<![0-9])-100)([0-9]{1,15})(?![0-9])"
+)
+_OTHER_SCHEME = re.compile(r"(?i)[a-z][a-z0-9+.-]*:(?![0-9])")
+
+
+def loose_reading(address: str) -> tuple[frozenset[str], frozenset[int]]:
+    """The @names and marked chat numbers that may name a chat in `address`, however it is
+    written (spec 056). With a sign of Telegram every word is a name. Without one only an
+    "@name" is, and not as a whole part of the path of a web address. It adds to
+    `chat_targets`, which reads the structure; a caller hides a chat that either one finds.
+    A longer address than is checked gives nothing: `chat_targets` hides it."""
+    if len(address) > MAX_CHECKED_ADDRESS:
+        return frozenset(), frozenset()
+    text = _words(address).casefold()
+    if _SIGN.search(text) is None:
+        return frozenset(_AT_NAME.findall(_outside_the_path(address, text))), frozenset()
+    numbers: set[int] = set()
+    for written, digits in _WRITTEN_NUMBER.findall(text):
+        numbers.add(_CHANNEL_BASE - int(digits))
+        if written == "chat_id=":  # also the number of a basic group
+            numbers.add(-int(digits))
+    return frozenset(_WORD.findall(text)), frozenset(numbers)
+
+
+def _outside_the_path(address: str, text: str) -> str:
+    """`text` (the decoded address) without the path segments of a web address that are one
+    "@name": a profile page of another site. The address is cut as it is written, so an
+    encoded "/", "#" or "?" makes no new part. Any other address is given back whole."""
+    written = address.strip().replace("\\", "/")
+    if re.match(r"(?i)https?:", written):
+        written = written.split(":", 1)[1]
+    elif _OTHER_SCHEME.match(written):
+        return text
+    try:
+        parts = urlsplit("http://" + written.lstrip("/"))
+    except ValueError:
+        return text
+    path = " ".join(
+        word
+        for word in (_words(segment).casefold() for segment in parts.path.split("/"))
+        if _AT_NAME.fullmatch(word) is None
+    )
+    others = (parts.netloc, parts.query, parts.fragment)
+    return " ".join((path, *(_words(part).casefold() for part in others)))
+
+
+def may_name_chat(address: str) -> bool:
+    """True when an address has to be checked against the chats before it is shown."""
+    return bool(chat_targets(address)) or any(loose_reading(address))
+
+
 # --- Which links are hidden, and what an address may show (spec 040, B1 and B2) ----------------
 
 
@@ -574,7 +638,7 @@ def link_lines(links: Sequence[Link], *, cut: Container[tuple[str, str]] = ()) -
         words = display_name(link.words)[:MAX_WORDS]
         # Closed by default: until the hidden-chat rule has passed a link (`checked`), an
         # address of a Telegram chat is not shown.
-        if link.chat_hidden or (not link.checked and chat_targets(link.address)):
+        if link.chat_hidden or (not link.checked and may_name_chat(link.address)):
             where = errors.HIDDEN_CHAT
             words = link.stand_in or words
         else:

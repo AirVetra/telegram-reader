@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from file_search_world import BOOKS, add, world
+from mcp.server.mcpserver.exceptions import ToolError
 from readable_world import SENDER
 from telethon.tl import types
 from telethon.tl.custom import Message as CustomMessage
@@ -285,11 +286,13 @@ async def test_older_than_reaches_the_search() -> None:
 
 @pytest.mark.parametrize("value", [True, False])
 async def test_older_than_true_or_false_is_refused(value: bool) -> None:
+    # Changed on purpose: was `errors.OLDER_THAN_NOT_A_NUMBER`; every numeric
+    # input now refuses a bool before the tool runs, with one text.
     telegram, downloaded = _dated()
 
-    answer = await telegram.call("search_in_files", chat=CHAT, words="deposit", older_than=value)
+    with pytest.raises(ToolError, match="Give a number here, not true or false."):
+        await telegram.call("search_in_files", chat=CHAT, words="deposit", older_than=value)
 
-    assert answer == errors.OLDER_THAN_NOT_A_NUMBER
     assert downloaded == [] and telegram.requests == []
 
 

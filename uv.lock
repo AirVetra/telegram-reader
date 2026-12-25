@@ -1190,7 +1190,7 @@ wheels = [
 
 [[package]]
 name = "telegram-reader"
-version = "1.10.1"
+version = "1.10.2"
 source = { editable = "." }
 dependencies = [
     { name = "av", marker = "platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version) or sys_platform != 'darwin'" },
