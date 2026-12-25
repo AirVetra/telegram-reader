@@ -21,6 +21,9 @@ SCRIPT = Path(__file__).with_name("serve_fake.py")
 
 async def test_a_client_gets_image_content_that_opens(tmp_path: Path) -> None:
     env = {**os.environ, "PYTHONPATH": str(SCRIPT.parent), "TG_FAKE_PICTURE_SCENE": "1"}
+    # `tg-reader` sets UTF-8 for its output, and this script starts without it. On Windows the
+    # "…" of a log line would come in the local encoding, which pytest cannot read as UTF-8.
+    env["PYTHONIOENCODING"] = "utf-8"
     server = StdioServerParameters(command=sys.executable, args=[str(SCRIPT)], env=env)
     async with Client(stdio_client(server)) as client:
         numbers = [P.PHOTO, P.PNG_FILE, P.BIG_JPEG]
