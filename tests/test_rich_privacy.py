@@ -32,7 +32,7 @@ from test_hidden_links_acceptance import hidden_lines, linked
 from test_read_messages import utc_zone  # noqa: F401 - autouse fixture
 
 from tg_reader import secrets_store
-from tg_reader.links import ChatTarget, chat_target
+from tg_reader.links import ChatTarget, chat_targets
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import ChatInfo, ChatKind
 
@@ -134,8 +134,8 @@ async def test_ac_32_a_closed_chat(tmp_path: Path) -> None:
 
 
 def test_an_address_that_cannot_be_read_counts_as_hidden() -> None:
-    assert chat_target("https://t.me[/x") == ChatTarget()
-    assert chat_target("tg://privatepost?channel=abc") == ChatTarget()
+    assert chat_targets("https://t.me[/x") == (ChatTarget(),)
+    assert chat_targets("tg://privatepost?channel=abc") == (ChatTarget(),)
 
 
 def names_secret_everywhere(*first: Any) -> types.RichMessage:

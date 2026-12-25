@@ -60,6 +60,7 @@ from tg_reader.secrets_store import Credentials
 from tg_reader.tags import tag_label
 from tg_reader.telegram.models import (
     HIDDEN_FORWARD,
+    UNKNOWN_TOPIC,
     ActivityItem,
     ActivityPage,
     AfterChunk,
@@ -107,6 +108,7 @@ from tg_reader.telegram.models import (
     TopicSearchPage,
     TopicsPage,
     UnreadState,
+    in_excluded_topic,
     message_link,
     topic_of,
 )
@@ -449,6 +451,11 @@ class TelegramPort(Protocol):
         """
         ...
 
+    def upgraded_groups(self) -> dict[int, int]:
+        """The basic groups `list_dialogs` saw as upgraded: old chat number -> the number of
+        the supergroup. No request."""
+        ...
+
     def export_peers(self) -> dict[int, Any]:
         """The chat number -> peer index built by `list_dialogs`, for a later client."""
         ...
@@ -528,6 +535,9 @@ _GAVE_UP = "Request was unsuccessful"
 def translate(exc: BaseException) -> TgError | None:
     """Map a Telethon or network exception to our error type, or `None` if unknown."""
     match exc:
+        case errors.TypeNotFoundError():
+            # Its text holds the unread rest of Telegram's answer: only this name goes on.
+            return TgError("UnknownAnswerType")
         case errors.UnauthorizedError():
             return SessionEnded("SessionEnded")
         case errors.PhoneCodeInvalidError():
@@ -576,6 +586,8 @@ async def _translating() -> AsyncIterator[None]:
         translated = translate(exc)
         if translated is None:
             raise
+        if isinstance(exc, errors.TypeNotFoundError):
+            raise translated from None
         raise translated from exc
 
 
@@ -592,6 +604,8 @@ class TelethonReader:
         self._qr: Any = None  # Telethon QRLogin, held in memory only
         # chat_id -> InputPeer from the dialog pass, for the read methods of later slices.
         self._peers: dict[int, Any] = {}
+        # spec 054: old number of an upgraded basic group -> its supergroup's number.
+        self._upgraded: dict[int, int] = {}
         # (chat_id, message number) -> the Telethon message found by `attachment_facts`, kept
         # in memory for `fetch_file` (the reader object lives for one call).
         self._found: dict[tuple[int, int], Any] = {}
@@ -669,8 +683,13 @@ class TelethonReader:
         async with _translating():
             # Two explicit passes; the archive is `folder=1`.
             for folder, archived in ((0, False), (1, True)):
-                async for dialog in self._client.iter_dialogs(folder=folder, ignore_migrated=True):
+                # With `ignore_migrated=False`: what is left of an upgraded group names its new
+                # number, which the exclusion list needs (spec 054). `_is_skipped` drops it.
+                async for dialog in self._client.iter_dialogs(folder=folder, ignore_migrated=False):
                     entity = dialog.entity
+                    upgrade = _upgrade_of(dialog)
+                    if upgrade is not None:
+                        self._upgraded[upgrade[0]] = upgrade[1]
                     if _is_skipped(entity) or dialog.id in chats:
                         continue
                     # No access hash: listed, but a later read says "chat not found".
@@ -681,6 +700,7 @@ class TelethonReader:
                         kind=_chat_kind(entity),
                         name=dialog.name or "",
                         username=_public_username(entity),
+                        usernames=_active_usernames(entity),
                         archived=archived,
                         contact=bool(entity.contact) if isinstance(entity, types.User) else None,
                         unread=_unread_state(dialog, now),
@@ -801,6 +821,7 @@ class TelethonReader:
             kind=_chat_kind(entity),
             name=name,
             username=_public_username(entity),
+            usernames=_active_usernames(entity),
             archived=False,
             joined=False,
         )
@@ -895,16 +916,21 @@ class TelethonReader:
         before: int | None,
         since: datetime.datetime | None,
     ) -> MessagePage:
-        """The General fallback of `read_messages`: the plain history, General messages only."""
+        """The General fallback of `read_messages`: the plain history, General messages only.
+        When the cap stops the read, `scanned_to` is the number of the oldest message looked
+        at."""
         found: list[MessageInfo] = []
         more = False
         scanned = 0
+        oldest = 0
+        scanned_to: int | None = None
         async for msg in self._client.iter_messages(
             peer, limit=_GENERAL_SCAN_CAP, offset_id=before or 0
         ):
             if since is not None and msg.date < since:
                 break
             scanned += 1
+            oldest = int(msg.id)
             info = _message_info(msg, chat.chat)
             if topic_of(chat.chat, info) != _GENERAL or not chat.allows(info):
                 continue
@@ -913,9 +939,10 @@ class TelethonReader:
                 break
             found.append(info)
         else:
-            # The cap stopped the read: older General messages may exist below the last shown.
-            more = scanned >= _GENERAL_SCAN_CAP
-        return MessagePage(tuple(found), more)
+            # The cap stopped the read: older General messages may exist below the last looked at.
+            if scanned >= _GENERAL_SCAN_CAP:
+                more, scanned_to = True, oldest
+        return MessagePage(tuple(found), more, scanned_to=scanned_to)
 
     async def _messages_skipping_topics(
         self,
@@ -1009,6 +1036,7 @@ class TelethonReader:
             raise TgError("ChatNotFound")
         seen = 0
         items: list[ActivityItem] = []
+        last: ActivityItem | None = None
         async with _translating():
             try:
                 async for msg in self._client.iter_messages(
@@ -1016,14 +1044,19 @@ class TelethonReader:
                 ):
                     seen += 1
                     if _of_this_chat(msg, chat.chat):
-                        item = _activity_item(msg, chat.chat)
+                        item = last = _activity_item(msg)
                         # The same test as `Readable.allows` (spec 018): an excluded topic is
                         # never counted. `seen` still counts it, so paging goes on.
-                        if (item.topic_id or _GENERAL) not in chat.skip_topics:
+                        if not in_excluded_topic(item.topic_id, chat.skip_topics):
                             items.append(item)
             except errors.UnauthorizedError as exc:
                 raise SessionEnded("SessionEnded") from exc
-        return ActivityPage(tuple(items), seen < limit)
+        return ActivityPage(
+            tuple(items),
+            seen < limit,
+            last_id=None if last is None else last.id,
+            last_date=None if last is None else last.date,
+        )
 
     async def poll_facts(self, chat: Readable, *, message: int) -> PollFacts | None:
         peer = self._peers.get(chat.chat.chat_id)
@@ -1042,7 +1075,7 @@ class TelethonReader:
         if found is None:
             return None
         facts = _poll_facts(found, chat.chat)
-        if (facts.topic_id or _GENERAL) in chat.skip_topics:
+        if in_excluded_topic(facts.topic_id, chat.skip_topics):
             return None  # a poll in an excluded topic does not exist for the owner's reader
         return facts
 
@@ -1063,7 +1096,7 @@ class TelethonReader:
         if found is None:
             return None
         facts = _reaction_facts(found)
-        if (facts.topic_id or _GENERAL) in chat.skip_topics:
+        if in_excluded_topic(facts.topic_id, chat.skip_topics):
             return None  # as `poll_facts`: a message of an excluded topic does not exist
         return facts
 
@@ -1192,11 +1225,7 @@ class TelethonReader:
                 _log.warning("dropped a message of another chat")
                 continue
             _finish_init(self._client, msg, entities)
-            info = _message_info(msg, None)
-            other = getattr(msg.reply_to, "reply_to_peer_id", None)
-            if other is not None and utils.get_peer_id(other) != group:
-                info = dataclasses.replace(info, reply_to=None)  # a number of another chat
-            kept.append(info)
+            kept.append(_message_info(msg, None))
         page = _comments_page_of(response, raw, kept, asked=asked, limit=limit, before=before)
         return dataclasses.replace(page, member=_is_member(entities.get(group)))
 
@@ -1260,8 +1289,10 @@ class TelethonReader:
         # chunk with no match; this loop filters instead, so it can count and stop.
         own_filter = sender is not None and _is_user_peer(peer)
         sender_peer: Any = None
-        if own_filter or chat.skip_topics:
-            # A local skip (sender or excluded topic, spec 018) must not end the loop early.
+        if own_filter or chat.skip_topics or before is not None:
+            # A local skip must not end the loop early: a sender, an excluded topic
+            # (spec 018), or the second of `before`, which Telegram's inclusive upper date
+            # gives again (spec 054).
             kwargs["limit"] = scan_limit
         if sender is not None and not own_filter:
             sender_peer = self._peers.get(sender)
@@ -1283,6 +1314,7 @@ class TelethonReader:
                     stream = self._client.iter_messages(peer, **kwargs)
                 async for msg in stream:
                     if before is not None and msg.date >= before:
+                        scanned += 1  # Telethon's limit holds it too
                         continue
                     if since is not None and msg.date < since:
                         break
@@ -1749,7 +1781,11 @@ class TelethonReader:
         # A MessageEmpty still takes a place in Telegram's page, so the page is full and
         # the offset come from the unfiltered answer, not from `raw` (review finding 3).
         following = int(messages[-1].id) if len(messages) >= limit else None
-        return MentionsPage(tuple(kept), following)
+        # The answer of `messages.messages` holds every match and has no count.
+        total: int | None = len(messages)
+        if not isinstance(response, types.messages.Messages):
+            total = _real_int(getattr(response, "count", None))
+        return MentionsPage(tuple(kept), following, total)
 
     def _hits_and_last(self, response: Any) -> tuple[tuple[Hit, ...], Any]:
         entities = {
@@ -1765,6 +1801,9 @@ class TelethonReader:
             hits.append(Hit(int(msg.chat_id), msg.date, _message_info(msg, None)))
             last = msg
         return tuple(hits), last
+
+    def upgraded_groups(self) -> dict[int, int]:
+        return dict(self._upgraded)
 
     def export_peers(self) -> dict[int, Any]:
         return dict(self._peers)
@@ -2103,6 +2142,12 @@ def _public_username(entity: Any) -> str | None:
     return None
 
 
+def _active_usernames(entity: Any) -> tuple[str, ...]:
+    """Every active @name of a chat (spec 054): a link may use any of them."""
+    names = getattr(entity, "usernames", None) or ()
+    return tuple(str(item.username) for item in names if item.active)
+
+
 def _sender(msg: Any) -> tuple[str, str | None]:
     sender = msg.sender  # already loaded; `get_sender()` could make a request
     if isinstance(sender, types.User):
@@ -2130,10 +2175,21 @@ def _forward(msg: Any) -> str | None:
     return "forwarded from (unknown)"
 
 
+def _reply_elsewhere(msg: Any) -> bool:
+    """True when the reply header points to a message of another chat: it names another chat,
+    or it holds only the origin of the message (`reply_from`). The message number in such a
+    header is a number of that chat (spec 054)."""
+    header = getattr(msg, "reply_to", None)
+    other = getattr(header, "reply_to_peer_id", None)
+    if other is None:
+        return getattr(header, "reply_from", None) is not None
+    return bool(utils.get_peer_id(other) != utils.get_peer_id(msg.peer_id))
+
+
 def _reply_to(msg: Any) -> int | None:
     header = msg.reply_to
     reply_id = getattr(header, "reply_to_msg_id", None)
-    if reply_id is None:
+    if reply_id is None or _reply_elsewhere(msg):
         return None
     # In a forum topic, a plain message "replies" to the topic's first message.
     if header.forum_topic and not header.reply_to_top_id:
@@ -2143,7 +2199,8 @@ def _reply_to(msg: Any) -> int | None:
 
 def _topic_id(msg: Any) -> int | None:
     """The forum topic number of a message (spec 018): only from a header that says it is a
-    forum topic one; the topic's first service message is the topic itself.
+    forum topic one; the topic's first service message is the topic itself. `UNKNOWN_TOPIC`
+    when such a header holds only the number of a message of another chat (spec 054).
     """
     if isinstance(msg, types.MessageService) and isinstance(
         msg.action, types.MessageActionTopicCreate
@@ -2154,6 +2211,8 @@ def _topic_id(msg: Any) -> int | None:
         return None
     top = header.reply_to_top_id
     if top is None:
+        if _reply_elsewhere(msg):
+            return UNKNOWN_TOPIC
         top = header.reply_to_msg_id
     if isinstance(top, bool) or not isinstance(top, int):
         return None
@@ -2247,7 +2306,7 @@ def _reply_top(msg: Any) -> int | None:
     return top
 
 
-def _activity_item(msg: Any, chat: ChatInfo) -> ActivityItem:
+def _activity_item(msg: Any) -> ActivityItem:
     """One message reduced to counting facts; its text and media never enter (spec 026)."""
     name, username = _sender(msg)
     date = msg.date if msg.date.tzinfo else msg.date.replace(tzinfo=datetime.UTC)
@@ -2258,7 +2317,7 @@ def _activity_item(msg: Any, chat: ChatInfo) -> ActivityItem:
         sender_source=_sender_source(msg),
         sender_name=name,
         sender_username=username,
-        reply_to=_reply_to(msg) if _reply_here(msg, chat) else None,
+        reply_to=_reply_to(msg),
         forwarded=msg.fwd_from is not None,
         reactions=_reaction_total(msg),
         topic_id=_topic_id(msg),
@@ -2321,12 +2380,6 @@ def _reaction_entry(
     return ReactionEntry(
         _peer_info(peer, entity), name or "(unknown)", key, _public_username(entity), date
     )
-
-
-def _reply_here(msg: Any, chat: ChatInfo) -> bool:
-    """False when the reply header names another chat (a comment under a channel post)."""
-    other = getattr(msg.reply_to, "reply_to_peer_id", None)
-    return other is None or utils.get_peer_id(other) == chat.chat_id
 
 
 def _entity_text(value: Any) -> str:
@@ -2860,6 +2913,19 @@ def _sender_source(msg: Any) -> ChatInfo | None:
         return _peer_info(utils.get_peer(sender), sender)
     peer = getattr(msg, "from_id", None)
     return _peer_info(peer, None) if peer is not None else None
+
+
+def _upgrade_of(dialog: Any) -> tuple[int, int] | None:
+    """(old number, new number) when a dialog tells of an upgraded basic group: the old group
+    names its new channel, and a supergroup whose newest message is the upgrade names the old
+    group."""
+    target = getattr(dialog.entity, "migrated_to", None)
+    if isinstance(target, types.InputChannel | types.InputChannelFromMessage):
+        return int(dialog.id), utils.get_peer_id(types.PeerChannel(target.channel_id))
+    action = getattr(dialog.message, "action", None)
+    if isinstance(action, types.MessageActionChannelMigrateFrom):
+        return -int(action.chat_id), int(dialog.id)
+    return None
 
 
 def _is_skipped(entity: object) -> bool:

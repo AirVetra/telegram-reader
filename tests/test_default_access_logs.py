@@ -6,6 +6,7 @@ read of a closed chat are run with every log level captured. Synthetic chats onl
 
 import logging
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,10 @@ from test_default_access_matrix import (
 
 
 def logged(caplog: pytest.LogCaptureFixture) -> str:
-    return "\n".join(f"{r.name} {r.getMessage()} {r.exc_text or ''}" for r in caplog.records)
+    text = "\n".join(f"{r.name} {r.getMessage()} {r.exc_text or ''}" for r in caplog.records)
+    # spec 054: another package's record holds only its place in the code, and a line number
+    # there can be the digits of a chat number by chance.
+    return re.sub(r"\(logged at [^)]*\)", "", text)
 
 
 def assert_clean(text: str, files: list[str]) -> None:

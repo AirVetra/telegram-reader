@@ -127,6 +127,7 @@ REFUSED: frozenset[type[BaseException]] = frozenset(
         errors.NoTopics,
         errors.NoSuchTopic,
         errors.NoTopicName,
+        errors.NoTopicNameInFirst,
         errors.TopicNameNotUnique,
         errors.TopicExcluded,
         errors.NotMember,

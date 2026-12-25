@@ -312,7 +312,8 @@ async def test_an_unexpected_error_is_logged_to_stderr_not_stdout(
         await make(fake).call_tool("find_chats", {"text": "test"})
     assert capsys.readouterr().out == ""
     assert "Unexpected error in find_chats" in caplog.text
-    assert "synthetic failure" in caplog.text
+    assert "RuntimeError" in caplog.text  # by class and place, never its text (spec 054)
+    assert "synthetic failure" not in caplog.text
 
 
 # --- no print() on the serve path ------------------------------------------------------------
@@ -593,7 +594,7 @@ async def test_status_lists_found_with_line_counts(
     assert lines[1] == "Exclusion list: found (3 lines)"
     assert lines[2] == "Opened list: found (0 lines)"
     assert lines[3] == "Lists folder set: no"
-    assert lines[4] == "Server version: 1.9.0"
+    assert lines[4] == "Server version: 1.9.1"
 
 
 async def test_status_missing_lists(

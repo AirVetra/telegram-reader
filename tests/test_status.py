@@ -262,6 +262,8 @@ def test_excluded_line_counts_by_number_and_by_folder(
         # changed on purpose by spec 030: the Premium line follows the sessions line
         "Telegram Premium: no",
         "Excluded chats: 2 (by number: 1, by folder: 1)",
+        # spec 054: -999 is a basic group number that the chat list does not hold
+        errors.lost_excluded_groups(1),
         # changed on purpose by spec 015: the new line "Access mode: open" comes last
         "Access mode: open",
         # changed on purpose by spec 020: "Call log: ok" is the last line

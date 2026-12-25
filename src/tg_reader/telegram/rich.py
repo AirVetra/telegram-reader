@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from tg_reader.errors import A_BUTTON, AN_ARTICLE
-from tg_reader.links import chat_target, is_visible
+from tg_reader.links import chat_targets, is_visible
 from tg_reader.names import display_name
 from tg_reader.readable import file_label
 from tg_reader.telegram.models import ChatInfo, ChatKind, Link, RichLine, RichRef
@@ -195,7 +195,7 @@ class _Renderer:
     def guard_address(
         self, address: str | None, replacement: str, lines: list[RichLine], first: int
     ) -> list[RichLine]:
-        if address and chat_target(address) is not None:
+        if address and chat_targets(address):
             return self.guard(RichRef(replacement, address=address), lines, first)
         return lines
 

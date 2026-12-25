@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 from rich_world import (
-    BOOKS,
     CHAT,
     NOW,
     body,
@@ -118,7 +117,7 @@ async def test_ac_22_files_inside_a_rich_post_are_said(tmp_path: Path) -> None:
 
 async def test_ac_23_people_counts_counts_a_rich_post(tmp_path: Path) -> None:
     fake = scene()
-    fake.activity[CHAT] = [_activity_item(raw(2, rich(p("Hello"))), BOOKS)]
+    fake.activity[CHAT] = [_activity_item(raw(2, rich(p("Hello"))))]
     text = await call(serve(fake, tmp_path), "people_counts", chat=CHAT)
     assert "1 message counted" in text
 

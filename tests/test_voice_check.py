@@ -314,3 +314,39 @@ def test_what_is_not_sound_is_refused() -> None:
 def test_odd_bytes_among_the_tags_do_not_refuse_a_file() -> None:
     extra = box(b"udta", u32(5) + b"odd bytes here")
     assert voice_check.prepare(movie(*tables(10), extra=extra))[1] == "mp4"
+
+
+# --- spec 051: zeros in front of an MP3 ----------------------------------------------------------
+
+FRAME = b"\xff\xfb" + bytes(40)
+
+
+@pytest.mark.parametrize("zeros", [1, 2000, voice_check.MAX_LEADING_ZEROS])
+def test_zeros_before_the_first_mp3_frame_are_cut_off(zeros: int) -> None:
+    assert voice_check.prepare(bytes(zeros) + FRAME) == (FRAME, "mp3")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        bytes(voice_check.MAX_LEADING_ZEROS + 1) + FRAME,
+        bytes(20 * 1024 * 1024),
+        bytes(100),
+        bytes(100) + b"\xff",
+        bytes(100) + b"junk" + FRAME,
+        bytes(100) + ADTS,
+        bytes(100) + FLAC,
+        bytes(100) + b"OggS" + bytes(40),
+        bytes(100) + b"RIFF\x00\x00\x00\x00WAVE",
+        bytes(100) + id3(title_frame()) + FRAME,
+    ],
+    ids=["too-many", "only-zeros-large", "only-zeros", "half-a-frame", "junk", "aac", "flac"]
+    + ["ogg", "wav", "tag"],
+)
+def test_nothing_else_is_accepted_after_zeros(data: bytes) -> None:
+    refused(data)
+
+
+def test_a_stream_after_zeros_is_still_cleared_of_tags() -> None:
+    data = bytes(100) + FRAME + id3(title_frame()) + FRAME
+    assert voice_check.prepare(data) == (FRAME + FRAME, "mp3")

@@ -11,12 +11,13 @@ import copy
 import os
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from tg_reader import errors
-from tg_reader.telegram.models import ChatInfo, ChatKind, MessageInfo
+from tg_reader.telegram.models import ChatInfo, ChatKind, MessageInfo, in_excluded_topic
 
 FILE_NAME = "excluded-chats.txt"
 OPENED_FILE_NAME = "opened-chats.txt"
@@ -291,6 +292,8 @@ class FolderRule:
 
 
 _TOKEN = object()
+# Marked numbers above this one and below 0 are basic groups.
+_BASIC_GROUPS_FROM = -1_000_000_000_000
 
 
 @dataclass(frozen=True)
@@ -310,7 +313,7 @@ class Readable:
 
         Does not look at `chat.forum`: a stale forum flag must not open a topic.
         """
-        return (message.topic_id or 1) not in self.skip_topics
+        return not in_excluded_topic(message.topic_id, self.skip_topics)
 
 
 @dataclass(frozen=True)
@@ -335,6 +338,7 @@ class Access:
 
     _gate: "Gate | None" = None
     _topics: TopicState = TopicState()
+    _upgraded: Mapping[int, int] = MappingProxyType({})  # old group number -> new number
 
     def __init__(self, exclusions: ExclusionList, folders: Iterable[FolderRule] = ()) -> None:
         self._exclusions = exclusions
@@ -346,6 +350,28 @@ class Access:
         gated = copy.copy(self)
         gated._gate = gate
         return gated
+
+    def with_upgrades(self, upgraded: Mapping[int, int]) -> "Access":
+        """A copy that knows the basic groups Telegram made supergroups of (spec 054), old
+        chat number -> new one. What excludes the old group excludes the new one. It opens
+        nothing: the opened list and the record are read by the new number only."""
+        copied = copy.copy(self)
+        copied._upgraded = {**self._upgraded, **upgraded}
+        return copied
+
+    def _numbers_of(self, chat_id: int) -> tuple[int, ...]:
+        """The chat's number and the number it had before an upgrade."""
+        return (chat_id, *(old for old, new in self._upgraded.items() if new == chat_id))
+
+    def lost_groups(self, chats: Iterable[ChatInfo]) -> int:
+        """How many basic group numbers on the list are neither in the chat list nor known
+        as upgraded. Such a group may live on under a number that nothing closes."""
+        known = {chat.chat_id for chat in chats} | set(self._upgraded)
+        return sum(
+            1
+            for number in self._exclusions.notes
+            if _BASIC_GROUPS_FROM < number < 0 and number not in known
+        )
 
     def with_topics(self, state: TopicState) -> "Access":
         """A copy that knows the topic check of this call; its problem joins `problem`."""
@@ -387,10 +413,14 @@ class Access:
         return [r for r in self._rules if _nfc(r.title) in self._exclusions.folders]
 
     def _by_number(self, chat: ChatInfo) -> bool:
-        return chat.chat_id in self._exclusions.notes
+        return any(n in self._exclusions.notes for n in self._numbers_of(chat.chat_id))
 
     def _by_folder(self, chat: ChatInfo) -> bool:
-        return any(rule.matches(chat) for rule in self._listed_rules())
+        numbers = self._numbers_of(chat.chat_id)
+        return any(
+            rule.matches(chat) or not rule.included_ids.isdisjoint(numbers)
+            for rule in self._listed_rules()
+        )
 
     def is_excluded(self, chat: ChatInfo) -> bool:
         """True when the chat is closed. With a broken list every chat is closed."""
@@ -454,8 +484,7 @@ class Access:
     def counts(self, chats: Iterable[ChatInfo]) -> tuple[int, int, int]:
         """`(n, a, b)`: a = listed numbers matching a chat, b = chats closed by a folder only."""
         all_chats = list(chats)
-        ids = {chat.chat_id for chat in all_chats}
-        a = sum(1 for number in self._exclusions.notes if number in ids)
+        a = len({chat.chat_id for chat in all_chats if self._by_number(chat)})
         b = sum(1 for chat in all_chats if not self._by_number(chat) and self._by_folder(chat))
         return a + b, a, b
 

@@ -28,6 +28,7 @@ from tg_reader import (
     errors,
     formatting,
     reactions,
+    safe_log,
     secrets_store,
     service,
     voice,
@@ -146,6 +147,7 @@ def build_server(
     voice_engine: voice.Engine | None = None,
     downloader: voice_model.Downloader | None = None,
 ) -> MCPServer:
+    safe_log.install()  # spec 054: the SDK and Telethon log error texts too
     server = _LoggedServer(SERVER_NAME)
     server._now = now or datetime.datetime.now
     lock = asyncio.Lock()  # one Telegram client at a time

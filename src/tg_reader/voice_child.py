@@ -69,6 +69,10 @@ MAX_ZERO_TAIL = 64 * 1024  # bytes of zeros at the end of a stream that may be n
 # Seconds by which the clock of a file may run ahead of the sound before a part is called
 # missing. FFmpeg drops some damaged parts itself; only the times of the frames after show it.
 MAX_CLOCK_JUMP = 0.1
+SHORT_PACKET = 0.001  # seconds by which the sound of a packet may be shorter than it states
+# Seconds of sound the packets before the first full one may miss together: the priming of an
+# encoder. Apple's states 2,112 samples, which is three short packets.
+MAX_PRIMING = 0.1
 BAD_END = "speech engine ended without an answer"
 
 _log = logging.getLogger(__name__)
@@ -140,7 +144,9 @@ class SherpaParts:
         chunks: list[Any] = []
         try:
             with self._open(av, data, demuxer) as container:
-                self._decode_stream(av, container, container.streams.audio[index], chunks, cap)
+                stream = container.streams.audio[index]
+                table = _plain_mp4(data, demuxer)
+                self._decode_stream(av, container, stream, chunks, cap, table)
         except av.error.MemoryError as exc:  # FFmpeg's word for "too many streams" too
             raise voice.Unreadable from exc
         except (MemoryError, voice.Unreadable):
@@ -154,16 +160,27 @@ class SherpaParts:
         return np.concatenate(chunks)[: cap + 1].astype(np.float32) / 32768
 
     def _decode_stream(
-        self, av: Any, container: Any, stream: Any, chunks: list[Any], cap: int
+        self, av: Any, container: Any, stream: Any, chunks: list[Any], cap: int, table: bool
     ) -> None:
         """Add the samples of the audio stream to `chunks`, up to just over `cap`. A
-        packet that cannot be decoded is skipped."""
+        packet that cannot be decoded is skipped. `table`: one table of the file states the
+        time and length of every packet, so it can show a pause of the recorder (spec 051)."""
         resampler: Any = None
         shape: tuple[object, ...] = ()
         count = bad = shapes = 0
         tail = False  # a packet that is no sound was skipped; more sound makes it a gap
         zeros = 0  # of those packets
         clock: float | None = None  # where the last frame ended, in the times of the file
+        # Where the packet of the last frame ends by that table. A jump to just there is a pause
+        # the recorder left out, but only if every packet of the table arrives and gives as much
+        # sound as the table states. The ones before the first full packet (priming) and the last
+        # one (trimmed) may give less.
+        stated: float | None = None
+        paused = False  # a jump was taken for such a pause
+        packets = 0
+        owed: float | None = None  # sound the packet before did not give; `None`: held a pause
+        primed = 0.0  # of that, before the first full packet
+        full = unheard = False  # a full packet was seen; a later one gave less
 
         def take(frames: list[Any]) -> None:
             nonlocal count
@@ -172,6 +189,7 @@ class SherpaParts:
                 count += len(chunks[-1])
 
         for packet in container.demux(stream):
+            packets += packet.size > 0  # the last one is empty and ends the stream
             try:
                 frames = packet.decode()
             except av.error.MemoryError:
@@ -184,6 +202,7 @@ class SherpaParts:
                     self.gaps |= zeros > MAX_ZERO_TAIL
                 else:
                     self.gaps = True
+                unheard = True  # so the table gets no say on a pause
                 bad += 1
                 if bad > MAX_BAD_PACKETS:
                     break
@@ -197,7 +216,12 @@ class SherpaParts:
                 if frame.pts is not None and frame.time_base is not None:
                     start = float(frame.pts * frame.time_base)
                     # Back is no gap: joined files start their clocks again.
-                    self.gaps |= clock is not None and start - clock > MAX_CLOCK_JUMP
+                    if clock is not None and start - clock > MAX_CLOCK_JUMP:
+                        if _meets(start, stated):
+                            paused = True
+                            owed = None  # the packet before holds the pause
+                        else:
+                            self.gaps = True
                     clock = start + length
                 elif clock is not None:
                     clock += length
@@ -214,7 +238,20 @@ class SherpaParts:
                 frame.pts = None  # joined files start their clocks again
                 take(resampler.resample(frame))
                 if count > cap:
+                    self.gaps |= paused  # the packets after this one were not looked at
                     return
+            if table and packet.size:
+                if owed is not None and owed > SHORT_PACKET:
+                    primed += owed
+                    unheard |= full or primed > MAX_PRIMING
+                elif owed is not None:
+                    unheard |= owed < -SHORT_PACKET  # more than stated: the table is wrong
+                    full = True
+                owed = _missing(packet, frames)
+                if frames:
+                    stated = _end_of(packet)
+        # A table that was cut or damaged names packets that never arrive.
+        self.gaps |= paused and (unheard or packets != stream.frames)
         if resampler is not None:
             take(resampler.resample(None))
 
@@ -311,6 +348,34 @@ def _stated(stream: Any) -> voice.Track:
         None if language in (None, "und") else language[:MAX_TAG_TEXT],
         title[:MAX_TAG_TEXT] if title else None,
     )
+
+
+def _plain_mp4(data: bytes, demuxer: str) -> bool:
+    """An MP4 that is not in fragments. FFmpeg fills in packet lengths of fragments from what
+    follows, so a lost part would look like a pause. A file that only holds these letters by
+    chance is taken for one in fragments, which costs a line too many."""
+    return demuxer == "mp4" and b"moof" not in data and b"mvex" not in data
+
+
+def _end_of(packet: Any) -> float | None:
+    """Where the packet ends by its stated time and length, in seconds."""
+    if packet.pts is None or not packet.duration or packet.time_base is None:
+        return None
+    return float((packet.pts + packet.duration) * packet.time_base)
+
+
+def _missing(packet: Any, frames: list[Any]) -> float:
+    """Seconds of sound the packet states and did not give; without a stated length, endless."""
+    if not packet.duration or packet.time_base is None:
+        return float("inf")
+    heard = sum(frame.samples / frame.sample_rate for frame in frames)
+    return float(float(packet.duration * packet.time_base) - heard)
+
+
+def _meets(start: float, stated: float | None) -> bool:
+    """Does the stated end of the packet before meet the sound that starts at `start`? A length
+    that reaches far past it is as wrong as one that stops short."""
+    return stated is not None and abs(start - stated) <= MAX_CLOCK_JUMP
 
 
 def _is_no_sound(packet: bytes) -> bool:

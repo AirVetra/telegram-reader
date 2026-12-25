@@ -1,7 +1,10 @@
+import logging
 import os
 import sys
+import threading
 import time
 import urllib.request
+import warnings
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -70,6 +73,19 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def _no_network(*_args: object, **_kwargs: object) -> None:
     raise AssertionError("a test asked the network")
+
+
+@pytest.fixture(autouse=True)
+def no_leftover_log_guard() -> Iterator[None]:
+    """`safe_log.install` (spec 054) changes the whole process: undone after each test."""
+    before = (logging.getLogRecordFactory(), sys.excepthook, threading.excepthook)
+    hooks = (sys.unraisablehook, warnings.showwarning)
+    raise_exceptions = logging.raiseExceptions
+    yield
+    logging.raiseExceptions = raise_exceptions
+    logging.setLogRecordFactory(before[0])
+    sys.excepthook, threading.excepthook = before[1], before[2]
+    sys.unraisablehook, warnings.showwarning = hooks
 
 
 @pytest.fixture(autouse=True)

@@ -274,6 +274,7 @@ class MentionsResult:
     defaulted: bool
     defaults: NotifyDefaults
     now: datetime.datetime
+    capped: int = 0  # checked groups with more mention results than the page cap (spec 054)
 
 
 def validate_mentions(
@@ -372,17 +373,23 @@ async def unanswered_mentions(
 
         me = ctx.me
         pending: list[tuple[ChatInfo, MessageInfo]] = []
+        capped = 0
         for rank, group in enumerate(taken):
             if rank > 0 and over():
                 not_checked += 1
                 continue
             try:
-                hits = await _collect_group_mentions(ctx, waiter, group, query.start, me)
+                hits, cut = await _collect_group_mentions(ctx, waiter, group, query.start, me)
                 if hits:
                     open_ones, complete = await _unanswered_in(ctx, waiter, group, hits)
                     if not complete:
                         not_checked += 1
+                        cut = False  # the group is named once, as not checked
+                    # Without topics, an answered mention means every older one is answered too.
+                    if not group.forum and len(open_ones) < len(hits):
+                        cut = False
                     pending.extend((group, m) for m in open_ones)
+                capped += cut
             except TgError as exc:
                 if type(exc) is not TgError:
                     raise
@@ -408,6 +415,7 @@ async def unanswered_mentions(
         query.defaulted,
         defaults,
         now,
+        capped,
     )
 
 
@@ -417,16 +425,19 @@ async def _collect_group_mentions(
     chat: ChatInfo,
     start: datetime.datetime,
     me: Me,
-) -> list[MessageInfo]:
+) -> tuple[list[MessageInfo], bool]:
     """The mention hits of one group, newest first, at most `MAX_MENTION_PAGES_PER_GROUP`
     pages of `MENTION_PAGE`. A hit is dropped when it is older than `start` (and paging
     stops there), when it is the owner's own message or a service message, or when it is in
-    an excluded topic (defence in depth: the reader already applies `chat.allows`)."""
+    an excluded topic (defence in depth: the reader already applies `chat.allows`).
+    The flag is true when the page cap ended the paging and Telegram counts more matches than
+    the pages hold."""
     readable = ctx.access.check(chat)
     found: list[MessageInfo] = []
     seen: set[int] = set()
     offset = 0
-    for _ in range(MAX_MENTION_PAGES_PER_GROUP):
+    total: int | None = None  # of all matches: a later page may count only from its start
+    for number in range(MAX_MENTION_PAGES_PER_GROUP):
         page = await waiter.call(
             functools.partial(
                 ctx.client.mentions_page,
@@ -438,6 +449,8 @@ async def _collect_group_mentions(
                 owner_username=me.username,
             )
         )
+        if number == 0:
+            total = page.total
         older = False
         for message in page.messages:
             if message.id in seen:
@@ -455,7 +468,10 @@ async def _collect_group_mentions(
         if older or page.next_offset_id is None:
             break
         offset = page.next_offset_id
-    return found
+    else:
+        looked_at = MENTION_PAGE * MAX_MENTION_PAGES_PER_GROUP
+        return found, total is None or total > looked_at
+    return found, False
 
 
 async def _unanswered_in(
@@ -572,9 +588,12 @@ def unanswered_mentions_answer(result: MentionsResult) -> Answer:
     """Header, one line per mention, "<n> more mentions." and "Not checked: <n> groups." last;
     with no line a no-match text without a header (functional 2.3). `shown` counts mention
     lines."""
+    notes = [errors.capped_mention_groups(result.capped)] if result.capped else []
+    if result.not_checked:
+        notes.append(errors.not_checked_groups(result.not_checked))  # always the last line
     if not result.lines:
-        if result.not_checked:
-            text = f"{errors.NO_MENTIONS_CHECKED}\n{errors.not_checked_groups(result.not_checked)}"
+        if notes:
+            text = "\n".join([errors.NO_MENTIONS_CHECKED, *notes])
         elif result.limited:
             text = errors.NO_MENTIONS_WITH_LIMITS
         else:
@@ -584,6 +603,7 @@ def unanswered_mentions_answer(result: MentionsResult) -> Answer:
     reserve = (
         len(errors.more_mentions(result.more + len(lines)))
         + len(errors.not_checked_groups(result.not_checked or 1))
+        + len(errors.capped_mention_groups(result.capped or 1))
         + _CLOSING_MARGIN
     )
     parts = [header()]
@@ -592,6 +612,4 @@ def unanswered_mentions_answer(result: MentionsResult) -> Answer:
     left = result.more + len(lines) - shown
     if left:
         parts.append(errors.more_mentions(left))
-    if result.not_checked:
-        parts.append(errors.not_checked_groups(result.not_checked))
-    return Answer("\n".join(parts), shown)
+    return Answer("\n".join([*parts, *notes]), shown)
