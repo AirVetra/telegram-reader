@@ -474,6 +474,7 @@ class Content(StrEnum):
     LINKS = "links"
     FILES = "files"
     PHOTOS = "photos"
+    VOICE = "voice"  # spec 057: voice messages and round videos, for `search_in_voice` only
 
 
 @dataclass(frozen=True, slots=True)

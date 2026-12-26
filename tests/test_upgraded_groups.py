@@ -281,6 +281,7 @@ CALLS: dict[str, dict[str, Any]] = {
     "search_chat": {"chat": NEW_NUMBER, "words": "private"},
     "search_all_chats": {"words": "private"},
     "search_in_files": {"chat": NEW_NUMBER, "words": "private"},
+    "search_in_voice": {"chat": NEW_NUMBER, "words": "private"},
     "search_public_posts": {"hashtag": "#garden"},
     "unread_chats": {},
     "unanswered_chats": {},

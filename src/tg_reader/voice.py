@@ -4,7 +4,7 @@ A leaf module: no Telegram client, no third-party package and no input or output
 process and the service both use it, and every rule can be tested without the speech engine.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Protocol
 
@@ -156,6 +156,9 @@ class Heard:
     cut: bool = False  # sound past `DECODE_SECONDS` was not decoded
     gaps: bool = False  # a damaged part of the sound was not decoded
     tracks: int = 1  # the sound tracks of the file, if they were looked for (spec 049)
+    # Spec 057: the parts of `text` with the second each one ends at. A part starts where the
+    # one before it ends.
+    pieces: tuple[tuple[float, str], ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)

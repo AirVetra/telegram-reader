@@ -262,8 +262,9 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
 async def test_every_other_tool_sends_no_download(fake: FakeTelegram, tmp_path: Path) -> None:
     server = serve(fake, lists(tmp_path))
     names = {tool.name for tool in await server.list_tools()}
-    # spec 052 and spec 050 (changed on purpose): these two download files too.
-    assert names - {"attachment_text", "search_in_files", "view_picture"} == set(OTHER_TOOL_ARGS)
+    # specs 050, 052 and 057 (changed on purpose): these three download files too.
+    downloading = {"attachment_text", "search_in_files", "search_in_voice", "view_picture"}
+    assert names - downloading == set(OTHER_TOOL_ARGS)
     for name, args in OTHER_TOOL_ARGS.items():
         await call(server, name, **args)
     assert downloads(fake) == []

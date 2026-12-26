@@ -586,6 +586,7 @@ class ChildSession:
         header = f"{len(audio)}" if track is None else f"{len(audio)} {track}"
         feeder = asyncio.create_task(_send(proc.stdin, f"{header}\n".encode(), audio))
         pieces: list[str] = []
+        ends: list[float] = []  # of each kept piece (spec 057)
         count = kept = 0
         tracks = 1
         done = total = 0.0
@@ -593,7 +594,8 @@ class ChildSession:
         watch = _Watch(proc)
 
         def heard(done: float, complete: bool) -> voice.Heard:
-            return voice.Heard("\n".join(pieces), done, total, complete, cut, gaps, tracks)
+            timed = tuple(zip(ends, pieces, strict=True))
+            return voice.Heard("\n".join(pieces), done, total, complete, cut, gaps, tracks, timed)
 
         try:
             async with asyncio.timeout(remaining):
@@ -608,6 +610,7 @@ class ChildSession:
                             raise ValueError
                         if kept < MAX_KEPT_TEXT:
                             pieces.append(text[: MAX_KEPT_TEXT - kept])
+                            ends.append(done)
                             kept += len(pieces[-1]) + 1
                     elif "total" in answer:
                         total = _seconds(answer["total"])

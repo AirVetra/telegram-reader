@@ -93,7 +93,8 @@ def signed_in() -> None:
 # Changed on purpose by specs 050 and 052: twenty-nine tools, `view_picture` and
 # `search_in_files` added. Old name:
 # `test_tools_are_exactly_the_twenty_seven_and_read_only_but_the_download`.
-async def test_tools_are_exactly_the_twenty_nine_and_read_only_but_the_download() -> None:
+# Changed on purpose by spec 057: thirty tools, `search_in_voice` added.
+async def test_tools_are_exactly_the_thirty_and_read_only_but_the_download() -> None:
     server = make(FakeTelegram())
     tools = await server.list_tools()
     assert {t.name for t in tools} == {
@@ -104,6 +105,7 @@ async def test_tools_are_exactly_the_twenty_nine_and_read_only_but_the_download(
         "search_chat",
         "search_all_chats",
         "search_in_files",  # changed on purpose by spec 052
+        "search_in_voice",  # changed on purpose by spec 057
         "search_public_posts",
         "unread_chats",
         "unanswered_chats",
@@ -599,7 +601,7 @@ async def test_status_lists_found_with_line_counts(
     assert lines[1] == "Exclusion list: found (3 lines)"
     assert lines[2] == "Opened list: found (0 lines)"
     assert lines[3] == "Lists folder set: no"
-    assert lines[4] == "Server version: 1.10.2"
+    assert lines[4] == "Server version: 1.11.0"
 
 
 async def test_status_missing_lists(

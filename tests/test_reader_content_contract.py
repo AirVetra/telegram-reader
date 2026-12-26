@@ -30,6 +30,7 @@ FILTERS = {
     Content.LINKS: types.InputMessagesFilterUrl,
     Content.FILES: types.InputMessagesFilterDocument,
     Content.PHOTOS: types.InputMessagesFilterPhotos,
+    Content.VOICE: types.InputMessagesFilterRoundVoice,  # spec 057
 }
 
 
@@ -168,6 +169,7 @@ def test_the_filter_helper_builds_only_the_approved_filters() -> None:
         "InputMessagesFilterUrl",
         "InputMessagesFilterDocument",
         "InputMessagesFilterPhotos",
+        "InputMessagesFilterRoundVoice",  # spec 057
     }
 
 
@@ -195,3 +197,40 @@ async def test_a_refused_all_chats_search(refusal: Any) -> None:
     with pytest.raises(Exception) as caught:
         await _global(Stub([], refuse=refusal), None)
     assert not isinstance(caught.value, ContentRefused)
+
+
+def _voice_note(number: int) -> types.Message:
+    document = types.Document(
+        id=number,
+        access_hash=1,
+        file_reference=b"r",
+        date=T0,
+        mime_type="audio/ogg",
+        size=4321,
+        dc_id=1,
+        attributes=[types.DocumentAttributeAudio(duration=42, voice=True)],
+    )
+    return types.Message(
+        id=number,
+        peer_id=types.PeerChannel(37),
+        from_id=types.PeerUser(5),
+        date=T0,
+        message="",
+        media=types.MessageMediaDocument(document=document),
+    )
+
+
+async def test_a_voice_page_gives_the_facts_and_remembers_the_messages() -> None:
+    """Spec 057: no history request per message, and `fetch_file` can follow."""
+    client = Stub([_voice_note(9)])
+    reader = _reader(client)
+    readable = Access(parse("")).check(GROUP)
+    page = await reader.content_page(
+        readable, content=Content.VOICE, words=None, sender=None,
+        offset_id=0, min_date=None, max_date=None,
+    )  # fmt: skip
+    [facts] = page.facts
+    assert (facts.message.id, facts.speech, facts.duration, facts.speech_size) == (
+        9, "voice", 42, 4321,
+    )  # fmt: skip
+    assert reader._loaded(readable, 9).id == 9
