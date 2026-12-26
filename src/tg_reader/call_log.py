@@ -146,6 +146,7 @@ REFUSED: frozenset[type[BaseException]] = frozenset(
 ERROR: frozenset[type[BaseException]] = frozenset(
     {
         errors.TgError,
+        errors.AnotherCallRunning,  # spec 063
         errors.NotSignedIn,
         errors.SignInInvalid,
         errors.SignInNotRecognised,

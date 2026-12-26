@@ -11,8 +11,9 @@ import contextlib
 import enum
 from collections.abc import Callable
 
-from tg_reader import errors, platforms, secrets_store
+from tg_reader import connection_lock, errors, platforms, secrets_store
 from tg_reader.errors import (
+    AnotherCallRunning,
     KeychainSaveFailed,
     Offline,
     SessionEnded,
@@ -139,8 +140,8 @@ def _remove_locally(remove_keys: bool, session: str, done: Result) -> Result | T
     return Result.DAMAGED_NEWER_KEPT if newer else done
 
 
-def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) -> Result | TgError:
-    creds = secrets_store.load()
+def _without_network(creds: Credentials | None, remove_keys: bool) -> Result | TgError | None:
+    """The outcome when there is no session to end on Telegram, else `None`."""
     if creds is None:
         return Result.NOT_SIGNED_IN
     if creds.session is None:  # keys only: no network
@@ -151,10 +152,43 @@ def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) 
         except secrets_store.STORE_ERRORS as exc:
             return exc
         return Result.KEYS_REMOVED
+    return None
+
+
+def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) -> Result | TgError:
+    creds = secrets_store.load()
+    done = _without_network(creds, remove_keys)
+    if done is not None:
+        return done
+    assert creds is not None  # noqa: S101 - `_without_network` answers for no sign-in
+    try:
+        return asyncio.run(_sign_out(creds, remove_keys, client_factory, sleep))
+    except AnotherCallRunning as exc:
+        return exc
+
+
+async def _sign_out(
+    creds: Credentials, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep
+) -> Result | TgError:
+    """End the session and change the store, both under the connection lock (spec 063)."""
+    async with connection_lock.held() as waited:
+        if waited:  # another process may have signed out meanwhile
+            done = _without_network(secrets_store.load(), remove_keys)
+            if done is not None:
+                return done
+        # Always the sign-in loaded at the start: a newer one, stored meanwhile, is never signed
+        # out on Telegram. Without `--all` it also stays stored (`NEWER_KEPT`).
+        return await _end_and_remove(creds, remove_keys, client_factory, sleep)
+
+
+async def _end_and_remove(
+    creds: Credentials, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep
+) -> Result | TgError:
+    assert creds.session is not None  # noqa: S101 - `_without_network` answers for keys only
     try:
         # Ctrl-C is not described by the spec for this command: KeyboardInterrupt
         # propagates and cli.main exits 130 without a traceback; nothing is removed.
-        ended = asyncio.run(_end_session(creds, client_factory, FloodWaiter(sleep)))
+        ended = await _end_session(creds, client_factory, FloodWaiter(sleep))
     except Offline:
         return Result.OFFLINE
     except StoredSessionDamaged:

@@ -10,9 +10,11 @@ import asyncio
 import contextlib
 import functools
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
-from tg_reader import access, errors, secrets_store, service
+from tg_reader import access, connection_lock, errors, secrets_store, service
 from tg_reader.access import ExclusionList, OpenedList
 from tg_reader.commands.stored_keys import remove_rejected_stored_keys
 from tg_reader.errors import (
@@ -109,47 +111,90 @@ def footer(shown: int, excluded: int = 0, waiting: int = 0) -> str:
     return text
 
 
+@dataclass(frozen=True)
+class _Inputs:
+    """What the list reads before it connects."""
+
+    creds: Credentials
+    exclusions: ExclusionList
+    opened: OpenedList
+    record: Path | None
+
+
+def _inputs(exclusion_path: Path | None, *, owner: bool) -> _Inputs | None:
+    """Read the sign-in and the lists, or `None` if the command refuses (text printed)."""
+    try:
+        creds = secrets_store.load()
+    except secrets_store.STORE_ERRORS as exc:
+        print(message_for(exc))
+        return None
+    if creds is None or creds.session is None:  # keys only = not signed in; no client, no network
+        print(errors.NOT_SIGNED_IN)
+        return None
+    exclusions = service.load_exclusions(exclusion_path)
+    missing = access.missing_text(exclusion_path)
+    if missing is not None:  # a list file is missing: refuse in both modes, before any network
+        print(missing)
+        return None
+    list_path = exclusion_path if exclusion_path is not None else access.default_path()
+    opened = access.load_opened(access.opened_path(list_path))
+    if not owner and exclusions.problem is not None:  # step 2 comes before any network call
+        print(exclusions.problem.message)
+        return None
+    return _Inputs(creds, exclusions, opened, access.record_path(list_path))
+
+
 async def _list(
-    creds: Credentials,
+    inputs: _Inputs,
+    reread: Callable[[], _Inputs | None],
     factory: ClientFactory,
     waiter: FloodWaiter,
-    exclusions: ExclusionList,
-    opened: OpenedList,
-    record: Path | None,
     *,
     owner: bool,
     topics: TopicLists,
-) -> Context | None:
-    """The context, or `None` if the stored sign-in is no longer valid (text printed).
+) -> tuple[Context, _Inputs] | None:
+    """The context and the inputs it was made with, or `None` if the command refuses (text
+    printed). After a wait for the lock the inputs are read again.
     In owner mode `topics` is filled with the topics of every forum group (spec 018)."""
-    client = factory(creds)
-    try:
-        with service.clearing_ended_session(creds.session):
-            ctx = await service.prepare(
-                client,
-                waiter,
-                exclusions,
-                tolerate_folders_failure=owner,
-                opened=opened,
-                record=record,
-            )
-            if owner:
-                for chat in ctx.chats:
-                    if chat.forum:
-                        topics[chat.chat_id] = await _group_topics(client, waiter, chat.chat_id)
-            return ctx
-    except SignInInvalid:
-        print(errors.SIGN_IN_INVALID)
-        return None
-    except KeychainSaveFailed as exc:
-        if type(exc) is not KeychainSaveFailed:  # Windows: lost keys, a copy left, unchecked
-            print(message_for(exc))
-        else:
-            print(errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT)
-        return None
-    finally:
-        with contextlib.suppress(TgError):  # must not hide the real outcome
-            await client.disconnect()
+    async with connection_lock.held() as waited:  # spec 063: connect to disconnect
+        if waited:  # a chat may have been excluded meanwhile
+            again = reread()
+            if again is None:
+                return None
+            inputs = again
+        creds, exclusions = inputs.creds, inputs.exclusions
+        opened, record = inputs.opened, inputs.record
+        client = factory(creds)
+        try:
+            with service.clearing_ended_session(creds.session):
+                ctx = await service.prepare(
+                    client,
+                    waiter,
+                    exclusions,
+                    tolerate_folders_failure=owner,
+                    opened=opened,
+                    record=record,
+                )
+                if owner:
+                    for chat in ctx.chats:
+                        if chat.forum:
+                            topics[chat.chat_id] = await _group_topics(client, waiter, chat.chat_id)
+                return ctx, inputs
+        except ApiKeysRejected as exc:
+            exc.keys = creds.without_session()  # the keys that were used
+            raise
+        except SignInInvalid:
+            print(errors.SIGN_IN_INVALID)
+            return None
+        except KeychainSaveFailed as exc:
+            if type(exc) is not KeychainSaveFailed:  # Windows: lost keys, a copy left, unchecked
+                print(message_for(exc))
+            else:
+                print(errors.KEYCHAIN_FAILED_AFTER_SIGN_OUT)
+            return None
+        finally:
+            with contextlib.suppress(TgError):  # must not hide the real outcome
+                await client.disconnect()
 
 
 def run(
@@ -159,49 +204,28 @@ def run(
     exclusion_path: Path | None = None,
     owner_mode: Callable[[], bool] | None = None,
 ) -> int:
-    try:
-        creds = secrets_store.load()
-    except secrets_store.STORE_ERRORS as exc:
-        print(message_for(exc))
-        return EXIT_FAILED
-    if creds is None or creds.session is None:  # keys only = not signed in; no client, no network
-        print(errors.NOT_SIGNED_IN)
-        return EXIT_FAILED
     owner = (owner_mode or Terminal().is_owner_mode)()
-    exclusions = service.load_exclusions(exclusion_path)
-    missing = access.missing_text(exclusion_path)
-    if missing is not None:  # a list file is missing: refuse in both modes, before any network
-        print(missing)
-        return EXIT_FAILED
-    list_path = exclusion_path if exclusion_path is not None else access.default_path()
-    opened = access.load_opened(access.opened_path(list_path))
-    if not owner and exclusions.problem is not None:  # step 2 comes before any network call
-        print(exclusions.problem.message)
+    read = partial(_inputs, exclusion_path, owner=owner)
+    inputs = read()
+    if inputs is None:
         return EXIT_FAILED
     topics: TopicLists = {}
     try:
         # Ctrl-C is not described by the spec for this command: KeyboardInterrupt
         # propagates and cli.main exits 130 without a traceback (also during a wait).
-        ctx = asyncio.run(
-            _list(
-                creds,
-                client_factory,
-                FloodWaiter(sleep),
-                exclusions,
-                opened,
-                access.record_path(list_path),
-                owner=owner,
-                topics=topics,
-            )
+        listed = asyncio.run(
+            _list(inputs, read, client_factory, FloodWaiter(sleep), owner=owner, topics=topics)
         )
-    except ApiKeysRejected:
-        remove_rejected_stored_keys(creds)
+    except ApiKeysRejected as exc:
+        remove_rejected_stored_keys(exc.keys or inputs.creds)
         return EXIT_FAILED
     except TgError as exc:  # texts come from the table; a long wait ends here
         print(message_for(exc))
         return EXIT_FAILED
-    if ctx is None:
+    if listed is None:
         return EXIT_FAILED
+    ctx, used = listed
+    exclusions = used.exclusions
     gate = ctx.access.gate
     gate_problem = None if gate is None or gate.problem is None else gate.problem.message
     problem = service.problem_text(ctx) or gate_problem

@@ -1,6 +1,6 @@
 [project]
 name = "telegram-reader"
-version = "1.13.0"
+version = "1.13.1"
 description = "Unofficial read-only Telegram MCP server for your own account: no send, edit, delete or mark-as-read calls."
 requires-python = ">=3.13"
 readme = "README.md"
@@ -19,6 +19,9 @@ classifiers = [
     "Topic :: Communications :: Chat",
 ]
 dependencies = [
+    # `service.py` shields `disconnect` from the cancel scopes of `mcp` (spec 063).
+    "anyio>=4.9; python_version < '3.14'",
+    "anyio>=4.10; python_version >= '3.14'",
     "av>=19,<20; sys_platform != 'darwin' or platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version)",
     # Only `mcp` needs it (through pyjwt). Version 49 stopped publishing packages for
     # Intel Macs, and building it needs Rust and OpenSSL.

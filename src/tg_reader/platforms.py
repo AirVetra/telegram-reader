@@ -82,6 +82,20 @@ def model_folder() -> Path:
             return Path(data) / "tg-reader" / "models"
 
 
+def lock_folder() -> Path:
+    """The per-user place of the connection lock (spec 063). No variable moves it: two
+    processes of one user must find the same file. On Windows it is outside `AppData`: a Store
+    package, as the Claude desktop app is, writes new files there to a private copy, so the app
+    and a terminal would lock two different files."""
+    match system():
+        case "macos":
+            return Path.home() / "Library" / "Application Support" / "tg-reader"
+        case "windows":
+            return Path.home() / ".tg-reader"
+        case _:
+            return Path.home() / ".local" / "share" / "tg-reader"
+
+
 # --- the console -----------------------------------------------------------------------------
 
 _STANDARD_OUTPUT = -11
@@ -127,14 +141,17 @@ def open_file(path: Path, flags: int, mode: int = 0o777) -> int:
 
 
 def try_lock(fd: int) -> bool:
-    """Take the exclusive lock of an open file without waiting; False if another holds it."""
+    """Take the exclusive lock of an open file without waiting; False if another holds it.
+    Any other `OSError` means that this file cannot be locked."""
     if sys.platform == "win32":
         import msvcrt
 
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK):  # held by another
+                return False
+            raise
     else:
         import fcntl
 
