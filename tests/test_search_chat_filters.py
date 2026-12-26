@@ -75,7 +75,9 @@ def ids(answer: str) -> list[int]:
 def last_moment(answer: str) -> str:
     line = answer.split("\n")[-1]
     assert line.startswith(MORE)
-    return line[len(MORE) : -1]
+    end = len(MORE) + len("2026-11-24 11:13:00")
+    assert line[end] == "."  # after it, with `since_hours`, the fixed start of the period
+    return line[len(MORE) : end]
 
 
 # --- 2.1 a period ---------------------------------------------------------------------------

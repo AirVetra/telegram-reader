@@ -6,6 +6,7 @@ Text files, hand-written PDFs, DOCX files made with `zipfile`, an OLE password f
 # ruff: noqa: S105, S106  (fake passwords for synthetic files)
 
 import codecs
+import functools
 import zipfile
 from io import BytesIO
 
@@ -276,6 +277,7 @@ def ole_other_file() -> bytes:
     return bytes.fromhex("D0CF11E0A1B11AE1") + b"\x00" * 64 + "WordDocument".encode("utf-16-le")
 
 
+@functools.cache
 def bomb_docx() -> bytes:
     """Under 1 MB packed, over `MAX_EXPANDED_BYTES` opened: `word/document.xml` is one text
     run of letters, streamed into the archive in 1 MB pieces."""
@@ -488,6 +490,7 @@ def deck_pptx() -> bytes:
     )
 
 
+@functools.cache
 def bomb_xlsx() -> bytes:
     """Under 1 MB packed; the shared strings and the sheet hold over 100 MB together."""
     return _bomb_office(
@@ -502,6 +505,7 @@ def bomb_xlsx() -> bytes:
     )
 
 
+@functools.cache
 def bomb_pptx() -> bytes:
     """Under 1 MB packed; two slides hold over 100 MB together."""
     head = f'<p:sld xmlns:p="{_P}" xmlns:a="{_A}"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>'

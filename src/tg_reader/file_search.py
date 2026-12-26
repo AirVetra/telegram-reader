@@ -19,6 +19,7 @@ from tg_reader.errors import (
     ApiKeysRejected,
     InvalidInput,
     LongWait,
+    NotAnswering,
     Offline,
     SignInInvalid,
     TgError,
@@ -121,6 +122,7 @@ class FileSearchResult:
     limited: bool = False  # a period, a sender or a topic
     offline: bool = False  # Telegram could not be reached, and that ended the call
     continued: bool = False  # `older_than` was given: earlier calls looked at newer files
+    fixed_since: datetime.datetime | None = None  # the start, when `since_hours` was given
 
 
 def words_of(text: str) -> tuple[str, ...]:
@@ -181,6 +183,7 @@ class _Run:
         self.older_than: int | None = None
         self.wait: str | None = None
         self.offline = False
+        self.passed = False  # a file that Telegram never delivered was passed
 
     def left(self) -> float:
         return self.budget - (
@@ -230,7 +233,8 @@ class _Run:
         self.wait, self.older_than = exc.time_text, older_than
 
     def _stop_offline(self, exc: Offline, older_than: int) -> None:
-        if not self.searched:
+        # After a passed file, the second in a row is answered: the next call gets further.
+        if not self.searched and not (self.passed and isinstance(exc, NotAnswering)):
             raise exc
         self.offline, self.older_than = True, older_than
 
@@ -305,6 +309,11 @@ class _Run:
         except (SignInInvalid, ApiKeysRejected):
             raise
         except Offline as exc:
+            # One file that never comes must not stop every next call at the same place.
+            if first and isinstance(exc, NotAnswering):
+                self.passed = True
+                self._skip(facts, errors.PASSED_IN_SEARCH)
+                return True
             self._stop_offline(exc, number + 1)
             return False
         except LongWait as exc:
@@ -423,6 +432,7 @@ async def search_in_files(
         limited,
         run.offline,
         continued,
+        None if since_hours is None else query.start,
     )
 
 
@@ -463,15 +473,18 @@ def _counted(count: int) -> str:
 
 
 def _closing_lines(result: FileSearchResult, older_than: int | None) -> list[str]:
+    # A passed file first, so that it is named however many others there are.
+    skipped = sorted(result.not_searched, key=lambda n: n.reason != errors.PASSED_IN_SEARCH)
+    passed = any(n.reason == errors.PASSED_IN_SEARCH for n in skipped)
     end = ""
-    if older_than is None:
+    if older_than is None and not passed:
         where = "with these limits" if result.limited else "of this chat"
         end = f" All files {where} were looked at."
     lines = [f"Searched {_counted(result.searched)}.{end}"]
     if result.not_searched:
         named = ", ".join(
             f"message {n.number} {_short(display_name(n.name or '')) or NO_NAME} ({n.reason})"
-            for n in result.not_searched[:MAX_NAMED]
+            for n in skipped[:MAX_NAMED]
         )
         more = len(result.not_searched) - MAX_NAMED
         lines.append(f"Not searched: {named}{f', and {more} more' if more > 0 else ''}.")
@@ -486,9 +499,12 @@ def _closing_lines(result: FileSearchResult, older_than: int | None) -> list[str
     if result.wait is not None:
         lines.append(f"Telegram asks to wait {result.wait}.")
     if older_than is not None:
-        lines.append(
+        line = (
             f"Older files were not searched yet. To go on, ask again with older_than {older_than}."
         )
+        if result.fixed_since is not None:
+            line += f" {errors.use_since(result.fixed_since)}"
+        lines.append(line)
     return lines
 
 

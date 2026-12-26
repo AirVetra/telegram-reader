@@ -1,3 +1,5 @@
+import gc
+import itertools
 import logging
 import os
 import sys
@@ -13,6 +15,7 @@ import keyring.backend
 import keyring.backends.macOS
 import keyring.errors
 import pytest
+import tool_schema_cache
 
 from tg_reader import access, call_log, platforms, secrets_store
 
@@ -69,6 +72,14 @@ def pytest_configure(config: pytest.Config) -> None:
     # No test downloads anything (spec 046). Set for the whole run and never undone, so that a
     # download thread that outlives its test cannot reach the network either.
     urllib.request.OpenerDirector.open = _no_network  # type: ignore[method-assign]
+    tool_schema_cache.install()
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Keep what lives for the whole run out of the later memory cleanups. A full cleanup in the
+    middle of a timing test then stops the process for a much shorter time."""
+    gc.collect()
+    gc.freeze()
 
 
 def _no_network(*_args: object, **_kwargs: object) -> None:
@@ -140,12 +151,21 @@ def no_real_exclusion_list(
         assert path is not None and path.parent == tmp_path
 
 
+# Numbers for the folders below. `mktemp` with `numbered=True` reads the whole base folder to
+# find the next number, which grows slow after some thousand tests.
+_folder_numbers = itertools.count()
+
+
+def _own_folder(factory: pytest.TempPathFactory, name: str) -> Path:
+    return factory.mktemp(f"{name}-{next(_folder_numbers)}", numbered=False)
+
+
 @pytest.fixture(autouse=True)
 def no_real_speech_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     """No test reads or writes the owner's speech model (spec 044): an empty temp folder."""
-    folder = tmp_path_factory.mktemp("speech_model")
+    folder = _own_folder(tmp_path_factory, "speech_model")
     monkeypatch.setattr(platforms, "model_folder", lambda: folder)
 
 
@@ -158,7 +178,7 @@ def no_real_call_log(
     It sits next to the test's own `tmp_path`, not inside it, so tests that list `tmp_path` to
     prove no file was written (spec 003) are not disturbed by the call log.
     """
-    folder = tmp_path_factory.mktemp("call-log") / "tg-reader"
+    folder = _own_folder(tmp_path_factory, "call-log") / "tg-reader"
     monkeypatch.setattr(call_log, "default_folder", lambda: folder)
     # The guard fails loudly if the patch ever stops reaching the module attribute.
     assert call_log.default_folder().parent.parent == tmp_path_factory.getbasetemp()

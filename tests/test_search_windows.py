@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from conftest import tzset
 from search_windows_world import (
     ANNA,
     FAMILY_GROUP,
@@ -332,3 +333,45 @@ def test_windows_answer_does_not_reserve_absent_closing_or_shortened_lines(
     assert answer.shown == 2
     assert "Shortened:" not in answer.text
     assert "#100  " in answer.text
+
+
+@pytest.mark.parametrize("closing", ["asked-before", "one-second-later"])
+def test_windows_answer_with_an_offset_only_in_the_closing_moment_keeps_the_limit(
+    closing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The closing line can name a moment of the repeated hour, with its offset, when no
+    result date has one. The room for that line must count it."""
+    from search_windows_world import trip_messages
+
+    from tg_reader import service
+
+    def utc(day: int, hour: int, minute: int, second: int = 0) -> datetime.datetime:
+        return datetime.datetime(2026, 10, day, hour, minute, second, tzinfo=datetime.UTC)
+
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    tzset()
+    if closing == "asked-before":  # every result is shown
+        dates = [utc(24, 20, 0), utc(24, 19, 0)]
+        more_before = utc(25, 1, 30)  # 02:30 for the second time
+    else:  # the second and third result share 02:59:59, so the next second is the first 02:00
+        dates = [utc(25, 2, 30), utc(25, 0, 59, 59), utc(25, 0, 59, 59)]
+        more_before = None
+    message = trip_messages()[0]
+    shown = tuple(
+        service.Group(
+            TRIP,
+            (replace(message, id=i + 1, text="x" * 500),),
+            frozenset({i + 1}),
+            (i,),
+        )
+        for i in range(len(dates))
+    )
+    try:
+        whole = len(formatting._windows_answer(shown, dates, more_before).text)
+        for limit in range(900, whole + 1):  # one result alone takes about 820
+            monkeypatch.setattr(formatting, "MAX_ANSWER", limit)
+            answer = formatting._windows_answer(shown, dates, more_before)
+            assert len(answer.text) <= limit
+    finally:
+        monkeypatch.undo()
+        tzset()

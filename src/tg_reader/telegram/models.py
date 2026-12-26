@@ -281,6 +281,9 @@ class MessageInfo:
     # Spec 045: the reaction counts that come with the message, in Telegram's order; empty
     # for no summary and for Saved Messages tags.
     reactions: "tuple[ReactionCountFacts, ...]" = ()
+    # The owner sent it (Telegram's own mark); never printed: it decides the side of a message in
+    # a one-to-one chat (spec 058).
+    out: bool = False
 
 
 @dataclass(frozen=True)

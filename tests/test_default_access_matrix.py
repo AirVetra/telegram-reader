@@ -495,6 +495,15 @@ ROWS: tuple[Row, ...] = (
     Row("waiting_limit_1", "waiting_chats", {"limit": 1}),
     Row("waiting_since_hours", "waiting_chats", {"since_hours": 24}),
     Row("waiting_min_waiting", "waiting_chats", {"min_waiting_hours": 1}),
+    # waiting_chats with words (spec 058): the closed people are in no part and no number, and
+    # their numbers read like unknown ones; "Anna Test" holds the forward from the new person.
+    Row("waiting_words", "waiting_chats", {"per_chat": 3}),
+    Row("waiting_words_limit_1", "waiting_chats", {"per_chat": 1, "limit": 1}),
+    Row(
+        "waiting_words_closed_numbers",
+        "waiting_chats",
+        {"per_chat": 1, "chats": [Y_PERSON.chat_id, ANNA.chat_id, Y_SENT.chat_id]},
+    ),
     # unanswered_mentions (spec 031; changed on purpose by spec 031): the closed group by number
     # answers the same chat-not-found text as a chat that never existed, so no `refused` row.
     Row("mentions_default", "unanswered_mentions"),
@@ -503,6 +512,13 @@ ROWS: tuple[Row, ...] = (
     Row("mentions_min_waiting", "unanswered_mentions", {"min_waiting_hours": 1}),
     Row("mentions_group_by_number", "unanswered_mentions", {"chat": CLIENT_X.chat_id}),
     Row("mentions_closed_group_by_number", "unanswered_mentions", {"chat": Y_GROUP.chat_id}),
+    # Spec 058: the same with the text of each mention.
+    Row("mentions_with_text", "unanswered_mentions", {"with_text": True}),
+    Row(
+        "mentions_with_text_closed_group",
+        "unanswered_mentions",
+        {"chat": Y_GROUP.chat_id, "with_text": True},
+    ),
     # saved_tags (spec 024; changed on purpose by spec 024)
     Row("saved_tags_default", "saved_tags"),
     # saved_by_tag (spec 024; changed on purpose by spec 024)
@@ -889,6 +905,10 @@ ACCEPTED_RESIDUAL_R3: dict[tuple[str, str, str], str] = {
         "unread_per_chat_named",
         "unread_per_chat_numbers",
         "unread_per_chat_folder",
+        # changed on purpose by spec 058: the same forward line as read_messages
+        "waiting_words",
+        "waiting_words_limit_1",
+        "waiting_words_closed_numbers",
         # spec 034: the digest shows the same forward and sender lines as read_messages. These
         # rows answered nothing (and so passed) while the clock was past their 24-hour period.
         "folder_digest_family",
@@ -1203,3 +1223,30 @@ async def test_waiting_canary_shows_without_gate(
     you, them = open_door.split(errors.WAITING_FOR_THEM)
     assert Y_PERSON.name in you
     assert Y_SENT.name in them
+
+
+async def test_waiting_words_canary_shows_without_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec 058: the `per_chat` rows can fail. With the gate removed by a test double, the
+    message of the canary person is read and shown; with it, no request is sent for the chat."""
+    clock = [0.0]
+    fake = build_world(True, "review", clock)
+    server = make_server(fake, tmp_path / "w", clock)
+    (tmp_path / "w" / "opened-chats.txt").write_text(REVIEW, encoding="utf-8")
+    assert not (await call(server, "read_messages", chat=ANNA.chat_id))[0]  # seeds
+    for chat in Y_CHATS:
+        fake.add_chat(chat)
+    clock[0] += 1000
+    fake.calls.clear()
+    guarded = (await call(server, "waiting_chats", per_chat=3))[1]
+    assert CANARY not in guarded
+    assert {args[0] for name, args in fake.calls if name == "read_messages"} == {
+        ANNA.chat_id,
+        BORIS.chat_id,
+    }
+    monkeypatch.setattr(access.Access, "is_unavailable", lambda self, chat: False)
+    clock[0] += 1000
+    open_door = (await call(server, "waiting_chats", per_chat=3))[1]
+    assert Y_PERSON_MSG.text in open_door
+    assert Y_SENT.name in open_door

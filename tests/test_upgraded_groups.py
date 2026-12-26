@@ -295,7 +295,7 @@ CALLS: dict[str, dict[str, Any]] = {
     "view_picture": {"chat": NEW_NUMBER, "messages": [1]},
     "voice_text": {"chat": NEW_NUMBER, "messages": [1]},
     "list_topics": {"chat": NEW_NUMBER},
-    "people_counts": {"chat": NEW_NUMBER, "since_hours": 24},
+    "people_counts": {"chat": NEW_NUMBER, "days": 1},
     "poll_voters": {"chat": NEW_NUMBER, "message": 1},
     "message_reactions": {"chat": NEW_NUMBER, "message": 1},
     "waiting_chats": {},

@@ -504,6 +504,35 @@ def message_block(
     if msg.topic is not None:  # spec 018: a forum group's message only
         name = display_name(msg.topic.name or "") or None  # a blank name shows the number only
         lines.append(errors.topic_label(name, msg.topic.number))
+    body = message_body(msg, full_text, cut_links, max_text, comment)
+    block = "\n".join([*lines, body])
+    over = len(block) - _MAX_RICH_BLOCK
+    if over > 0 and full_text and msg.rich:
+        # A whole rich post can pass the answer limit: cut its text until the block fits.
+        keep = max(0, len(msg.text) - over - len(SHORTENED) - len(errors.RICH_PART_NOT_SHOWN))
+        shorter = replace(msg, text=msg.text[:keep] + SHORTENED, rich_incomplete=True)
+        return message_block(shorter, full_text=True, comment=comment)
+    return block
+
+
+def message_label(msg: MessageInfo) -> str:
+    """The label of a message that is not only text; a poll's holds its question."""
+    if msg.event is not None:
+        return readable.event_label(msg.event)
+    if msg.contact is not None:  # spec 048
+        return readable.contact_label(msg.contact)
+    return clean_name(msg.media_label or "")
+
+
+def message_body(
+    msg: MessageInfo,
+    full_text: bool = False,
+    cut_links: bool = False,
+    max_text: int = MAX_TEXT,
+    comment: bool = False,
+) -> str:
+    """The lines of `message_block` after the number, time, sender and topic (spec 058)."""
+    lines: list[str] = []
     if msg.reply_to is not None:
         lines.append(f"reply to {'comment ' if comment else ''}{msg.reply_to}")
     if msg.forward:
@@ -512,12 +541,7 @@ def message_block(
     cut = not full_text and len(text) > max_text
     if cut:
         text = text[:max_text] + SHORTENED
-    if msg.event is not None:
-        label = readable.event_label(msg.event)
-    elif msg.contact is not None:  # spec 048
-        label = readable.contact_label(msg.contact)
-    else:
-        label = clean_name(msg.media_label or "")
+    label = message_label(msg)
     if msg.poll is not None:
         # The poll lines carry their own indent; a caption, if any, follows on its own lines.
         lines.extend(readable.poll_lines(msg.media_label or "", msg.poll))
@@ -536,14 +560,7 @@ def message_block(
         lines.append(errors.comments_line(msg.comments))
     lines.extend(link_lines(msg.links, cut=_cut_addresses(msg) if cut and cut_links else ()))
     lines.append(clean_name(msg.link) if msg.link else "no link")
-    block = "\n".join(lines)
-    over = len(block) - _MAX_RICH_BLOCK
-    if over > 0 and full_text and msg.rich:
-        # A whole rich post can pass the answer limit: cut its text until the block fits.
-        keep = max(0, len(msg.text) - over - len(SHORTENED) - len(errors.RICH_PART_NOT_SHOWN))
-        shorter = replace(msg, text=msg.text[:keep] + SHORTENED, rich_incomplete=True)
-        return message_block(shorter, full_text=True, comment=comment)
-    return block
+    return "\n".join(lines)
 
 
 def _part_of_longer(text: str, words: str) -> bool:
@@ -609,11 +626,13 @@ def _answer_counted(
     reserve: int = _MORE_RESERVE,
     tail: str | None = None,
     head: str | None = None,
+    again: str = "",
 ) -> Answer:
     """Header, `head` when given, and pre-rendered blocks, stopping at a whole block before
     the answer would pass 40,000 characters. `closing(shown)` (the number of blocks shown) is
     added when the cap or `more` left results out; with no `closing`, nothing is added.
     """
+    reserve += len(again)
     parts = [header()] if head is None else [header(), "", head]
     size = len("\n".join(parts))
     shown = 0
@@ -626,7 +645,7 @@ def _answer_counted(
         shown += 1
     if closing is not None and (shown < len(blocks) or more):
         parts.append("")
-        parts.append(closing(shown))
+        parts.append(closing(shown) + again)
     if tail is not None:
         parts.append("")
         parts.append(tail)
@@ -640,11 +659,12 @@ def _content_counted(
     closing: Callable[[int], str],
     reserve: int,
     tail: str | None = None,
+    again: str = "",
 ) -> Answer:
     """`_answer_counted` for the searches (spec 042, 2.6): a cut by the answer's size does
     not end the part inside one second. The next part gets that second whole; when all of this
     part is in that second, a line names it."""
-    answer = _answer_counted(blocks, more, closing, reserve, tail)
+    answer = _answer_counted(blocks, more, closing, reserve, tail, again=again)
     if answer.shown >= len(blocks):
         return answer
     second = dates[answer.shown].replace(microsecond=0)
@@ -654,10 +674,15 @@ def _content_counted(
     if kept:
         # `before` is exclusive to the second: start the next part with that second.
         line = errors.more_results_before(moment_text(second + datetime.timedelta(seconds=1)))
-        return _answer_counted(blocks[:kept], True, lambda _: line, reserve, tail)
+        return _answer_counted(blocks[:kept], True, lambda _: line, reserve, tail, again=again)
     moment = moment_text(second)
     line = f"{errors.not_shown(moment, False)}\n{errors.more_results_before(moment)}"
-    return _answer_counted(blocks, True, lambda _: line, reserve + len(line), tail)
+    return _answer_counted(blocks, True, lambda _: line, reserve + len(line), tail, again=again)
+
+
+def _again(fixed_since: datetime.datetime | None) -> str:
+    """What follows a going-on line when `since_hours` was given."""
+    return "" if fixed_since is None else f" {errors.use_since(fixed_since)}"
 
 
 def read_messages_text(result: ReadResult) -> str:
@@ -668,6 +693,7 @@ def read_messages_answer(result: ReadResult) -> Answer:
     """The `read_messages` answer: header and blocks, or the empty text without a header."""
     messages = result.page.messages
     scanned_to = result.page.scanned_to
+    again = _again(result.fixed_since)
     if not messages:
         empty = errors.NO_MESSAGES_IN_PERIOD if result.period else errors.NO_MESSAGES
         if result.pinned:
@@ -675,7 +701,7 @@ def read_messages_answer(result: ReadResult) -> Answer:
         if result.unlabelled_left_out:
             empty = f"{empty}\n\n{errors.PINNED_UNLABELLED_LEFT_OUT}"
         if scanned_to is not None:  # spec 018: the cap stopped a read that skipped topics
-            return Answer(f"{empty}\n\n{errors.more_messages_exist(scanned_to)}", 0)
+            return Answer(f"{empty}\n\n{errors.more_messages_exist(scanned_to)}{again}", 0)
         return Answer(empty, 0)
     blocks = [message_block(msg, full_text=result.pinned) for msg in messages]
 
@@ -685,7 +711,7 @@ def read_messages_answer(result: ReadResult) -> Answer:
         return errors.more_messages_exist(scanned_to)  # the oldest message looked at
 
     note = errors.PINNED_UNLABELLED_LEFT_OUT if result.unlabelled_left_out else None
-    return _answer_counted(blocks, result.page.more, closing, head=note)
+    return _answer_counted(blocks, result.page.more, closing, head=note, again=again)
 
 
 def _no_pinned(result: ReadResult) -> str:
@@ -837,10 +863,11 @@ def search_chat_answer(result: SearchResult) -> Answer:
     messages = page.messages
     cut_links = result.content == Content.LINKS  # spec 042
     note = _second_notes(page.not_looked_at, page.not_shown_at, result.higher_limit)
+    again = _again(result.fixed_since)
     if not messages:
         if page.scanned_until is not None:
             text = errors.no_messages_found_in_time(moment_text(page.scanned_until))
-            return Answer(_after_line(note, text), 0)
+            return Answer(_after_line(note, text) + again, 0)
         if result.content is not None:  # spec 042: the text names the type
             empty = errors.no_content(
                 result.content,
@@ -866,6 +893,7 @@ def search_chat_answer(result: SearchResult) -> Answer:
             last if page.more else None,
             cut_links=cut_links,
             note=note,
+            again=again,
         )
 
     def closing(shown: int) -> str:
@@ -877,7 +905,7 @@ def search_chat_answer(result: SearchResult) -> Answer:
     blocks = [message_block(msg, cut_links=cut_links) for msg in messages]
     reserve = _MORE_RESERVE + (0 if note is None else len(note) + 1)
     dates = [m.date for m in messages]
-    return _content_counted(blocks, dates, page.more, closing, reserve)
+    return _content_counted(blocks, dates, page.more, closing, reserve, again=again)
 
 
 def _in_line(chat: ChatInfo) -> str:
@@ -943,6 +971,7 @@ def _windows_answer(
     tail: str | None = None,
     cut_links: bool = False,
     note: str | None = None,
+    again: str = "",
 ) -> Answer:
     """A search answer with windows (spec 029, tech spec 2.4): the header, then whole groups in
     order until the next would pass 40,000 characters; the first group alone is shortened when
@@ -954,13 +983,19 @@ def _windows_answer(
     line names it and the next part goes on before it. `Answer.shown` counts results.
     """
     reserve = 0
+    # What the closing line can name: `more_before`, a result, or the second after a result.
+    # In the repeated hour one of them can have an offset when no result has it.
+    moments = [d.replace(microsecond=0) + datetime.timedelta(seconds=1) for d in result_dates]
+    moments += [*result_dates, *([more_before] if more_before is not None else [])]
+    longest = max((moment_text(moment) for moment in moments), key=len, default="")
     if more_before is not None or len(result_dates) > 1:  # the size can cut several results
-        reserve = 2 + len(errors.more_results_before(moment_text(result_dates[0])))
+        reserve = 2 + len(errors.more_results_before(longest))
     first_seconds = {date.replace(microsecond=0) for date in result_dates[:2]}
     if len(result_dates) > 1 and len(first_seconds) == 1:  # room for `split` below
-        reserve += len(errors.not_shown(moment_text(result_dates[0]), False)) + 1
+        reserve += len(errors.not_shown(longest, False)) + 1
     if note is not None:
         reserve += len(note) + 1
+    reserve += len(again)
     if tail is not None:
         reserve += 2 + len(tail)
     parts = [header()]
@@ -1000,14 +1035,20 @@ def _windows_answer(
     if closing is not None:
         line = errors.more_results_before(moment_text(closing))
         # The note holds only when the next part starts where the search stopped.
-        parts += ["", _after_line(split if missing else note, line)]
+        parts += ["", _after_line(split if missing else note, line) + again]
     if tail is not None:
         parts += ["", tail]
     return Answer("\n".join(parts), len(positions))
 
 
 def moment_text(moment: datetime.datetime) -> str:
-    return moment.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    """Local date and time. In the repeated hour, where `before` without an offset would be
+    read as the earlier of the two, with the offset."""
+    local = moment.astimezone()
+    text = local.strftime("%Y-%m-%d %H:%M:%S")
+    if datetime.datetime.fromisoformat(text).astimezone() == local.replace(microsecond=0):
+        return text
+    return local.isoformat(sep=" ", timespec="seconds")
 
 
 def search_all_text(result: SearchAllResult) -> str:
@@ -1023,12 +1064,13 @@ def search_all_answer(result: SearchAllResult) -> Answer:
     resume = result.continue_before
     if resume is None and result.more:
         raise ValueError("continue_before is missing")
+    again = _again(result.fixed_since)
     if not result.shown:
         if result.content is not None:  # spec 042
             if result.more and resume is not None and not result.not_searched:
                 text = errors.no_messages_found_in_time(moment_text(resume))
                 note = _second_notes(result.not_looked_at, None, False)
-                return Answer(_after_line(note, text), 0)
+                return Answer(_after_line(note, text) + again, 0)
             if result.not_searched:  # not every chat was read: no claim that there is none
                 text = errors.no_content_in_part(result.content, limits=result.limited)
                 text += "\n" + errors.not_searched(result.not_searched)
@@ -1052,7 +1094,7 @@ def search_all_answer(result: SearchAllResult) -> Answer:
             )
             return Answer(text, 0)
         if result.more and resume is not None:
-            return Answer(errors.no_messages_found_in_time(moment_text(resume)), 0)
+            return Answer(errors.no_messages_found_in_time(moment_text(resume)) + again, 0)
         if result.has_sender:
             if result.limited:
                 text = errors.no_messages_from_sender_in_chats_contain_with_limits(result.words)
@@ -1074,6 +1116,7 @@ def search_all_answer(result: SearchAllResult) -> Answer:
             tail,
             cut_links,
             note,
+            again,
         )
 
     def closing(shown: int) -> str:
@@ -1087,7 +1130,7 @@ def search_all_answer(result: SearchAllResult) -> Answer:
     if tail is not None:
         reserve += 2 + len(tail)
     dates = [item.message.date for item in items]
-    return _content_counted(blocks, dates, result.more, closing, reserve, tail)
+    return _content_counted(blocks, dates, result.more, closing, reserve, tail, again)
 
 
 def post_channel_line(chat: ChatInfo) -> str:
@@ -1312,9 +1355,11 @@ def period_answer(result: PeriodResult) -> Answer:
         return Answer(errors.NO_MESSAGES_IN_PERIOD, 0)
     title = _period_title(chat_name(result.chat), result.start, result.end)
     title += "." if result.after is None else f", after message {result.after}."
-    closing = (
-        errors.more_period_exist(result.messages[-1].id) if result.more else errors.END_OF_PERIOD
-    )
+    closing = errors.END_OF_PERIOD
+    if result.more:
+        closing = errors.more_period_exist(result.messages[-1].id)
+        if result.again:
+            closing += f" {result.again}"
     parts = [header(), title]
     for msg in result.messages:
         parts.append("")
