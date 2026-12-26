@@ -1,6 +1,7 @@
 """Spec 056, gaps 2 and 3: an address with a hidden name and a sign of Telegram, or with an
 "@name" outside the path of a web address, shows "a hidden chat". Synthetic names only."""
 
+import gc
 import time
 from typing import Any
 
@@ -215,6 +216,7 @@ HOSTILE = [
 @pytest.mark.parametrize("address", HOSTILE, ids=range(len(HOSTILE)))
 def test_a_hostile_address_is_read_fast(address: str) -> None:
     assert len(address) <= 4096
+    gc.collect()  # a cleanup of what earlier tests left is not counted
     began = time.process_time()
 
     for _ in range(20):
@@ -242,6 +244,7 @@ async def test_many_hostile_links_and_many_chats_are_read_fast() -> None:
     ]
     telegram = Telegram(chats, {OTHER_NUMBER: history})
 
+    gc.collect()  # a cleanup of what earlier tests left is not counted
     began = time.process_time()
     answer = await telegram.call("read_messages", chat=OTHER_NUMBER, limit=20)
 
