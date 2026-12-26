@@ -5,7 +5,7 @@ from whole_review_world import readme_words
 
 def test_the_tool_is_listed_and_the_line_to_allow_it_is_given() -> None:
     text = readme_words()
-    assert "The server exposes thirty tools." in text
+    assert "The server exposes thirty-four tools." in text
     assert "- `search_in_voice`: finds words inside the voice messages" in text
     assert '"mcp__telegram-reader__search_in_voice"' in text
 

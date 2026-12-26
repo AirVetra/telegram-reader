@@ -70,7 +70,8 @@ REQUESTS = {
     "GetForumTopicsRequest": "spec 018: forum topic list",
     "GetOutboxReadDateRequest": "spec 022: when the other person read a message",
     "GetSavedReactionTagsRequest": "spec 024: the tags of Saved Messages",
-    "SearchRequest": "specs 010/018/024/031/037: search in one chat, in a topic, by tag, the "
+    "SearchRequest": "spec 062: contacts.search; specs 010/018/024/031/037: search in one "
+    "chat, in a topic, by tag, the "
     'pinned messages, the "mentions me" search (never from_id and saved_peer_id together '
     "with a write)",
     "GetPollVotesRequest": "spec 026: poll voters (SendVoteRequest stays forbidden)",
@@ -78,6 +79,38 @@ REQUESTS = {
     "GetRichMessageRequest": "spec 040: the rest of a partial rich post in read_around",
     "GetRepliesRequest": "spec 043: one page of the comments of a post",
     "GetChatsRequest": "spec 055: what became of a basic group on the exclusion list",
+    "GetFullChannelRequest": "spec 062: facts of a supergroup or channel",
+    "GetFullChatRequest": "spec 062: facts of a basic group",
+    "GetScheduledHistoryRequest": "spec 062: the schedule of one chat",
+    "GetUsersRequest": "sign-in check: the same request that get_me already sends",
+}
+
+# The class name alone is not enough: `functions.contacts.SearchRequest` has the name of the
+# allowed `functions.messages.SearchRequest`. Every request of `src/`, with its module
+# (spec 062); the name lists above and in `test_read_only.py` stay.
+QUALIFIED_REQUESTS = {
+    ("account", "GetAuthorizationsRequest"),
+    ("account", "GetNotifySettingsRequest"),
+    ("channels", "SearchPostsRequest"),
+    ("channels", "GetFullChannelRequest"),
+    ("contacts", "ResolveUsernameRequest"),
+    ("contacts", "SearchRequest"),
+    ("messages", "GetChatsRequest"),
+    ("messages", "GetCommonChatsRequest"),
+    ("messages", "GetDialogFiltersRequest"),
+    ("messages", "GetForumTopicsByIDRequest"),
+    ("messages", "GetForumTopicsRequest"),
+    ("messages", "GetFullChatRequest"),
+    ("messages", "GetMessageReactionsListRequest"),
+    ("messages", "GetOutboxReadDateRequest"),
+    ("messages", "GetPollVotesRequest"),
+    ("messages", "GetRepliesRequest"),
+    ("messages", "GetRichMessageRequest"),
+    ("messages", "GetScheduledHistoryRequest"),
+    ("messages", "GetSavedReactionTagsRequest"),
+    ("messages", "SearchGlobalRequest"),
+    ("messages", "SearchRequest"),
+    ("users", "GetUsersRequest"),
 }
 
 # Requests Telethon sends INSIDE an allowed helper. They never appear in `src/`, so no AST
@@ -145,6 +178,7 @@ CALLED_ATTRIBUTES = {
     "close",  # RequestIter.close: ends the download iterator
     "save",  # StringSession.save: local string
     # Telethon pure helpers and input types (no network)
+    "get_input_channel",  # spec 062: the local conversion of a peer
     "get_input_peer",
     "get_input_user",
     "get_peer",
@@ -162,6 +196,7 @@ CALLED_ATTRIBUTES = {
     "InputNotifyChats",
     "InputNotifyUsers",
     "InputPeerChannel",
+    "InputUserSelf",  # the argument of the sign-in check's GetUsersRequest
     "PeerChannel",  # spec 043: the number of the discussion group of a post
     "InputPeerEmpty",
     "ReactionCustomEmoji",
@@ -279,24 +314,74 @@ def test_the_client_never_escapes_reader_py() -> None:
     assert hits == []
 
 
-def test_functions_is_only_used_as_functions_module_request() -> None:
-    """Closes gap 2: every use of the name `functions` is the three-part `functions.m.Request`."""
-    tree = _tree(READER)
+def _loose_functions(source: str) -> list[tuple[int, str]]:
+    """Every use of `functions` that is not a direct call of
+    `functions.<module>.<Name>Request` (no place in `src/` needs another form), and
+    every import that gives `functions` or one of its parts another name."""
+    tree = ast.parse(source)
     parents = _parents(tree)
     bad: list[tuple[int, str]] = []
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Name) and node.id == "functions"):
-            continue
-        module = parents[node]
-        request = parents.get(module)
-        if not (
-            isinstance(module, ast.Attribute)
-            and module.value is node
-            and isinstance(request, ast.Attribute)
-            and request.value is module
-        ):
-            bad.append((node.lineno, ast.unparse(module)))
+        match node:
+            case ast.Name(id="functions"):
+                module = parents[node]
+                request = parents.get(module)
+                call = None if request is None else parents.get(request)
+                if not (
+                    isinstance(module, ast.Attribute)
+                    and isinstance(request, ast.Attribute)
+                    and request.attr.endswith("Request")
+                    and isinstance(call, ast.Call)
+                    and call.func is request
+                ):
+                    bad.append((node.lineno, ast.unparse(module)))
+            case ast.Attribute(attr="functions"):
+                bad.append((node.lineno, ast.unparse(node)))
+            case ast.ImportFrom(module=str(origin), names=names):
+                if "functions" in origin.split(".") or any(
+                    a.name == "functions" and a.asname not in (None, "functions") for a in names
+                ):
+                    bad.append((node.lineno, ast.unparse(node)))
+            case ast.Import(names=names):
+                if any("functions" in a.name.split(".") for a in names):
+                    bad.append((node.lineno, ast.unparse(node)))
+    return bad
+
+
+def test_functions_is_only_used_as_functions_module_request() -> None:
+    """Closes gap 2: every use of the name `functions` in `src/` is the three-part
+    `functions.m.NameRequest(...)` call, so no alias goes past the request checks."""
+    bad = [
+        (path.relative_to(SRC).as_posix(), *hit)
+        for path in _src_files()
+        for hit in _loose_functions(path.read_text(encoding="utf-8"))
+    ]
     assert bad == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "m = functions.contacts; m.SearchRequest(q=w, limit=9, bots=True)",
+        "f = functions; f.contacts.SearchRequest(q=w)",
+        "getattr(functions.contacts, name)(q=w)",
+        "functions.contacts.Search(q=w)",
+        "S = functions.contacts.SearchRequest; S(q=w, limit=9, bots=True)",
+        "send(functions.contacts.SearchRequest)",
+        "tl.functions.contacts.SearchRequest(q=w)",
+        "from telethon.tl import functions as f",
+        "from telethon.tl.functions import contacts",
+        "from telethon.tl.functions.contacts import SearchRequest",
+        "import telethon.tl.functions.contacts as c",
+    ],
+)
+def test_the_functions_check_sees_an_alias(source: str) -> None:
+    assert _loose_functions(source) != []
+
+
+def test_the_functions_check_allows_a_direct_request() -> None:
+    source = "from telethon.tl import functions\nfunctions.contacts.SearchRequest(q=w, limit=9)"
+    assert _loose_functions(source) == []
 
 
 def test_request_classes_in_src_are_exactly_the_approved_ones() -> None:
@@ -311,6 +396,33 @@ def test_request_classes_in_src_are_exactly_the_approved_ones() -> None:
     }
     assert found - set(REQUESTS) == set(), "request type not approved"
     assert set(REQUESTS) - found == set(), "approved request no longer used: drop it from REQUESTS"
+
+
+def _qualified_requests(source: str) -> set[tuple[str, str]]:
+    """(module, class) of every `functions.<module>.<Request>` in `source`."""
+    return {
+        (node.value.attr, node.attr)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Attribute)
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "functions"
+    }
+
+
+def test_requests_are_pinned_with_their_module() -> None:
+    found: set[tuple[str, str]] = set()
+    for path in _src_files():
+        found |= _qualified_requests(path.read_text(encoding="utf-8"))
+    assert found - QUALIFIED_REQUESTS == set(), "request type not approved"
+    assert QUALIFIED_REQUESTS - found == set(), "approved request no longer used"
+    assert {name for _, name in QUALIFIED_REQUESTS} == set(REQUESTS)
+
+
+def test_the_module_check_sees_a_request_of_another_module() -> None:
+    source = "functions.users.SearchRequest(q=words)"
+    assert {name for _, name in _qualified_requests(source)} <= set(REQUESTS)
+    assert _qualified_requests(source) - QUALIFIED_REQUESTS == {("users", "SearchRequest")}
 
 
 def test_the_allowlists_here_equal_the_older_guard() -> None:
@@ -506,7 +618,11 @@ async def test_telethon_helpers_send_only_these_requests(kwargs: dict[str, Any])
         "GetHistoryRequest",
         "GetRepliesRequest",
         "SearchRequest",
-        *REQUESTS,
+        # Spec 062: in `REQUESTS`, but only as the reader's own call, never from a helper.
+        *(
+            set(REQUESTS)
+            - {"GetScheduledHistoryRequest", "GetFullChannelRequest", "GetFullChatRequest"}
+        ),
         *IMPLICIT_REQUESTS,
     }
     assert set(kwargs) <= set(ITER_MESSAGES_KEYWORDS)

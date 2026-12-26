@@ -22,6 +22,10 @@ secrets_store.forbid_real_keychain()
 FIXED = datetime.datetime(2026, 12, 18, 14, 3, 22)
 ACTIONS = (
     "find_chats",
+    "list_chats",
+    "scheduled_messages",  # spec 062
+    "search_public_chats",  # spec 062
+    "chat_info",  # spec 062
     "read_messages",
     "search_chat",
     "search_all_chats",

@@ -14,6 +14,7 @@ from tg_reader.telegram.models import (
     HIDDEN_SENDER,
     CallInfo,
     CallResult,
+    ChecklistInfo,
     EventInfo,
     EventKind,
     Person,
@@ -233,9 +234,43 @@ def event_label(event: EventInfo) -> str:
             return "[this supergroup was created from a group]"
         case EventKind.JOINED_TELEGRAM:
             return "[joined Telegram]"
+        case EventKind.CHECKLIST_MARKED:
+            parts = [
+                f"marked {word}: {_item_numbers(numbers)}"
+                for word, numbers in (("done", event.done), ("open", event.undone))
+                if numbers
+            ]
+            return f"[checklist: {'; '.join(parts)}]"
+        case EventKind.CHECKLIST_ADDED:
+            texts = ", ".join(f'{number}. "{_title(text)}"' for number, text in event.added)
+            more = f" and {event.others} more" if event.others else ""
+            return f"[checklist: added {texts}{more}]"
 
 
 _MAX_POLL = 2000
+_MAX_CHECKLIST = 4000
+
+
+def _item_numbers(numbers: tuple[int, ...]) -> str:
+    """ "item 2" or "items 1, 3"."""
+    word = "item" if len(numbers) == 1 else "items"
+    return f"{word} {', '.join(map(str, numbers))}"
+
+
+def checklist_lines(label: str, checklist: ChecklistInfo) -> list[str]:
+    """The lines of a checklist, indented: label and count 2, items 4 (spec 061). The state
+    stands before the text, so an item text cannot imitate it. The lines, counted without their
+    indent and with one character per line break, are cut after 4,000 characters."""
+    done = sum(item.done for item in checklist.items)
+    lines = [clean_name(label), f"{done} of {len(checklist.items)} items done"]
+    lines.extend(
+        f"{item.number}. {'done' if item.done else 'open'}: {clean_name(item.text)}"
+        for item in checklist.items
+    )
+    joined = "\n".join(lines)
+    if len(joined) > _MAX_CHECKLIST:
+        lines = (joined[:_MAX_CHECKLIST] + SHORTENED).split("\n")
+    return ["  " + line for line in lines[:2]] + ["    " + line for line in lines[2:]]
 
 
 def _plural(count: int, word: str) -> str:

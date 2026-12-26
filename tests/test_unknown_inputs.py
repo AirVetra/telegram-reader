@@ -38,7 +38,7 @@ def _text(result: object) -> str:
 async def test_every_tool_refuses_an_unknown_input(tmp_path: Path) -> None:
     server = await _server(tmp_path)
     tools = await server.list_tools()
-    assert len(tools) == 30
+    assert len(tools) == 34
     for tool in tools:
         text = _text(await server.call_tool(tool.name, {"surprise": VALUE}))
         assert text.startswith("Unknown input: surprise. Nothing was done."), tool.name
@@ -47,7 +47,7 @@ async def test_every_tool_refuses_an_unknown_input(tmp_path: Path) -> None:
         expected = f"Valid inputs: {', '.join(valid)}." if valid else "This tool takes no inputs."
         assert text.endswith(expected), tool.name
     lines = (tmp_path / LOG_NAME).read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 30
+    assert len(lines) == 34
     assert all("refused" in line for line in lines)
     assert VALUE not in "".join(lines) and "surprise" not in "".join(lines)
 

@@ -18,9 +18,23 @@ SHORTENED = "… [shortened]"
 LINE_BREAKS = "\n\r\x0b\x0c\x85  "
 
 
+# The invisible characters of the Unicode Tags block can spell words that a model reads and a
+# person does not see. They stay only in the flags of England, Scotland and Wales (group 1).
+_TAG_CHARACTERS = re.compile(
+    "(\U0001f3f4\U000e0067\U000e0062(?:\U000e0065\U000e006e\U000e0067"
+    "|\U000e0073\U000e0063\U000e0074|\U000e0077\U000e006c\U000e0073)\U000e007f)"
+    "|[\U000e0000-\U000e007f]"
+)
+
+
+def without_tag_characters(text: str) -> str:
+    return _TAG_CHARACTERS.sub(lambda found: found.group(1) or "", text)
+
+
 def clean_name(text: str) -> str:
-    """Line breaks become spaces; other control and bidirectional characters are removed."""
-    spaced = "".join(" " if ch in LINE_BREAKS else ch for ch in text)
+    """Line breaks become spaces; other control, bidirectional and tag characters are
+    removed."""
+    spaced = "".join(" " if ch in LINE_BREAKS else ch for ch in without_tag_characters(text))
     return "".join(ch for ch in spaced if ch not in BIDI and unicodedata.category(ch) != "Cc")
 
 

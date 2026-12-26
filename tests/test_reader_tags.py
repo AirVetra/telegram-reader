@@ -124,6 +124,7 @@ class _PagedClient:
     def __init__(self, *pages: list[types.Message]) -> None:
         self.pages = list(pages)
         self.requests: list[Any] = []
+        self.total = sum(len(page) for page in pages)
 
     def __getattr__(self, name: str) -> Any:
         # Other client attributes Telethon's `_finish_init` reads (the entity cache).
@@ -132,6 +133,10 @@ class _PagedClient:
     async def __call__(self, request: Any) -> object:
         self.requests.append(request)
         page = self.pages.pop(0) if self.pages else []
+        if self.total > len(page):  # a part of a longer result, with Telegram's count
+            return types.messages.MessagesSlice(
+                count=self.total, messages=page, topics=[], chats=[], users=[]
+            )
         return types.messages.Messages(messages=page, topics=[], chats=[], users=[])
 
 

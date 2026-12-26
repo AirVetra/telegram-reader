@@ -217,6 +217,7 @@ def _docx_lines(stream: _CappedXml) -> list[str]:
     rows: list[list[str]] = []  # cell texts of the open row, per table level
     tables = 0
     boxes = 0
+    moved = 0  # open `w:moveFrom`: a tracked move still holds the text at its old place
     body: ElementTree.Element | None = None
     # The stream refuses a DTD or entity before the parser sees it (no entity expansion).
     for event, elem in ElementTree.iterparse(stream, events=("start", "end")):  # noqa: S314
@@ -227,6 +228,8 @@ def _docx_lines(stream: _CappedXml) -> list[str]:
                 body = elem
             elif tag == f"{_W}p":
                 buffers.append([])
+            elif tag == f"{_W}moveFrom":
+                moved += 1
             elif tag == f"{_W}txbxContent":
                 boxes += 1
             elif tag == f"{_W}tbl":
@@ -238,12 +241,16 @@ def _docx_lines(stream: _CappedXml) -> list[str]:
             continue
         stack.pop()
         parent = stack[-1] if stack else ""
-        if tag == f"{_W}t" and buffers:
+        if tag == f"{_W}moveFrom":
+            moved -= 1
+        elif tag == f"{_W}t" and buffers and not moved:
             buffers[-1].append(elem.text or "")
-        elif tag == f"{_W}tab" and buffers:
+        elif tag == f"{_W}tab" and buffers and not moved:
             buffers[-1].append("\t")
-        elif tag in (f"{_W}br", f"{_W}cr") and buffers:
+        elif tag in (f"{_W}br", f"{_W}cr") and buffers and not moved:
             buffers[-1].append("\n")
+        elif tag == f"{_W}noBreakHyphen" and buffers and not moved:
+            buffers[-1].append("-")
         elif tag == f"{_W}txbxContent":
             boxes -= 1
         elif tag == f"{_W}p":
@@ -251,7 +258,7 @@ def _docx_lines(stream: _CappedXml) -> list[str]:
             if boxes == 0:
                 if tables == 0 and parent in (f"{_W}body", f"{_W}sdtContent"):
                     lines.append(text)
-                elif tables == 1 and parent == f"{_W}tc":
+                elif tables == 1 and cells and parent in (f"{_W}tc", f"{_W}sdtContent"):
                     cells[-1].append(text)
         elif tag == f"{_W}tc":
             texts = cells.pop()

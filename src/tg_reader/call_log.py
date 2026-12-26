@@ -131,6 +131,8 @@ REFUSED: frozenset[type[BaseException]] = frozenset(
         errors.TopicNameNotUnique,
         errors.TopicExcluded,
         errors.NotMember,
+        errors.ChatFactsRefused,  # spec 062
+        errors.ScheduledNeedsAdmin,  # spec 062
         errors.NoMoreAfter,
         errors.NotAPoll,
         errors.ChannelPoll,
@@ -146,6 +148,8 @@ ERROR: frozenset[type[BaseException]] = frozenset(
         errors.TgError,
         errors.NotSignedIn,
         errors.SignInInvalid,
+        errors.SignInNotRecognised,
+        errors.SignInRefused,
         errors.SessionEnded,
         errors.StoredSessionDamaged,
         errors.Offline,

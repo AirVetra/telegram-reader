@@ -15,8 +15,11 @@ from tg_reader import errors, platforms, secrets_store
 from tg_reader.errors import (
     KeychainSaveFailed,
     Offline,
+    SessionEnded,
     SignInCopyLeft,
     SignInLost,
+    SignInNotRecognised,
+    SignInRefused,
     SignInUnchecked,
     StoredSessionDamaged,
     TgError,
@@ -40,6 +43,9 @@ class Result(enum.Enum):
     SIGN_IN_INVALID = enum.auto()  # the session was already ended in Telegram
     SESSION_DAMAGED = enum.auto()  # the stored session cannot be read: removed locally only
     SESSION_DAMAGED_ALL = enum.auto()
+    NOT_RECOGNISED = enum.auto()  # Telegram does not know the key: removed locally only
+    NOT_RECOGNISED_ALL = enum.auto()
+    KEYCHAIN_FAILED_NOT_RECOGNISED = enum.auto()  # the old sign-in is still stored
     LOG_OUT_NOT_CONFIRMED = enum.auto()
     OFFLINE = enum.auto()
     NOT_SIGNED_IN = enum.auto()
@@ -59,6 +65,9 @@ _TEXTS: dict[Result, str] = {
     Result.SIGN_IN_INVALID: errors.SIGN_IN_INVALID,
     Result.SESSION_DAMAGED: errors.SIGN_OUT_SESSION_DAMAGED,
     Result.SESSION_DAMAGED_ALL: errors.SIGN_OUT_SESSION_DAMAGED_ALL,
+    Result.NOT_RECOGNISED: errors.SIGN_OUT_NOT_RECOGNISED,
+    Result.NOT_RECOGNISED_ALL: errors.SIGN_OUT_NOT_RECOGNISED_ALL,
+    Result.KEYCHAIN_FAILED_NOT_RECOGNISED: errors.KEYCHAIN_FAILED_NOT_RECOGNISED,
     Result.LOG_OUT_NOT_CONFIRMED: message_for(TgError(LOG_OUT_NOT_CONFIRMED)),
     Result.OFFLINE: errors.OFFLINE_SIGN_OUT,
     Result.NOT_SIGNED_IN: errors.NOT_SIGNED_IN_SIGN_OUT,
@@ -88,12 +97,14 @@ async def _end_session(creds: Credentials, factory: ClientFactory, waiter: Flood
     """Talk to Telegram only. Returns SIGNED_OUT, SIGN_IN_INVALID or LOG_OUT_NOT_CONFIRMED."""
     client = factory(creds)
     try:
-        await client.connect()
+        await waiter.call(client.connect)
         if await waiter.call(client.get_me) is None:
             return Result.SIGN_IN_INVALID
         if await waiter.call(client.log_out):
             return Result.SIGNED_OUT
         return Result.LOG_OUT_NOT_CONFIRMED
+    except SessionEnded:
+        return Result.SIGN_IN_INVALID
     finally:
         with contextlib.suppress(TgError):  # must not hide the real outcome
             await client.disconnect()
@@ -107,6 +118,25 @@ def _update_keychain(remove_keys: bool, ended: str | None) -> bool:
         return False
     kept = secrets_store.clear_session(ended)
     return kept is not None and kept.session is not None
+
+
+def _remove_locally(remove_keys: bool, session: str, done: Result) -> Result | TgError:
+    """Remove a session that cannot be used to sign out; `done` if nothing else happens."""
+    try:
+        newer = _update_keychain(remove_keys, session)
+    except SignInLost:
+        return Result.SIGN_IN_LOST_DAMAGED
+    except (SignInCopyLeft, SignInUnchecked) as exc:
+        return exc
+    except secrets_store.STORE_ERRORS as exc:
+        if done in (Result.NOT_RECOGNISED, Result.NOT_RECOGNISED_ALL):
+            return Result.KEYCHAIN_FAILED_NOT_RECOGNISED
+        if platforms.system() != "macos":  # the item is still there
+            return Result.KEYCHAIN_FAILED_DAMAGED
+        if isinstance(exc, KeychainSaveFailed):  # macOS keeps its text (spec 036 F2)
+            return exc
+        return KeychainSaveFailed(type(exc).__name__)
+    return Result.DAMAGED_NEWER_KEPT if newer else done
 
 
 def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) -> Result | TgError:
@@ -129,21 +159,11 @@ def _execute(*, remove_keys: bool, client_factory: ClientFactory, sleep: Sleep) 
         return Result.OFFLINE
     except StoredSessionDamaged:
         # Nothing can be ended on Telegram with it, so it is removed from this Mac only.
-        try:
-            newer = _update_keychain(remove_keys, creds.session)
-        except SignInLost:
-            return Result.SIGN_IN_LOST_DAMAGED
-        except (SignInCopyLeft, SignInUnchecked) as exc:
-            return exc
-        except secrets_store.STORE_ERRORS as exc:
-            if platforms.system() != "macos":  # the item is still there
-                return Result.KEYCHAIN_FAILED_DAMAGED
-            if isinstance(exc, KeychainSaveFailed):  # macOS keeps its text (spec 036 F2)
-                return exc
-            return KeychainSaveFailed(type(exc).__name__)
-        if newer:
-            return Result.DAMAGED_NEWER_KEPT
-        return Result.SESSION_DAMAGED_ALL if remove_keys else Result.SESSION_DAMAGED
+        done = Result.SESSION_DAMAGED_ALL if remove_keys else Result.SESSION_DAMAGED
+        return _remove_locally(remove_keys, creds.session, done)
+    except (SignInNotRecognised, SignInRefused):
+        done = Result.NOT_RECOGNISED_ALL if remove_keys else Result.NOT_RECOGNISED
+        return _remove_locally(remove_keys, creds.session, done)
     except TgError as exc:  # a long wait or another Telegram error ends here
         return exc
     if ended not in _SESSION_GONE:

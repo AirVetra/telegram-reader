@@ -102,6 +102,11 @@ NOT_CHECKED = (
     "The secure connection could not be checked, often because of a company proxy or an "
     "antivirus program. A new try does not help."
 )
+# Python from python.org on a Mac has no certificates until this file is run.
+MAC_CERTIFICATES = (
+    " With Python from python.org on a Mac, run Install Certificates.command in the Python "
+    "folder in Applications, then try again."
+)
 NOT_WRITABLE = (
     "A file of the speech model cannot be written. Either the model folder does not allow "
     "writing, or another program, such as an antivirus program, holds a file: then a new try "
@@ -342,14 +347,10 @@ def setup(folder: Path, get: Fetch, say: Say, *, free: Callable[[Path], int] = _
             _collect(folder, get, say, free)
         finally:
             _release(fd)
-    except _NoSpace as exc:
-        say(_space_text(exc.need))
-        return 1
-    except _Wrong:
-        say(WRONG_FILE)
-        return 1
-    except (OSError, http.client.HTTPException):
-        say(UNFINISHED)
+    except (_NoSpace, _Wrong, OSError, http.client.HTTPException) as exc:
+        reason = _reason(folder, exc)
+        # Where the tool only says to start again, the terminal names the command.
+        say(UNFINISHED if reason in (LOST, FAILED) else reason)
         return 1
     say(READY)
     return 0
@@ -462,27 +463,33 @@ class Downloader:
         try:
             _collect(folder, self.get, lambda _line: None, self._free)
         except Exception as exc:  # every failure must become a state, not a dead thread
-            self._failure = self._reason(folder, exc)
+            expected = isinstance(exc, (_NoSpace, _Wrong)) or (
+                isinstance(exc, OSError) and exc.errno in _NO_SPACE_ERRORS
+            )
+            if not expected:
+                logger.warning("the download of the speech model failed", exc_info=exc)
+            self._failure = _reason(folder, exc)
         finally:
             _release(fd)  # after the reason, so that no one sees "not downloaded" between
 
-    def _reason(self, folder: Path, exc: Exception) -> str:
-        if isinstance(exc, _NoSpace):
-            return _space_text(exc.need)
-        if isinstance(exc, _Wrong):
-            return WRONG_FILE
-        if isinstance(exc, OSError) and exc.errno in _NO_SPACE_ERRORS:
-            return _space_text(_need(_incomplete(folder)))
-        logger.warning("the download of the speech model failed", exc_info=exc)
-        if isinstance(exc, urllib.error.HTTPError):
-            return SERVER_REFUSED
-        cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-        if isinstance(cause, ssl.SSLCertVerificationError):
-            return NOT_CHECKED
-        if _not_writable(exc):
-            return NOT_WRITABLE
-        lost = (ConnectionError, TimeoutError, urllib.error.URLError, http.client.HTTPException)
-        return LOST if isinstance(exc, lost) else FAILED
+
+def _reason(folder: Path, exc: Exception) -> str:
+    """The cause of a failed download, as the tool and `voice setup` say it."""
+    if isinstance(exc, _NoSpace):
+        return _space_text(exc.need)
+    if isinstance(exc, _Wrong):
+        return WRONG_FILE
+    if isinstance(exc, OSError) and exc.errno in _NO_SPACE_ERRORS:
+        return _space_text(_need(_incomplete(folder)))
+    if isinstance(exc, urllib.error.HTTPError):
+        return SERVER_REFUSED
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return NOT_CHECKED + (MAC_CERTIFICATES if platforms.system() == "macos" else "")
+    if _not_writable(exc):
+        return NOT_WRITABLE
+    lost = (ConnectionError, TimeoutError, urllib.error.URLError, http.client.HTTPException)
+    return LOST if isinstance(exc, lost) else FAILED
 
 
 def status(folder: Path, say: Say) -> int:

@@ -4,7 +4,7 @@ Linux is supported from version 1.4.0. It was checked on a real Ubuntu 26.04 des
 
 ## Install
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then sign in from your own terminal window:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/). Get your API ID and API hash first: create them at [my.telegram.org](https://my.telegram.org) with the app title `Unofficial Telegram Reader`. Then sign in from your own terminal window:
 
 ```bash
 uvx telegram-reader login

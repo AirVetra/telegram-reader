@@ -9,6 +9,9 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
+from telethon.tl import functions
+
 import tg_reader
 from tg_reader.telegram import reader
 
@@ -62,6 +65,10 @@ _ALLOWED = {
     "send_code_request",  # Telethon: ask for the login code
     "send_code",  # our own port method that wraps it
     "forward",  # Telethon: Message.forward is the read-only "forwarded from" info; forward_to sends
+    # Spec 061: data fields of a message (when it was edited, and whether the mark is hidden),
+    # not calls.
+    "edit_date",
+    "edit_hide",
 }
 
 
@@ -93,6 +100,27 @@ def _names_used(tree: ast.AST) -> list[tuple[int, str]]:
             case ast.ImportFrom() | ast.Import():
                 found.extend((node.lineno, alias.name.split(".")[-1]) for alias in node.names)
     return found
+
+
+def test_only_the_two_edit_fields_pass_and_every_other_edit_name_does_not() -> None:
+    # Spec 061. `edit_date` and `edit_hide` are data fields of a message, not calls.
+    assert not _is_write_name("edit_date") and not _is_write_name("edit_hide")
+    for name in (
+        "edit",
+        "edit_message",
+        "edit_messages",
+        "edit_dialog",
+        "edit_permissions",
+        "edit_admin",
+        "edit_folder",
+        "edit_2fa",
+        "edit_hidden",
+        "edit_date_of",
+        "edit_hide_messages",
+        "EditMessageRequest",
+        "EditDate",
+    ):
+        assert _is_write_name(name), name
 
 
 def test_reader_has_no_write_calls() -> None:
@@ -231,6 +259,13 @@ _REQUESTS_ALLOWED = {
     "SearchRequest",
     # Changed on purpose by spec 055: upgraded basic groups.
     "GetChatsRequest",
+    # Sign-in check: the same request that get_me already sends.
+    "GetUsersRequest",
+    # Spec 062: the facts of a group or channel.
+    "GetFullChannelRequest",
+    "GetFullChatRequest",
+    # Spec 062: the schedule of one chat.
+    "GetScheduledHistoryRequest",
 }
 
 
@@ -296,7 +331,26 @@ _FORBIDDEN_REQUEST_WORDS = (
     "UpdateSavedReactionTag",
     "SendReaction",
     "SendVote",
+    # Spec 062: the writes of the schedule, and Telegram's sponsored search results (their
+    # view and click reports are writes).
+    "SendScheduledMessages",
+    "DeleteScheduledMessages",
+    "Sponsored",
 )
+
+
+def test_schedule_and_sponsored_writes_are_forbidden() -> None:
+    for name in (
+        functions.messages.SendScheduledMessagesRequest.__name__,
+        functions.messages.DeleteScheduledMessagesRequest.__name__,
+        functions.contacts.GetSponsoredPeersRequest.__name__,
+        functions.messages.ViewSponsoredMessageRequest.__name__,
+        functions.messages.ClickSponsoredMessageRequest.__name__,
+    ):
+        assert any(word in name for word in _FORBIDDEN_REQUEST_WORDS), name
+        assert name not in _REQUESTS_ALLOWED, name
+    for word in ("SendScheduledMessages", "DeleteScheduledMessages", "Sponsored"):
+        assert word in _FORBIDDEN_REQUEST_WORDS, word
 
 
 def test_no_request_in_reader_has_a_write_or_paid_search_name() -> None:
@@ -488,12 +542,8 @@ _TAG_SEARCH_KEYWORDS = {
 
 
 def _search_keyword_sets(source: str) -> list[set[str | None]]:
-    """The keyword names of every `SearchRequest(...)` call in `source`."""
-    return [
-        {kw.arg for kw in node.keywords}
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Call) and _called_name(node) == "SearchRequest"
-    ]
+    """The keyword names of every message search `SearchRequest(...)` call in `source`."""
+    return [{kw.arg for kw in node.keywords} for node in _search_request_calls(source)]
 
 
 # Spec 018: the topic search (`search_topic_page`).
@@ -611,11 +661,72 @@ _CONTENT_FILTERS = {
 
 
 def _search_request_calls(source: str) -> list[ast.Call]:
+    """The calls of the message search. `contacts.SearchRequest` has the same class name and is
+    pinned on its own (spec 062)."""
     return [
         node
         for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Call) and _called_name(node) == "SearchRequest"
+        if isinstance(node, ast.Call)
+        and _called_name(node) == "SearchRequest"
+        and not ast.unparse(node.func).endswith("contacts.SearchRequest")
     ]
+
+
+# Spec 062: the exact fields of the new requests.
+_NEW_REQUEST_FIELDS = {
+    "contacts.SearchRequest": {"q", "limit"},
+    "channels.GetFullChannelRequest": {"channel"},
+    "messages.GetFullChatRequest": {"chat_id"},
+    "messages.GetScheduledHistoryRequest": {"peer", "hash"},
+}
+
+
+def _new_request_problems(source: str) -> list[str]:
+    """What is wrong with the calls of the spec 062 requests in `source`."""
+    found: dict[str, int] = {}
+    problems: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        name = ast.unparse(node.func).removeprefix("functions.")
+        if name not in _NEW_REQUEST_FIELDS:
+            continue
+        found[name] = found.get(name, 0) + 1
+        if node.args or {kw.arg for kw in node.keywords} != _NEW_REQUEST_FIELDS[name]:
+            problems.append(f"fields of {name}")
+        value = next((kw.value for kw in node.keywords if kw.arg == "hash"), None)
+        if value is not None and not (isinstance(value, ast.Constant) and value.value == 0):
+            problems.append(f"hash of {name}")
+    problems += [f"{name} {n} times" for name, n in sorted(found.items()) if n != 1]
+    return problems
+
+
+def test_new_request_fields_are_pinned() -> None:
+    source = Path(reader.__file__).read_text(encoding="utf-8")
+    assert _new_request_problems(source) == []
+    for name in _NEW_REQUEST_FIELDS:
+        assert f"functions.{name}(" in source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "functions.contacts.SearchRequest(q=w, limit=50, bots=True)",
+        "functions.channels.GetFullChannelRequest(c)",
+        "functions.messages.GetFullChatRequest(chat_id=1, extra=2)",
+        "functions.messages.GetScheduledHistoryRequest(peer=p, hash=h)",
+    ],
+)
+def test_the_field_check_sees_a_change(source: str) -> None:
+    assert _new_request_problems(source) != []
+
+
+def test_the_message_search_pins_leave_out_the_contact_search() -> None:
+    source = (
+        "functions.contacts.SearchRequest(q=words, limit=50)\n"
+        "functions.messages.SearchRequest(peer=p, q=q)\n"
+    )
+    assert _search_keyword_sets(source) == [{"peer", "q"}]
 
 
 def _keyword(call: ast.Call, name: str) -> ast.expr | None:

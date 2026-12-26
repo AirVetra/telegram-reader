@@ -16,6 +16,7 @@ from call_log_world import (
     NEW_Y,
     SECRET,
     call,
+    line,
     logged_server,
     msg,
     read_log,
@@ -25,7 +26,19 @@ from fakes import unread_chat
 
 from tg_reader.access import FolderRule
 from tg_reader.call_log import LINE_PATTERN
-from tg_reader.telegram.models import ChatInfo, ChatKind, GlobalPage, Hit, PostHit, PostsPage
+from tg_reader.telegram.models import (
+    ChatInfo,
+    ChatKind,
+    ChecklistInfo,
+    ChecklistItem,
+    DraftInfo,
+    EventInfo,
+    EventKind,
+    GlobalPage,
+    Hit,
+    PostHit,
+    PostsPage,
+)
 
 PLANTED = (
     "zebracanary",  # a word in messages and searches
@@ -40,6 +53,7 @@ PLANTED = (
     "New Client Y",
     "Anna Test",
     "test_channel",
+    "t.me",  # spec 061: a link is never written
 )
 
 
@@ -49,6 +63,9 @@ async def run_every_action(server: object, fake: object) -> None:
         ("find_chats", {"text": "zebracanary"}),
         ("read_messages", {"chat": GROUP.chat_id, "since": "2019-03-04"}),
         ("read_messages", {"chat": "@test_channel"}),
+        ("read_messages", {"chat": "https://t.me/test_channel/5"}),  # spec 061
+        ("read_around", {"chat": "https://t.me/+plantedtag"}),  # spec 061, refused
+        ("read_period", {"chat": "@test_channel", "most_viewed": 3}),  # spec 061
         ("read_messages", {"chat": SECRET.chat_id}),  # excluded
         ("read_messages", {"chat": NEW_Y.chat_id}),  # closed
         (
@@ -94,6 +111,13 @@ async def test_log_holds_no_planted_text(tmp_path: Path, caplog: pytest.LogCaptu
         )
         for n in range(25, 0, -1)
     ]
+    # Spec 061: a checklist and an event of it are read like any message; no text is logged.
+    checklist = ChecklistInfo((ChecklistItem(1, "zebracanary", True),))
+    added = EventInfo(EventKind.CHECKLIST_ADDED, added=((2, "zebracanary"),))
+    fake.messages[GROUP.chat_id][:0] = [
+        replace(msg(27, "", ANNA), event=added, service=True),
+        replace(msg(26, "", ANNA), media_label="[checklist: plantedtag]", checklist=checklist),
+    ]
     fake.global_pages[None] = GlobalPage(
         (Hit(GROUP.chat_id, when, fake.messages[GROUP.chat_id][0]),), None, True
     )
@@ -119,7 +143,7 @@ async def test_log_holds_no_planted_text(tmp_path: Path, caplog: pytest.LogCaptu
     await run_every_action(server, fake)
 
     lines = read_log(folder)
-    assert len(lines) == 19  # changed on purpose by spec 034: one folder_digest row
+    assert len(lines) == 22  # changed on purpose by spec 034 (folder_digest) and 061 (three rows)
     assert all(LINE_PATTERN.match(text) for text in lines), lines
     haystacks = {
         "the log file": (folder / "calls.log").read_text(encoding="utf-8"),
@@ -209,3 +233,19 @@ async def test_the_words_of_waiting_messages_reach_no_file(
     places += [record.getMessage() for record in caplog.records]
     planted = ("canaryword", "Waiting Canary", "7771", "8888")
     assert [word for word in planted if any(word in place for place in places)] == []
+
+
+async def test_list_chats_draft_text_log_line_has_the_count_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Spec 060, AC-15."""
+    fake = scene()
+    draft = DraftInfo("zebracanary", msg(1, "x").date, (), None, None, False)
+    fake.dialogs = [replace(ANNA, draft=draft)]
+    caplog.set_level(logging.DEBUG)
+    server, folder = logged_server(fake, tmp_path)
+
+    await call(server, "list_chats", only_drafts=True, draft_text=True)
+
+    assert read_log(folder) == [line("list_chats", "-", 1, "ok")]
+    assert "zebracanary" not in "\n".join(r.getMessage() for r in caplog.records)

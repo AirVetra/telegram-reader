@@ -442,6 +442,12 @@ _AT_NAME = re.compile(r"(?<![a-z0-9_])@([a-z0-9_]+)")
 _WRITTEN_NUMBER = re.compile(
     r"(?:(?<![a-z0-9])(c/|channel=|chat_id=)|(?<![0-9])-100)([0-9]{1,15})(?![0-9])"
 )
+# Where an address writes the number of a person or a bot: "id=N", "user_id=N", "bot_id=N",
+# and "#N" directly after the address of a web app.
+_PERSON_NUMBER = re.compile(
+    r"(?:(?<![a-z0-9_])(?:user_|bot_)?id="
+    r"|(?<![a-z0-9])web\.telegram\.org(?:/[akz])?/?#)([0-9]{1,15})(?![0-9])"
+)
 _OTHER_SCHEME = re.compile(r"(?i)[a-z][a-z0-9+.-]*:(?![0-9])")
 
 
@@ -462,6 +468,8 @@ def loose_reading(address: str) -> tuple[frozenset[str], frozenset[int]]:
         numbers.add(_CHANNEL_BASE - int(digits))
         if written == "chat_id=":  # also the number of a basic group
             numbers.add(-int(digits))
+    people = _PERSON_NUMBER.findall(text) + _PERSON_NUMBER.findall(seen)
+    numbers.update(int(digits) for digits in people)
     return frozenset(_WORD.findall(text) + _WORD.findall(seen)), frozenset(numbers)
 
 

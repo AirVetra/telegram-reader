@@ -7,7 +7,8 @@
 Telegram account with Claude Code, the Claude desktop app, and Cowork tasks that
 run on your computer. It runs on macOS, Windows and Linux desktops. It reads
 chat metadata and messages through Telegram's API; it never sends, edits,
-deletes, forwards, or marks messages as read. This is an unofficial client: it
+deletes, forwards, or marks messages as read, and it never sends, changes or deletes a
+scheduled message. This is an unofficial client: it
 is not made by Telegram and is not affiliated with Telegram.
 
 ## Privacy
@@ -52,6 +53,10 @@ If Telegram decides that an app breaks its terms, it notifies the account
 responsible for the app. It can end the API access if the problem is not fixed
 within 10 days. You sign in with an `api_id` from your account, so this could
 affect you.
+
+`search_public_chats` does not show Telegram's sponsored search results, because
+reporting that one was seen would be a write, although Telegram asks apps that offer
+this search to support them.
 
 We do not know Telegram's position on tools like this one. This section is not
 legal advice.
@@ -144,7 +149,24 @@ uv run tg-reader login
 The default flow uses a QR code. Use `uv run tg-reader login --code` if needed.
 The sign-in command must be run by you in your own terminal.
 
+If the stored sign-in stops working:
+
+- When Telegram has ended the sign-in, or the stored copy is damaged, `login` removes it,
+  keeps the app keys and starts a new sign-in.
+- When Telegram does not recognise the sign-in, `login` asks a second time after a few
+  seconds. It removes the sign-in only when the same answer comes again. A wait, a
+  time-out or a lost connection never removes it.
+- `status` in the terminal and the tools keep the sign-in and say to try again. If the
+  message stays, run `login`.
+- `logout` removes a sign-in that Telegram does not recognise from this computer, says
+  that it could not be used to sign out, and exits with a failure. If the computer still
+  shows in Telegram → Settings → Devices, end it there.
+
 ## Install from PyPI
+
+Get your API ID and API hash first: create them at [my.telegram.org](https://my.telegram.org)
+with the app title `Unofficial Telegram Reader`. On an Intel Mac the install uses a
+`cryptography` version below 49, because later versions have no ready build for it.
 
 Install the published package:
 
@@ -255,11 +277,11 @@ lists folder to Cowork.
 
 ## Tools
 
-The server exposes thirty tools. None of them changes anything in Telegram. All are
+The server exposes thirty-four tools. None of them changes anything in Telegram. All are
 read-only except `voice_model_download`, which writes the speech model files to your
 computer:
 
-- `find_chats`, `read_messages`, `read_around`, `read_replies`
+- `find_chats`, `list_chats`, `read_messages`, `read_around`, `read_replies`
 - `search_chat`, `search_all_chats`, `search_public_posts`
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
@@ -272,12 +294,19 @@ computer:
   (see "Search inside voice messages")
 - `voice_model_download`, `voice_model_status`: start that download after you say yes,
   and show whether the model is ready
+- `chat_info`: facts about one group or channel
+- `search_public_chats`: finds public groups and channels by words
+- `scheduled_messages`: your scheduled messages and reminders
 - `message_reactions`: who reacted to one message, with which reaction and when
 - `folder_digest`: the latest messages of every chat of one Telegram folder
 - `status`: call it first when another tool fails. It reports whether a sign-in
   is stored, whether the lists were found, and the server version, and says what
-  to fix. It never contacts Telegram and never shows chat names, numbers, paths
+  to fix. A list file that is there but cannot be read is named as such, not as
+  missing. It never contacts Telegram and never shows chat names, numbers, paths
   or keys.
+
+When an app connects, the reader also sends it a short text that says which tool answers
+which question, and its version.
 
 The command line also provides `status`, `dialogs`, `calls`, `voice`, and `logout`.
 
@@ -305,6 +334,93 @@ and "Dmitry" finds "Дмитрий"). Chats whose whole name equals the text com
 When no chat matches the whole text and the text has two or more words, the
 answer says so and then lists chats that hold at least one of its words of 4 or
 more letters: at most 10, with the most matching words first.
+
+### Your chats without a name
+
+`list_chats` lists your chats, newest last message first, 20 by default and at most 100.
+`chat_type` (`people`, `groups` or `channels`), `archived` and `muted` narrow the list. A
+longer list ends with a `next_part` value for the next part. Excluded and closed chats are
+never listed or counted.
+
+### Unsent drafts
+
+A draft is text that you typed in a chat and did not send, as Telegram keeps it for all
+your devices.
+
+- `list_chats` marks a chat that has a draft. With `only_drafts` it lists only such chats.
+  With `draft_text` it also shows the text, cut at 500 characters. A draft with an
+  attachment and no text shows "[media]".
+- `list_topics` does the same for the topics of a forum group. A draft that Telegram
+  reports only inside a topic is found here, not with `only_drafts`.
+- No draft of an excluded or closed chat, or of an excluded topic, is shown. In a group
+  with an excluded topic, a draft whose topic the reader cannot tell is not shown either.
+- The draft text is written to no file. The reader keeps it in memory with the chat list,
+  which is used for 60 seconds and stays in memory until it is read again or the server
+  stops.
+- The reader never writes, changes or removes a draft.
+
+### Facts about a group or channel
+
+`chat_info` shows the description, the number of members or subscribers, the linked
+discussion group or channel, slow mode and other settings of one group or channel. It is
+not for persons, bots or Saved Messages. It never names members or admins, and it never
+shows the chat's invite link as a fact.
+
+A linked chat that you excluded or have not opened shows as "a hidden chat". In the
+description, the @name or address of such a chat is replaced by the same words, and for a
+hidden linked chat also its full name and its number. A description is free text, so some
+forms are not recognized: a nickname, a part of a name, look-alike letters, a name split
+by spaces, an invite link that the admins wrote there, or the @name of an excluded chat
+that is neither in your chat list nor linked. Do not rely on this to keep a chat secret.
+
+### Finding public groups and channels
+
+`search_public_chats` finds public groups and channels by words, also ones you have not
+joined, and it joins nothing. **The words are sent to Telegram**, so use general words,
+never private text from your chats. Telegram compares them with names and @names, not with
+descriptions or posts, and it chooses the results, so the list may not be complete.
+People, bots, and excluded and closed chats are left out.
+
+### Scheduled messages and reminders
+
+`scheduled_messages` shows the messages that wait to be sent in one chat, soonest first,
+with the planned time and how often they repeat. Without a `chat` it shows the reminders
+in Saved Messages. It works only for chats you are a member of, and some chats show their
+schedule to admins only. The numbers belong to the schedule: other tools cannot use them,
+so a picture or a file in the schedule cannot be opened. When the schedule changes between
+two parts, ask again without `after_message` to see all of it. The reader never sends,
+changes or deletes a scheduled message.
+
+### Message links and message facts
+
+**A message link as `chat`.** Every tool with a `chat` input also takes a Telegram link,
+such as `https://t.me/<name>/<number>`, `tg://resolve` or a `t.me/c/...` link that the
+reader printed. A link shows a message only if you can already read the chat, or if the
+chat is public. Excluded and closed chats answer as they do for the number.
+
+- The tools that need a message number take it from the link. A different number, or
+  another topic number than the one in the link, is refused.
+- The tools that work on a whole chat do not use the message number, and the last line of
+  the answer says so.
+- Only `read_replies` opens a comment link (`?comment=`). The other tools that need a
+  message number refuse it.
+- Invite and phone links are never opened or followed. Links to a story or a sticker set
+  are refused.
+
+**Facts on a message line.** A message can have a line such as
+"views: 15234, forwards: 311, edited: 2026-12-20 11:30". Views and forwards show only on
+channel posts. The edit time is not shown when Telegram hides the edit mark, and the old
+text cannot be shown.
+
+**The most viewed posts.** `read_period` with `most_viewed` (1 to 20) gives that many
+posts of a channel for the period, most views first, each cut at 500 characters. An album
+counts as one post. At most 3,000 messages are compared, from the start of the period; at
+that limit the answer says how to go on. Views are the counts at the moment of the answer,
+so an old post had more time to collect them.
+
+**Checklists and other media.** A checklist shows its title, how many items are done, and
+each item as done or open. The reader never reads who marked an item. A story, paid media,
+a giveaway, its results and dice show as a label only, for example "[story]".
 
 ### Unread count of one chat
 

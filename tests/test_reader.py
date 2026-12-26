@@ -172,8 +172,8 @@ async def test_other_rpc_error_keeps_name() -> None:
 
 
 async def test_get_me_returns_none_when_session_ended() -> None:
-    client = MagicMock()
-    client.is_user_authorized = AsyncMock(side_effect=_rpc(errors.AuthKeyUnregisteredError))
+    client = AsyncMock(side_effect=_rpc(errors.AuthKeyUnregisteredError))
+    client.get_me = AsyncMock(return_value=None)  # what Telethon answers to any 401
     assert await TelethonReader(client).get_me() is None
 
 
@@ -196,7 +196,7 @@ async def test_get_me_fills_username() -> None:
 
 async def test_get_me_offline_is_not_none() -> None:
     client = MagicMock()
-    client.is_user_authorized = AsyncMock(side_effect=ConnectionError("x"))
+    client.get_me = AsyncMock(side_effect=ConnectionError("x"))
     with pytest.raises(Offline):
         await TelethonReader(client).get_me()
 
@@ -939,7 +939,29 @@ _POLL = types.MessageMediaPoll(
             ),
             "[contact]",
         ),
-        (types.MessageMediaDice(value=1, emoticon="x"), "[media]"),
+        # changed on purpose by spec 061: was "[media]"
+        (types.MessageMediaDice(value=1, emoticon="x"), "[dice]"),
+        # Spec 061: labels only, without a channel, price, prize or winner.
+        (types.MessageMediaStory(peer=types.PeerChannel(1), id=3), "[story]"),
+        (types.MessageMediaPaidMedia(stars_amount=50, extended_media=[]), "[paid media]"),
+        (
+            types.MessageMediaGiveaway(
+                channels=[1], quantity=5, until_date=None, prize_description="A prize", stars=9
+            ),
+            "[giveaway]",
+        ),
+        (
+            types.MessageMediaGiveawayResults(
+                channel_id=1,
+                launch_msg_id=2,
+                winners_count=1,
+                unclaimed_count=0,
+                winners=[7],
+                until_date=None,
+                prize_description="A prize",
+            ),
+            "[giveaway results]",
+        ),
         (types.MessageMediaWebPage(webpage=types.WebPageEmpty(id=1)), None),
         (types.MessageMediaEmpty(), None),
         (None, None),
@@ -1537,14 +1559,15 @@ async def test_global_page_next_cursor_uses_next_rate_and_the_last_hit() -> None
     assert page.next_cursor == SearchCursor(42, types.InputPeerChannel(777, 5), 20)
 
 
-async def test_global_page_cursor_falls_back_to_an_empty_peer_and_rate_zero() -> None:
+async def test_global_page_cursor_falls_back_to_an_empty_peer_and_the_date() -> None:
     # The hit's chat is not among the response entities: no input peer is known.
     response = types.messages.MessagesSlice(
         count=1, messages=[_raw(30, 9)], topics=[], chats=[], users=[]
     )
     page, _ = await _global(_global_client(response))
     assert isinstance(page, GlobalPage)
-    assert page.next_cursor == SearchCursor(0, types.InputPeerEmpty(), 30)
+    rate = int(_raw(30, 9).date.timestamp())
+    assert page.next_cursor == SearchCursor(rate, types.InputPeerEmpty(), 30)
 
 
 async def test_global_page_with_no_messages_has_no_cursor_but_is_not_exhausted() -> None:
