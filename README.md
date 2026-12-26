@@ -279,6 +279,9 @@ then answers: "Another Telegram Reader call is running on this computer. Nothing
 Try again in a moment." Calls that queue inside one reader each count their own 45 seconds,
 so the last one can answer much later.
 
+From version 1.13.2 `voice_text` and `attachment_text` give up their turn after the last
+download, so another app does not wait while the text is read.
+
 Versions 1.13.0 and earlier do not take turns. After you update, quit and open again every
 app and session that uses the reader.
 
@@ -675,7 +678,7 @@ recognition program by NVIDIA. It is a set of files of about 672 MB, free, store
 computer. It only turns speech into text. It is not a chat model and cannot answer you.
 
 - **When it runs:** only while a recording is being read. During that time it uses up
-  to about 1.6 GB of memory.
+  to about 1.6 GB of memory, for each app that reads a recording at that moment.
 - **How fast it is:** a short message takes a few seconds. 5 minutes of sound take about
   7 seconds on a Mac with an M4 Pro, and 30 to 44 seconds on 4-core Windows and Linux
   computers.

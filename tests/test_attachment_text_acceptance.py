@@ -9,10 +9,9 @@ The scene is `tests/attachment_scene.py` (the chat "Anna Test" of functional sec
 names its criterion. Synthetic names only; the lists live in `tmp_path`.
 """
 
-import asyncio
 import functools
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -438,6 +437,29 @@ def small_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture
+def skipped_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The waits Telegram asked for, for a server made with `skip_into`: each one moves the clock
+    of the limit at once. The limit is 10 s, less than a wait of 20 s, so a file is read only
+    when the wait does not count; the real time left is enough for a slow computer."""
+    waits: list[float] = []
+    monkeypatch.setattr(
+        service,
+        "attachment_text",
+        functools.partial(
+            service.attachment_text, budget=10.0, clock=lambda: time.monotonic() + sum(waits)
+        ),
+    )
+    return waits
+
+
+def skip_into(waits: list[float]) -> Callable[[float], Awaitable[None]]:
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    return sleep
+
+
 def delay(fake: FakeTelegram, number: int, seconds: float) -> None:
     key = (ANNA_SCENE.chat_id, number)
     fake.files[key] = FakeFile(fake.files[key].content, delay=seconds)
@@ -477,23 +499,15 @@ async def test_2_5_first_no_premium_same_block_and_no_extra_get_me(
 
 
 async def test_2_5_second_wait_of_20_seconds_is_waited_out(
-    fake: FakeTelegram, tmp_path: Path, small_budget: None
+    fake: FakeTelegram, tmp_path: Path, skipped_waits: list[float]
 ) -> None:
-    """2.5, second criterion: a wait of 20 s is waited out (scaled: 20 s sleeps 20 ms) and the
-    file is read, although the limit is 0.3 s."""
-    slept: list[float] = []
-
-    async def sleep(seconds: float) -> None:
-        slept.append(seconds)
-        await asyncio.sleep(seconds / 1000)
-
-    server = build_server(lambda _creds: fake, sleep, lists(tmp_path))
+    """2.5, second criterion: a wait of 20 s is waited out and the file is read, although the
+    limit is 10 s."""
+    server = build_server(lambda _creds: fake, skip_into(skipped_waits), lists(tmp_path))
     fake.sequences["fetch_file"] = [FloodWait(20), None]
-    began = time.monotonic()
     is_error, text = await ask(server, [71])
-    assert time.monotonic() - began < BOUND
     assert not is_error and "    Buy milk" in text.split("\n")
-    assert slept == [20] and len(fetches(fake)) == 2
+    assert skipped_waits == [20] and len(fetches(fake)) == 2
 
 
 async def test_2_5_third_wait_of_90_seconds_ends_the_call(
@@ -1039,15 +1053,14 @@ async def test_035_no_premium(office: MCPServer, office_fake: FakeTelegram) -> N
     assert "Premium" not in "\n".join(without)
 
 
-async def test_035_wait_20(office_fake: FakeTelegram, tmp_path: Path, small_budget: None) -> None:
+async def test_035_wait_20(
+    office_fake: FakeTelegram, tmp_path: Path, skipped_waits: list[float]
+) -> None:
     """AC5.2"""
-
-    async def sleep(seconds: float) -> None:
-        return None
-
-    server = build_server(lambda _creds: office_fake, sleep, lists(tmp_path))
+    server = build_server(lambda _creds: office_fake, skip_into(skipped_waits), lists(tmp_path))
     office_fake.sequences["fetch_file"] = [FloodWait(20), None]
     assert XLSX_BLOCK[-1] in await shown(server, 101)
+    assert skipped_waits == [20]
 
 
 async def test_035_wait_90(
