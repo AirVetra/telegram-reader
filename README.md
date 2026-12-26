@@ -619,10 +619,11 @@ Older messages were not searched yet. To go on, ask again with older_than 4201.
   message at most 20 MB and 5 minutes), at most 10 messages with a hit, at most 3,000
   messages looked at, under 40,000 characters. When older messages are left, the last line
   gives the value for `older_than`. If the 60 seconds are not enough for the first message,
-  the answer says up to which second it was heard. Other tools of the reader wait while a
-  call runs.
-- **What was not searched** is always said, by message number and reason. "All voice
-  messages of this chat were looked at." appears only when everything was heard.
+  the answer says up to which second it was heard, or that it took too long. Other tools
+  of the reader wait while a call runs.
+- **What was not searched** is always said with the reason: the first 10 messages by
+  number, then a count. "All voice messages of this chat were looked at." appears only when
+  everything in that call was heard. After several calls, check the earlier answers too.
 - **Kept text:** the voice text stays in the memory of the running reader, so a second
   search over the same messages downloads and listens to nothing. It is kept for one
   account, at most 2,000,000 characters, each entry for at most 60 minutes after its last
