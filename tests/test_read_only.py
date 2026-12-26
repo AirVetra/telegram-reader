@@ -255,6 +255,9 @@ _REQUESTS_ALLOWED = {
     "ResolveUsernameRequest",
     "SearchGlobalRequest",
     "SearchPostsRequest",
+    # Changed on purpose by spec 065: the number of free word
+    # searches left, a read. Pinned to one call with `query` only, below.
+    "CheckSearchPostsFloodRequest",
     "GetSavedReactionTagsRequest",
     "SearchRequest",
     # Changed on purpose by spec 055: upgraded basic groups.
@@ -283,12 +286,189 @@ def _client_attributes_and_requests(source: str) -> tuple[set[str], set[str]]:
     return attrs, requests
 
 
+# Spec 065: so that Telethon never sends a search by words a second
+# time, one function sets two private settings for its own request and puts them back. These
+# are no general allowance: `_library_setting_problems` refuses every other use.
+_SEND_ONCE_FUNCTION = "search_posts_words_page"
+_SEND_ONCE_ATTRS = {"_request_retries", "_sender"}
+# setting -> what may be assigned: the value that stops a re-send, or the saved old value
+_SEND_ONCE_VALUES = {
+    "self._client._request_retries": ("0", "retries"),
+    "self._client._sender._auto_reconnect": ("False", "reconnect"),
+}
+# The state of the connection, only read, to send nothing while there is none.
+_SEND_ONCE_READS = ("self._client._sender._reconnecting", "self._client._sender._user_connected")
+# Private names of the library that no other place may reach, also not by a built name.
+_LIBRARY_NAMES = {
+    "_request_retries",
+    "_sender",
+    "_auto_reconnect",
+    "_reconnecting",
+    "_user_connected",
+    "_send_queue",
+}
+# Ways to set an attribute without writing its name, so without the guards seeing it.
+_HIDDEN_SETTERS = {"setattr", "delattr", "vars", "__dict__", "__setattr__", "__delattr__"}
+_SENDS = ("self._client", "self._posts_response")
+_LOOPS = (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp, ast.GeneratorExp)
+
+
+def _library_setting_problems(source: str) -> list[str]:
+    """Every use of the library's private names that is not the one of the send-once function,
+    every hidden way to set an attribute, and a second send in that function."""
+    tree = ast.parse(source)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    saved = {values[1]: setting for setting, values in _SEND_ONCE_VALUES.items()}
+    problems: list[str] = []
+
+    def owner(node: ast.AST) -> str | None:
+        while node in parents and not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            node = parents[node]
+        return getattr(node, "name", None)
+
+    def refuse(node: ast.AST) -> None:
+        line = getattr(node, "lineno", 0)
+        problems.append(f"line {line}: {ast.unparse(parents.get(node, node))}")
+
+    for node in ast.walk(tree):
+        match node:
+            case ast.Name(id=name) | ast.Attribute(attr=name) if name in _HIDDEN_SETTERS:
+                refuse(node)
+            case ast.Constant(value=str(name)) if name in _LIBRARY_NAMES | _HIDDEN_SETTERS:
+                call = parents[node]
+                if not (
+                    owner(node) == _SEND_ONCE_FUNCTION
+                    and isinstance(call, ast.Call)
+                    and ast.unparse(call.func) == "hasattr"
+                    and ast.unparse(call.args[0]) in ("self._client", "self._client._sender")
+                ):
+                    refuse(node)
+        if not isinstance(node, ast.Attribute) or node.attr not in _LIBRARY_NAMES:
+            continue
+        text = ast.unparse(node)
+        parent = parents[node]
+        if owner(node) != _SEND_ONCE_FUNCTION:
+            ok = False
+        elif text == "self._client._sender":  # only as the holder of the three names
+            allowed = (*_SEND_ONCE_VALUES, *_SEND_ONCE_READS)
+            ok = (isinstance(parent, ast.Attribute) and ast.unparse(parent) in allowed) or (
+                isinstance(parent, ast.Call)
+                and ast.unparse(parent.func) == "hasattr"
+                and parent.args[0] is node
+            )
+        elif text in _SEND_ONCE_READS:  # only asked in a condition
+            ok = isinstance(node.ctx, ast.Load) and isinstance(parent, ast.BoolOp | ast.UnaryOp)
+        elif text not in _SEND_ONCE_VALUES:
+            ok = False
+        elif isinstance(node.ctx, ast.Store):
+            ok = (
+                isinstance(parent, ast.Assign)
+                and parent.targets == [node]
+                and ast.unparse(parent.value) in _SEND_ONCE_VALUES[text]
+            )
+        else:  # a read only saves the old value under its one name
+            ok = isinstance(parent, ast.Assign) and [ast.unparse(t) for t in parent.targets] == [
+                _SEND_ONCE_VALUES[text][1]
+            ]
+        if not ok:
+            refuse(node)
+
+    for function in ast.walk(tree):
+        if not (
+            isinstance(function, ast.AsyncFunctionDef) and function.name == _SEND_ONCE_FUNCTION
+        ):
+            continue
+        # The saved names hold nothing but the old values.
+        for bound in ast.walk(function):
+            if not (isinstance(bound, ast.Name) and isinstance(bound.ctx, ast.Store)):
+                continue
+            assign = parents[bound]
+            if bound.id in saved and not (
+                isinstance(assign, ast.Assign) and ast.unparse(assign.value) == saved[bound.id]
+            ):
+                refuse(bound)
+        # One send, and not in a loop.
+        sends = [
+            call
+            for call in ast.walk(function)
+            if isinstance(call, ast.Call) and ast.unparse(call.func) in _SENDS
+        ]
+        if len(sends) > 1:
+            problems.append(f"{len(sends)} sends in {_SEND_ONCE_FUNCTION}")
+        for send in sends:
+            above: ast.AST = send
+            while above is not function:
+                above = parents[above]
+                if isinstance(above, _LOOPS):
+                    refuse(send)
+    return problems
+
+
 def test_reader_uses_only_allowlisted_telethon_calls() -> None:
-    attrs, requests = _client_attributes_and_requests(
-        Path(reader.__file__).read_text(encoding="utf-8")
-    )
-    assert attrs - _CLIENT_ALLOWED == set()
+    source = Path(reader.__file__).read_text(encoding="utf-8")
+    attrs, requests = _client_attributes_and_requests(source)
+    # Changed on purpose by spec 065: was `== set()`; the two extra names are pinned below.
+    assert attrs - _CLIENT_ALLOWED == _SEND_ONCE_ATTRS
     assert requests - _REQUESTS_ALLOWED == set()
+    assert _library_setting_problems(source) == []
+
+
+_SEND_ONCE_BODY = """
+async def {name}(self):
+    hasattr(self._client._sender, "_auto_reconnect")
+    if self._client._sender._reconnecting or not self._client._sender._user_connected:
+        return
+    retries = self._client._request_retries
+    reconnect = self._client._sender._auto_reconnect
+    self._client._request_retries = 0
+    self._client._sender._auto_reconnect = False
+    self._client._request_retries = retries
+    self._client._sender._auto_reconnect = reconnect
+    await self._posts_response(request)
+"""
+
+
+def test_the_send_once_settings_are_refused_in_any_other_function() -> None:
+    assert _library_setting_problems(_SEND_ONCE_BODY.format(name=_SEND_ONCE_FUNCTION)) == []
+    other = _library_setting_problems(_SEND_ONCE_BODY.format(name="search_posts_page"))
+    assert len(other) == 15  # every use in the body, the sender inside an attribute too
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "self._client._request_retries = 9",
+        "self._client._request_retries = reconnect",
+        "self._client._sender._auto_reconnect = True",
+        "self._client._sender.send(request)",
+        "sender = self._client._sender",
+        "other = self._client._request_retries",
+        "self._client._sender = None",
+        "retries = 9",
+        "self._client._request_retries += 1",
+        "for self._client._request_retries in (9,): pass",
+        "for self._client._sender._auto_reconnect in (True,): pass",
+        "with x() as self._client._sender._auto_reconnect: pass",
+        "self._client._request_retries, a = 9, 1",
+        "for retries in (9,): pass",
+        "self._client._sender._send_queue.append(request)",
+        "queue = self._client._sender._send_queue",
+        "self._client._sender._reconnecting = False",
+        "me = self; me._client._request_retries = 9",
+        "getattr(self._client, '_sender').send(request)",
+        "await self._client(request)",
+        "await self._posts_response(request)",
+        "for _ in (1, 2): await self._posts_response(request)",
+        "request.__dict__.update(query='x')",
+        "request.__dict__['hash' + 'tag'] = 'x'",
+        "setattr(request, 'allow_paid_' + 'stars', 1)",
+        "vars(request).update(query='x')",
+        "object.__setattr__(request, 'que' + 'ry', 'x')",
+    ],
+)
+def test_the_send_once_check_sees_another_use(line: str) -> None:
+    source = _SEND_ONCE_BODY.format(name=_SEND_ONCE_FUNCTION) + f"    {line}\n"
+    assert _library_setting_problems(source) != []
 
 
 def test_allowlist_check_sees_a_join_request() -> None:
@@ -321,7 +501,6 @@ _FORBIDDEN_REQUEST_WORDS = (
     "Join",
     "Leave",
     "ReadHistory",
-    "CheckSearchPostsFlood",
     "ReadMentions",
     "ReadReactions",
     "ReadMessageContents",
@@ -416,6 +595,8 @@ def test_forbidden_request_words_catch_the_real_tag_changing_requests() -> None:
 
 
 _POSTS_KEYWORDS = {"offset_rate", "offset_peer", "offset_id", "limit", "hashtag"}
+# Spec 065: a search by words has the same paging keywords and `query` instead of `hashtag`.
+_WORD_POSTS_KEYWORDS = (_POSTS_KEYWORDS - {"hashtag"}) | {"query"}
 
 
 def _search_posts_keyword_sets(source: str) -> list[set[str | None]]:
@@ -455,9 +636,32 @@ def _query_assignments(source: str) -> list[int]:
     return lines
 
 
-def test_reader_sends_search_posts_with_exactly_the_hashtag_keywords() -> None:
+def test_reader_sends_search_posts_with_exactly_the_hashtag_or_the_word_keywords() -> None:
+    # Changed on purpose by spec 065. Was: [_POSTS_KEYWORDS].
     found = _search_posts_keyword_sets(Path(reader.__file__).read_text(encoding="utf-8"))
-    assert found == [_POSTS_KEYWORDS]
+    assert found == [_POSTS_KEYWORDS, _WORD_POSTS_KEYWORDS]
+
+
+def _flood_check_calls(source: str) -> list[tuple[int, set[str | None]]]:
+    """Positional count and keyword names of every `CheckSearchPostsFloodRequest(...)` call."""
+    return [
+        (len(node.args), {kw.arg for kw in node.keywords})
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and _called_name(node) == "CheckSearchPostsFloodRequest"
+    ]
+
+
+def test_the_free_search_question_is_one_call_with_query_only() -> None:
+    source = Path(reader.__file__).read_text(encoding="utf-8")
+    assert _flood_check_calls(source) == [(0, {"query"})]
+
+
+def test_the_free_search_question_check_sees_a_change() -> None:
+    source = (
+        "functions.channels.CheckSearchPostsFloodRequest(q)\n"
+        "CheckSearchPostsFloodRequest(query=q, **extra)\n"
+    )
+    assert _flood_check_calls(source) == [(1, set()), (0, {"query", None})]
 
 
 _OUTBOX_READ_KEYWORDS = {"peer", "msg_id"}

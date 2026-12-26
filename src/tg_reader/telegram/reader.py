@@ -24,7 +24,11 @@ from telethon.tl import functions, types
 
 from tg_reader.access import FolderRule, Readable
 from tg_reader.errors import (
+    LOST_IN_SEARCH,
+    POSTS_WORDS_CANNOT_SEND_ONCE,
+    POSTS_WORDS_NEED_PREMIUM,
     PUBLIC_SEARCH_TOO_SHORT,
+    SEARCH_NOT_SENT,
     ApiKeysRejected,
     ChatFactsRefused,
     ChatNotFound,
@@ -109,6 +113,7 @@ from tg_reader.telegram.models import (
     PostHit,
     PostsCursor,
     PostsPage,
+    PostsQuota,
     PublicChat,
     QrToken,
     ReactionCountFacts,
@@ -387,6 +392,22 @@ class TelegramPort(Protocol):
         """
         ...
 
+    async def posts_quota(self, words: str) -> PostsQuota | None:
+        """How many free searches of public posts by words are left, asked before a new
+        search for `words` (one request, a read; spec 065). `None`: the answer is not clear.
+        Raises `InvalidInput` without Telegram Premium, `SessionEnded` if the sign-in ended.
+        """
+        ...
+
+    async def search_posts_words_page(
+        self, words: str, *, cursor: PostsCursor | None, limit: int
+    ) -> PostsPage:
+        """One page of Telegram's public post search by words (one request, words only, no
+        hashtag). Never joins, never pays; raises as `search_posts_page`, and `InvalidInput`
+        without Telegram Premium.
+        """
+        ...
+
     async def outbox_read_date(self, chat_id: int, message_id: int) -> OutboxRead:
         """When the person of `chat_id` read the owner's message `message_id` (spec 022; one
         request, a read). Expected refusals give `OutboxRead(None)` (or `owner_blocked`); a
@@ -644,6 +665,30 @@ def _is_paid_refusal(exc: errors.RPCError) -> bool:
     return exc.code == 402 or bool(_PAID_WORDS.search(str(exc.message or "")))
 
 
+def _needs_premium(exc: errors.RPCError) -> bool:
+    return isinstance(exc, errors.PremiumAccountRequiredError) or (
+        "PREMIUM_ACCOUNT_REQUIRED" in str(exc.message or "")
+    )
+
+
+def _is_count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _posts_quota(answer: object) -> PostsQuota | None:
+    """Telegram's numbers for word searches, or `None` when any of them is not clear."""
+    if not isinstance(answer, types.SearchPostsFlood):
+        return None
+    total, remains = answer.total_daily, answer.remains
+    free, till = answer.query_is_free, answer.wait_till
+    if not (_is_count(total) and _is_count(remains) and (free is None or type(free) is bool)):
+        return None
+    if till is not None and not _is_count(till):
+        return None
+    moment = None if till is None else datetime.datetime.fromtimestamp(till, datetime.UTC)
+    return PostsQuota(total, remains, bool(free), moment)
+
+
 @asynccontextmanager
 async def _translating() -> AsyncIterator[None]:
     try:
@@ -659,6 +704,9 @@ async def _translating() -> AsyncIterator[None]:
         raise translated from exc
 
 
+# Seconds for one search by words. Telethon can lose a queued request without ending it, so the
+# wait needs its own limit (spec 065).
+WORD_SEARCH_TIMEOUT = 20.0
 GROUP_LOOKUP_BATCH = 100  # numbers in one `messages.getChats` (our choice, spec 055)
 GROUP_LOOKUP_TIMEOUT = 10  # seconds for one answer
 _INVALID_NUMBER = (errors.ChatIdInvalidError, errors.PeerIdInvalidError)
@@ -1548,9 +1596,92 @@ class TelethonReader:
             limit=limit,
             hashtag=hashtag,
         )
+        response = await self._posts_response(request, cursor, words=False)
+        flood = getattr(response, "search_flood", None)
+        if (
+            flood is not None
+            and flood.remains == 0
+            and not flood.query_is_free
+            and not getattr(response, "messages", ())
+        ):
+            raise PaidSearchRefused("PaidSearchRefused")
+        return self._posts_page(response, words=False)
+
+    async def posts_quota(self, words: str) -> PostsQuota | None:
+        request = functions.channels.CheckSearchPostsFloodRequest(query=words)
         async with _translating():
             try:
                 response = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except errors.RPCError as exc:
+                if _needs_premium(exc):
+                    raise InvalidInput(POSTS_WORDS_NEED_PREMIUM) from exc
+                raise
+        return _posts_quota(response)
+
+    async def search_posts_words_page(
+        self, words: str, *, cursor: PostsCursor | None, limit: int
+    ) -> PostsPage:
+        request = functions.channels.SearchPostsRequest(
+            offset_rate=cursor.rate if cursor else 0,
+            offset_peer=cursor.peer if cursor else types.InputPeerEmpty(),
+            offset_id=cursor.offset_id if cursor else 0,
+            limit=limit,
+            query=words,
+        )
+        # A search by words may use one of few free searches, so Telethon must not send it a
+        # second time by itself: no retry after a server error (`_request_retries`) and no
+        # re-send after a reconnect (`_auto_reconnect`), for this request only (spec 065).
+        # A Telethon without these private settings gets no search at all.
+        if not (
+            hasattr(self._client, "_request_retries")
+            and hasattr(self._client, "_sender")
+            and hasattr(self._client._sender, "_auto_reconnect")
+            and hasattr(self._client._sender, "_reconnecting")
+            and hasattr(self._client._sender, "_user_connected")
+        ):
+            raise InvalidInput(POSTS_WORDS_CANNOT_SEND_ONCE)
+        # With a lost connection Telethon would queue the request and, with no reconnect,
+        # never end it. Nothing is sent yet, so say that.
+        if self._client._sender._reconnecting or not self._client._sender._user_connected:
+            raise Offline(SEARCH_NOT_SENT)
+        retries = self._client._request_retries
+        reconnect = self._client._sender._auto_reconnect
+        try:
+            try:
+                self._client._request_retries = 0
+                self._client._sender._auto_reconnect = False
+                async with asyncio.timeout(WORD_SEARCH_TIMEOUT):
+                    response = await self._posts_response(request, cursor, words=True)
+            finally:
+                self._client._request_retries = retries
+                self._client._sender._auto_reconnect = reconnect
+        except NotAnswering:
+            raise
+        # A request that got no answer can still be in Telethon's queue, and a reconnect would
+        # send it later. Closing the connection for good prevents that.
+        except (Offline, TimeoutError, asyncio.IncompleteReadError) as exc:
+            await self._client.disconnect()
+            raise Offline(LOST_IN_SEARCH) from exc
+        except asyncio.CancelledError as exc:
+            await self._client.disconnect()
+            # Without a reconnect Telethon cancels the waiting request when a ping gets no
+            # answer. A cancel of this task is not that, and goes on.
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            raise Offline(LOST_IN_SEARCH) from exc
+        # No guard on `remains == 0` with no post, as for a hashtag: here that is also what
+        # the last free search looks like when nothing matches, or a later page.
+        return self._posts_page(response, words=True)
+
+    async def _posts_response(
+        self, request: Any, cursor: PostsCursor | None, *, words: bool
+    ) -> Any:
+        async with _translating():
+            try:
+                return await self._client(request)
             except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
             except errors.OffsetPeerIdInvalidError as exc:
@@ -1564,25 +1695,24 @@ class TelethonReader:
                     raise NextPartExpired(type(exc).__name__.removesuffix("Error")) from exc
                 raise
             except errors.RPCError as exc:
+                if words and _needs_premium(exc):
+                    raise InvalidInput(POSTS_WORDS_NEED_PREMIUM) from exc
                 if _is_paid_refusal(exc):
                     raise PaidSearchRefused("PaidSearchRefused") from exc
                 raise
-        flood = getattr(response, "search_flood", None)
-        if (
-            flood is not None
-            and flood.remains == 0
-            and not flood.query_is_free
-            and not getattr(response, "messages", ())
-        ):
-            raise PaidSearchRefused("PaidSearchRefused")
+
+    def _posts_page(self, response: Any, *, words: bool) -> PostsPage:
+        quota = _posts_quota(getattr(response, "search_flood", None))
         entities = {
             utils.get_peer_id(x): x
             for x in (*getattr(response, "users", ()), *getattr(response, "chats", ()))
         }
         hits: list[PostHit] = []
         last: Any = None
+        empty = 0
         for msg in getattr(response, "messages", ()):
             if isinstance(msg, types.MessageEmpty):
+                empty = int(msg.id)
                 continue
             _finish_init(self._client, msg, entities)
             last = msg
@@ -1600,12 +1730,15 @@ class TelethonReader:
             )
             hits.append(PostHit(chat, msg.date, _message_info(msg, None)))
         if not isinstance(response, types.messages.MessagesSlice):
-            return PostsPage(tuple(hits), None, True)
+            return PostsPage(tuple(hits), None, True, quota)
         next_cursor = None
         if last is not None:
             rate = int(response.next_rate or 0) or int(last.date.timestamp())
             next_cursor = PostsCursor(rate, last.input_chat or types.InputPeerEmpty(), int(last.id))
-        return PostsPage(tuple(hits), next_cursor, False)
+        elif words and empty and response.next_rate:
+            # A page of only empty messages still has posts behind it (spec 065).
+            next_cursor = PostsCursor(int(response.next_rate), types.InputPeerEmpty(), empty)
+        return PostsPage(tuple(hits), next_cursor, False, quota)
 
     async def outbox_read_date(self, chat_id: int, message_id: int) -> OutboxRead:
         peer = self._peers.get(chat_id)

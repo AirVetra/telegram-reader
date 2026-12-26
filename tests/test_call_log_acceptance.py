@@ -30,7 +30,7 @@ from fakes import FakeTelegram, unread_chat
 
 from tg_reader.commands import calls, status
 from tg_reader.errors import FloodWait
-from tg_reader.telegram.models import ChatKind, GlobalPage, Hit, PostHit, PostsPage
+from tg_reader.telegram.models import ChatKind, GlobalPage, Hit, PostHit, PostsPage, PostsQuota
 from tg_reader.terminal import Terminal
 
 WHEN = datetime.datetime(2026, 12, 17, 9, 0, tzinfo=datetime.UTC)
@@ -155,6 +155,24 @@ async def test_hashtag_search_holds_no_hashtag(tmp_path: Path) -> None:
     await call(server, "search_public_posts", hashtag="news")
     assert read_log(folder) == ["2026-12-18 14:03:22 | search_public_posts | - | 1 | ok"]
     assert "news" not in whole(folder)
+
+
+async def test_word_search_holds_neither_the_words_nor_the_mark(tmp_path: Path) -> None:
+    """Spec 065, criterion 9."""
+    fake = scene()
+    fake.posts_pages[None] = PostsPage(
+        tuple(PostHit(CHANNEL, WHEN, msg(n, "text", CHANNEL)) for n in (9, 8)), None, True
+    )
+    server, folder = logged_server(fake, tmp_path)
+    first = await server.call_tool("search_public_posts", {"words": "zebracanary", "limit": 1})
+    mark = first.content[0].text.split('with "')[1].split('"')[0]
+    fake.quota = PostsQuota(10, 9, True, None)  # the repeat of the first request is free
+    await call(server, "search_public_posts", words="zebracanary", next_part=mark)
+    assert read_log(folder) == [
+        "2026-12-18 14:03:22 | search_public_posts | - | 1 | ok",
+        "2026-12-18 14:03:22 | search_public_posts | - | 1 | ok",
+    ]
+    assert "zebracanary" not in whole(folder) and mark not in whole(folder)
 
 
 async def test_a_wait_gives_error_and_zero(tmp_path: Path) -> None:

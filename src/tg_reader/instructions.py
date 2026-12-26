@@ -17,7 +17,7 @@ Which tool answers which question:
 - Who waits for me, and for whom do I wait? waiting_chats (per_chat 3 adds the messages); unanswered_chats and sent_chats give one side each.
 - Where was I mentioned in a group and did not answer? unanswered_mentions.
 - Read one chat: read_messages (newest), read_period (a time span), read_around (around one message), read_replies (replies and channel comments), list_topics (topics of a forum group).
-- Search: search_chat (one chat), search_all_chats (all chats), search_in_files (inside documents), search_in_voice (spoken words), search_public_posts (public channels, one hashtag).
+- Search: search_chat (one chat), search_all_chats (all chats), search_in_files (inside documents), search_in_voice (spoken words), search_public_posts (public channels, one hashtag or words).
 - Open what a message holds: attachment_text (file), voice_text (voice, round video, audio), view_picture (picture), message_reactions, poll_voters.
 - Who is active in a chat? people_counts.
 - Saved Messages by tag: saved_tags, saved_by_tag.

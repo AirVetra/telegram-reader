@@ -488,7 +488,7 @@ class CommonChatsPage:
 
 @dataclass(frozen=True)
 class PostsCursor:
-    """The start of a Telegram page of hashtag posts. Opaque to the service."""
+    """The start of a Telegram page of public posts. Opaque to the service."""
 
     rate: int
     peer: Any = field(repr=False)  # InputPeerChannel of the last hit, or InputPeerEmpty
@@ -505,10 +505,21 @@ class PostHit:
 
 
 @dataclass(frozen=True)
+class PostsQuota:
+    """Telegram's numbers for the free searches of public posts by words (spec 065)."""
+
+    total_daily: int
+    remains: int
+    free: bool  # this search uses no free search
+    next_free_at: datetime.datetime | None
+
+
+@dataclass(frozen=True)
 class PostsPage:
     hits: tuple[PostHit, ...]
     next_cursor: PostsCursor | None
     exhausted: bool  # Telegram has no more pages (a non-slice response)
+    quota: PostsQuota | None = None  # what this answer said about free searches, if clearly
 
 
 @dataclass(frozen=True, slots=True)

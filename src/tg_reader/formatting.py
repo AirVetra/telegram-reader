@@ -1190,15 +1190,31 @@ def search_public_posts_answer(result: SearchPostsResult) -> Answer:
     """The `search_public_posts` answer: header and blocks, or a text without header.
 
     The closing mark is `seal(position)`: right after the last shown result when the 40,000
-    character cap left results out, else where the loop stopped.
+    character cap left results out, else where the loop stopped. A search by words ends with
+    the free searches left, when known (spec 065); the room for that line is kept free.
     """
+    free = None if result.free is None else errors.free_word_searches_left(*result.free)
+    # The last lines: why the search stopped early, then the free searches (spec 065).
+    left = "\n".join(line for line in (result.stopped, free) if line) or None
     if not result.shown:
         if result.more and result.continue_from is not None:
-            text = errors.no_public_posts_in_time(result.tag, result.seal(result.continue_from))
-            return Answer(text, 0)
-        if result.next_part_given:
-            return Answer(errors.no_more_public_posts(result.tag), 0)
-        return Answer(errors.no_public_posts(result.tag), 0)
+            mark = result.seal(result.continue_from)
+            if result.by_words:
+                text = errors.no_public_posts_for_words_in_time(mark)
+            else:
+                text = errors.no_public_posts_in_time(result.tag, mark)
+        elif result.by_words and result.stopped:  # posts may exist: never "none found"
+            text = errors.NO_PUBLIC_POSTS_FOR_WORDS_SO_FAR
+        elif result.next_part_given:
+            if result.by_words:
+                text = errors.NO_MORE_PUBLIC_POSTS_FOR_WORDS
+            else:
+                text = errors.no_more_public_posts(result.tag)
+        elif result.by_words:
+            text = errors.NO_PUBLIC_POSTS_FOR_WORDS
+        else:
+            text = errors.no_public_posts(result.tag)
+        return Answer(text if left is None else f"{text}\n{left}", 0)
     items = result.shown
 
     def closing(shown: int) -> str:
@@ -1206,8 +1222,15 @@ def search_public_posts_answer(result: SearchPostsResult) -> Answer:
             return errors.more_public_posts(result.seal(items[shown - 1].resume))
         return errors.more_public_posts(result.seal(result.continue_from))
 
-    reserve = 2 + len(closing(1)) + _CLOSING_MARGIN
-    return _answer_counted([_post_block(item) for item in items], result.more, closing, reserve)
+    room = 0 if left is None else 2 + len(left)
+    reserve = 2 + len(closing(1)) + _CLOSING_MARGIN + room
+    blocks = [_post_block(item) for item in items]
+    answer = _answer_counted(blocks, result.more, closing, reserve)
+    if left is None:
+        return answer
+    # Right under the next-part line; on its own paragraph when there is none.
+    gap = "\n" if result.more or answer.shown < len(items) else "\n\n"
+    return Answer(f"{answer.text}{gap}{left}", answer.shown)
 
 
 def saved_tags_text(result: SavedTagsResult) -> str:

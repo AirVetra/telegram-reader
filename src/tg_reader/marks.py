@@ -1,5 +1,9 @@
 """The next-part mark of the public post search (tech spec 2.7). Standard library only.
 
+The version byte says which search the mark belongs to: 1 by hashtag (spec 004), 2 by words
+(spec 065). It is under the HMAC, so a mark of one kind never works for the other, also when
+the text is the same.
+
 Plain: version and tag only. Sealed: rate, offset id, skip and the page-start peer (the peer can
 be an excluded chat; the other fields could show how many hits were dropped). Seal = XOR with an
 HMAC-SHA256 counter keystream, plus an HMAC tag over the whole record. The key comes from the
@@ -16,7 +20,8 @@ import struct
 import unicodedata
 from dataclasses import dataclass, field
 
-VERSION = 1
+VERSION = 1  # hashtag
+WORDS_VERSION = 2
 _LABEL = b"tg-reader next-part mark v1"
 _SEALED = struct.Struct(">qqI?qq")  # rate, offset id, skip, peer present, channel id, access hash
 _NONCE = 8
@@ -28,7 +33,7 @@ class MarkInvalid(ValueError):
 
 
 class MarkOtherSearch(ValueError):
-    """The mark was made for another hashtag: "belongs to another search"."""
+    """The mark was made for another hashtag or words: "belongs to another search"."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +44,7 @@ class MarkData:
     skip: int
     peer_channel_id: int | None = field(default=None, repr=False)  # None: InputPeerEmpty start
     peer_access_hash: int | None = field(default=None, repr=False)
+    words: bool = False  # the tag holds the words of a search by words
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,10 +53,21 @@ class ParsedMark:
 
     tag: str
     record: bytes = b""
+    words: bool = False
 
 
 def normalize_tag(tag: str) -> str:
     return unicodedata.normalize("NFC", tag).removeprefix("#").casefold()
+
+
+def normalize_words(words: str) -> str:
+    """What makes two word searches the same one: trimmed, NFC, case folded. A "#" stays."""
+    folded = unicodedata.normalize("NFC", words.strip()).casefold()
+    return unicodedata.normalize("NFC", folded)
+
+
+def _normalize(tag: str, words: bool) -> str:
+    return normalize_words(tag) if words else normalize_tag(tag)
 
 
 def _key(session: str) -> bytes:
@@ -71,7 +88,7 @@ def _xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
 
 def seal(data: MarkData, session: str) -> str:
     key, nonce = _key(session), os.urandom(_NONCE)
-    tag = normalize_tag(data.tag).encode()
+    tag = _normalize(data.tag, data.words).encode()
     sealed = _SEALED.pack(
         data.rate,
         data.offset_id,
@@ -80,17 +97,18 @@ def seal(data: MarkData, session: str) -> str:
         data.peer_channel_id or 0,
         data.peer_access_hash or 0,
     )
-    body = bytes([VERSION]) + len(tag).to_bytes(2, "big") + tag + nonce + _xor(key, nonce, sealed)
+    version = WORDS_VERSION if data.words else VERSION
+    body = bytes([version]) + len(tag).to_bytes(2, "big") + tag + nonce + _xor(key, nonce, sealed)
     return base64.urlsafe_b64encode(body + _mac(key, body)).rstrip(b"=").decode()
 
 
-def parse(text: str, expected_tag: str) -> ParsedMark:
-    """Check base64, version, shape and tag. No key needed, so it runs before sign-in."""
+def parse(text: str, expected_tag: str, *, words: bool = False) -> ParsedMark:
+    """Check base64, version, shape, kind and tag. No key needed, so it runs before sign-in."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", text):
         raise MarkInvalid("bad mark")
     try:
         raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-        if raw[0] != VERSION:
+        if raw[0] not in (VERSION, WORDS_VERSION):
             raise ValueError("version")
         n = int.from_bytes(raw[1:3], "big")
         tag = raw[3 : 3 + n].decode()
@@ -99,9 +117,9 @@ def parse(text: str, expected_tag: str) -> ParsedMark:
             raise ValueError("length")
     except (binascii.Error, ValueError, IndexError, struct.error) as exc:
         raise MarkInvalid("bad mark") from exc
-    if tag != normalize_tag(expected_tag):
+    if (raw[0] == WORDS_VERSION) != words or tag != _normalize(expected_tag, words):
         raise MarkOtherSearch
-    return ParsedMark(tag, raw)
+    return ParsedMark(tag, raw, words)
 
 
 def unseal(parsed: ParsedMark, session: str) -> MarkData:
@@ -121,4 +139,5 @@ def unseal(parsed: ParsedMark, session: str) -> MarkData:
         skip,
         channel if present else None,
         access if present else None,
+        parsed.words,
     )

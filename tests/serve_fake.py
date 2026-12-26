@@ -68,6 +68,10 @@ class _ReportTelegram(FakeTelegram):
             return self.dinner
         return await super().search_global_page(words, **kwargs)
 
+    async def search_posts_words_page(self, words: str, **kwargs: Any) -> Any:
+        self._record("search_posts_words_page", words, kwargs["cursor"], kwargs["limit"])
+        return self.posts_words
+
     async def search_posts_page(self, hashtag: str, **kwargs: Any) -> Any:
         if hashtag == "starship":
             self._record("search_posts_page", hashtag, kwargs["cursor"], kwargs["limit"])
@@ -106,6 +110,7 @@ def main() -> None:
         PostHit,
         PostsCursor,
         PostsPage,
+        PostsQuota,
         SearchCursor,
     )
 
@@ -211,6 +216,10 @@ def main() -> None:
     )  # fmt: skip
     star_joined = ChatInfo(-1001000000102, ChatKind.CHANNEL, "Test Joined", "test_joined", False)
     fake.dialogs.append(star_joined)
+    # Spec 065: a search by words finds one post; Telegram had 3 free searches of 10.
+    fake.quota = PostsQuota(10, 3, False, None)
+    fake.posts_words = PostsPage((_post(star_open, 21, "a post found by words"),), None, True)
+
     fake.posts_starship = PostsPage(
         (
             _post(star_open, 11, "starship test flight #starship"),
