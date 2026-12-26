@@ -23,6 +23,9 @@ async def test_two_parts_then_drafts(tmp_path: Path) -> None:
         **os.environ,
         "PYTHONPATH": str(SCRIPT.parent),
         "PYTHONUNBUFFERED": "1",
+        # `tg-reader` sets UTF-8 for its output, and this script starts without it. On Windows
+        # the "…" of a log line would come in the local encoding, which pytest cannot read.
+        "PYTHONIOENCODING": "utf-8",
         "TG_FAKE_LIST_SCENE": "1",
         "TG_FAKE_EXCLUDED_LIST": str(lists / "excluded-chats.txt"),
         "TG_FAKE_READER_LOG_DIR": str(log_dir),
