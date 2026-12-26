@@ -1318,6 +1318,7 @@ def main() -> None:
                 "unanswered_mentions",  # spec 031
                 "folder_digest",  # spec 034
                 "search_in_files",  # spec 052
+                "search_in_voice",  # spec 057
             }
         ),
     )  # fmt: skip

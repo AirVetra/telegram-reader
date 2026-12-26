@@ -26,6 +26,7 @@ class Spoken:
     gaps: bool = False
     tracks: list["Spoken"] = field(default_factory=list)  # spec 049: one for each sound track
     stated: tuple[voice.Track, ...] = ()  # what the file states about them
+    pieces: tuple[tuple[float, str], ...] = ()  # spec 057: (end second, text); else one
 
 
 class Clock:
@@ -77,12 +78,15 @@ class FakeSession:
             raise script.fail
         if script.cost > remaining:
             engine.clock.now += remaining
+            part = ((script.done, script.part),) if script.done else ()
             return voice.Heard(
-                script.part, script.done, script.total, False, script.cut, tracks=looked
+                script.part, script.done, script.total, False, script.cut, False, looked, part
             )
         engine.clock.now += script.cost
+        pieces = script.pieces or ((script.total, script.text),)
+        text = "\n".join(t for _, t in script.pieces) if script.pieces else script.text
         return voice.Heard(
-            script.text, script.total, script.total, True, script.cut, script.gaps, looked
+            text, script.total, script.total, True, script.cut, script.gaps, looked, pieces
         )
 
     async def close(self) -> None:

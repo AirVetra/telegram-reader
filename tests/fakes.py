@@ -141,6 +141,8 @@ def of_content(message: MessageInfo, content: Content) -> bool:
             return label.startswith("[file")
         case Content.PHOTOS:
             return label == "[photo]"
+        case Content.VOICE:
+            return label.startswith(("[voice message", "[video message"))
 
 
 class FakeTelegram:
@@ -529,7 +531,7 @@ class FakeTelegram:
         oldest = page[-1].date if page else None
         kept = tuple(m for m in page if chat.allows(m) and by_sender(m))
         facts: tuple[AttachmentFacts, ...] = ()
-        if content is Content.FILES:  # spec 052: the facts that `attachment_facts` would give
+        if content in (Content.FILES, Content.VOICE):  # the facts of `attachment_facts`
             facts = tuple(self._facts_of(chat.chat.chat_id, m) for m in kept)
         return ContentPage(kept, following, oldest, facts)
 

@@ -104,7 +104,8 @@ async def test_the_download_starts_at_once_and_other_tools_answer(
     assert await download(server) == (False, errors.VOICE_MODEL_READY)
     assert errors.VOICE_MODEL_READY == (
         "The speech model is ready. Call voice_text again for the same chat and message "
-        "numbers and tell the person what they asked, without waiting to be asked again."
+        "numbers, or search_in_voice with the same inputs if it asked, and tell the person what "
+        "they asked, without waiting to be asked again."
     )
     assert log_lines()[:2] == [
         "voice_model_download | - | 0 | ok",

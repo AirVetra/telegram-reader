@@ -29,7 +29,7 @@ from test_read_messages import signed_in, utc_zone  # noqa: F401 - autouse fixtu
 from tg_reader import errors
 from tg_reader.telegram.models import Content
 
-TYPES = [c.value for c in Content]
+TYPES = [str(kind) for kind in Content if kind is not Content.VOICE]  # spec 057
 
 
 def next_before(answer: str) -> str:

@@ -606,6 +606,7 @@ _CONTENT_FILTERS = {
     "InputMessagesFilterUrl",
     "InputMessagesFilterDocument",
     "InputMessagesFilterPhotos",
+    "InputMessagesFilterRoundVoice",  # spec 057
 }
 
 

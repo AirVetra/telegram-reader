@@ -86,6 +86,7 @@ ARGUMENTS: dict[str, dict[str, Any]] = {
     "folder_digest": {"folder": "a"},
     "attachment_text": {"chat": -1, "messages": [1]},
     "search_in_files": {"chat": -1, "words": "x"},  # spec 052
+    "search_in_voice": {"chat": -1, "words": "x"},  # spec 057
     "view_picture": {"chat": -1, "messages": [1]},  # spec 050
     "voice_text": {"chat": -1, "messages": [1]},  # changed on purpose by spec 044
     "list_topics": {"chat": -1},

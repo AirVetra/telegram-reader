@@ -155,6 +155,7 @@ CALLED_ATTRIBUTES = {
     "InputMessagesFilterUrl",  # spec 042: search by type
     "InputMessagesFilterDocument",  # spec 042: search by type
     "InputMessagesFilterPhotos",  # spec 042: search by type
+    "InputMessagesFilterRoundVoice",  # spec 057: voice messages and round videos
     "InputDocumentFileLocation",  # spec 050: one copy of a picture file (upload.getFile)
     "InputPhotoFileLocation",  # spec 050: one size of a photo (upload.getFile)
     "InputNotifyBroadcasts",

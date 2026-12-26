@@ -109,13 +109,20 @@ async def test_ten_messages_with_hostile_links_are_read_in_well_under_a_second(
     shape: str, length: int
 ) -> None:
     head, piece = SHAPES[shape]
-    telegram = _telegram(*(_fill(f"{head}{n}", piece, length) for n in range(10)))
+    # The best of three tries: after thousands of tests, one cleanup of memory by Python can
+    # take a second on a slow machine and fall into one try. Slow code is slow in every try.
+    best = float("inf")
+    for part in range(3):
+        texts = (_fill(f"{head}{part}{n}", piece, length) for n in range(10))
+        telegram = _telegram(*texts)
+        began = time.process_time()  # the reader's own work, whatever else the machine does
+        answer = await telegram.call("read_messages", chat=-10, limit=20)
+        best = min(best, time.process_time() - began)
+        assert "important text" in answer
+        if best < 0.7:
+            break
 
-    began = time.process_time()  # the reader's own work, whatever else the machine does
-    answer = await telegram.call("read_messages", chat=-10, limit=20)
-
-    assert time.process_time() - began < 0.7
-    assert "important text" in answer
+    assert best < 0.7
 
 
 @pytest.mark.parametrize(

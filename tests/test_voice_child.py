@@ -554,3 +554,14 @@ async def test_a_process_that_stays_over_the_limit_is_stopped_at_once(
     await asyncio.sleep(5 * voice_child.WATCH_EVERY)
     watch.stop()
     assert proc.killed and watch.over
+
+
+async def test_the_pieces_come_with_their_end_times(tmp_path: Path) -> None:
+    """Spec 057: a search shows where in the recording the words are."""
+    session = voice_child.ChildSession(tmp_path)
+    heard = await session.read(b"ok", 30)
+    cut = await session.read(b"slow", 2.0)
+    await session.close()
+    assert [end for end, _ in heard.pieces] == [30.0, 65.0]
+    assert "\n".join(text for _, text in heard.pieces) == heard.text
+    assert cut.pieces == ((30.0, "hello"),)

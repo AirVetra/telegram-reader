@@ -123,7 +123,7 @@ class FileSearchResult:
     continued: bool = False  # `older_than` was given: earlier calls looked at newer files
 
 
-def _words_of(text: str) -> tuple[str, ...]:
+def words_of(text: str) -> tuple[str, ...]:
     try:
         return text_match.parse_words(text)
     except text_match.TooManyWords as exc:
@@ -134,7 +134,7 @@ def _words_of(text: str) -> tuple[str, ...]:
         raise InvalidInput(errors.GIVE_A_WORD) from exc
 
 
-def _cursor_of(older_than: int | float | None) -> int:
+def cursor_of(older_than: int | float | None) -> int:
     """The `offset_id` of the first request: 0 without `older_than`."""
     if older_than is None:
         return 0
@@ -358,8 +358,8 @@ async def search_in_files(
 ) -> FileSearchResult:
     """The documents of one chat, newest first, that hold every one of `words`. The inputs are
     checked before any connection, and every refusal comes before any file is downloaded."""
-    wanted = _words_of(words)
-    offset_id = _cursor_of(older_than)
+    wanted = words_of(words)
+    offset_id = cursor_of(older_than)
     continued = older_than is not None
     now = now or datetime.datetime.now(datetime.UTC)
     query = validate_search_chat(None, since_hours, since, before, now, sender, "files")

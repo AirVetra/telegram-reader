@@ -1796,9 +1796,12 @@ def parse_content(content: str | None) -> Content | None:
     if not text:
         return None
     try:
-        return Content(text)
+        kind = Content(text)
     except ValueError:
         raise InvalidInput(errors.BAD_CONTENT) from None
+    if kind is Content.VOICE:  # spec 057: not a type the searches offer
+        raise InvalidInput(errors.BAD_CONTENT)
+    return kind
 
 
 def validate_search_chat(

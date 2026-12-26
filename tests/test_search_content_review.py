@@ -621,3 +621,14 @@ async def test_neighbouring_results_with_many_links_stay_within_the_answer(
         assert len(first) <= 40_000
         seen += [int(n) for n in re.findall(r"^#(\d+)  .*\(found\)$", first, re.MULTILINE)]
     assert seen == list(range(10, 0, -1))
+
+
+@pytest.mark.parametrize("tool", ["search_chat", "search_all_chats"])
+async def test_voice_is_not_a_type_of_the_searches(tmp_path: Path, tool: str) -> None:
+    """Spec 057: the voice filter is for `search_in_voice` only."""
+    fake = scene()
+    arguments = {"content": "voice"} | ({"chat": GARDEN.chat_id} if tool == "search_chat" else {})
+    result = await server_for(fake, tmp_path).call_tool(tool, arguments)
+    assert result.is_error  # type: ignore[union-attr]
+    assert result.content[0].text == errors.BAD_CONTENT  # type: ignore[union-attr]
+    assert not fake.calls

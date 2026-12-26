@@ -41,6 +41,7 @@ TOOL_ORDER = (
     "attachment_text",
     "view_picture",  # spec 050
     "voice_text",  # spec 044
+    "search_in_voice",  # spec 057
     "voice_model_download",  # spec 046
     "voice_model_status",  # spec 046
     "list_topics",

@@ -1732,7 +1732,8 @@ class TelethonReader:
             info = _message_info(msg, chat.chat)
             if chat.allows(info):  # never an excluded topic
                 kept.append(info)
-                if content is Content.FILES:  # spec 052: no request, and `fetch_file` can follow
+                # spec 052 and 057: no request per message, and `fetch_file` can follow
+                if content in (Content.FILES, Content.VOICE):
                     facts.append(
                         dataclasses.replace(_attachment_facts(msg, chat.chat), message=info)
                     )
@@ -2561,6 +2562,8 @@ def _content_filter(content: Content | None) -> Any:
             return types.InputMessagesFilterDocument()
         case Content.PHOTOS:
             return types.InputMessagesFilterPhotos()
+        case Content.VOICE:
+            return types.InputMessagesFilterRoundVoice()
 
 
 def _is_protected(entity: Any) -> bool:

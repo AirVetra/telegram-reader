@@ -139,6 +139,7 @@ async def test_every_tool_answers_the_text_and_reaches_no_telegram(tmp_path: Pat
         # changed on purpose by spec 023: the new tool needs a row; old text ended above
         "attachment_text": {"chat": -4, "messages": [1]},
         "search_in_files": {"chat": -4, "words": "x"},  # spec 052
+        "search_in_voice": {"chat": -4, "words": "x"},  # spec 057
         "view_picture": {"chat": -4, "messages": [1]},  # spec 050
         "voice_text": {"chat": -4, "messages": [1]},  # changed on purpose by spec 044
         "list_topics": {"chat": -4},  # changed on purpose by spec 018: one more tool

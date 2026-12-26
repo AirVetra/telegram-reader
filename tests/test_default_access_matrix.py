@@ -703,6 +703,32 @@ ROWS: tuple[Row, ...] = (
         excluded=f"folder: {WORK_FOLDER}\n",
     ),
     Row("voice_forward_in_anna", "voice_text", {"chat": ANNA.chat_id, "messages": [4]}),
+    # search_in_voice (spec 057; changed on purpose by spec 057): the same chats.
+    Row(
+        "voice_search_group_by_number",
+        "search_in_voice",
+        {"chat": Y_GROUP.chat_id, "words": "milk"},
+        refused=True,
+    ),
+    Row(
+        "voice_search_person_by_number",
+        "search_in_voice",
+        {"chat": Y_PERSON.chat_id, "words": "milk"},
+        refused=True,
+    ),
+    Row(
+        "voice_search_excluded_by_number",
+        "search_in_voice",
+        {"chat": BORIS.chat_id, "words": "hello"},
+        excluded=f"{BORIS.chat_id} Boris Test\n",
+    ),
+    Row(
+        "voice_search_excluded_by_folder",
+        "search_in_voice",
+        {"chat": BORIS.chat_id, "words": "hello"},
+        excluded=f"folder: {WORK_FOLDER}\n",
+    ),
+    Row("voice_search_in_anna", "search_in_voice", {"chat": ANNA.chat_id, "words": "milk"}),
     # list_topics (spec 018; changed on purpose by spec 018): the closed group by number.
     Row("topics_group_by_number", "list_topics", {"chat": Y_GROUP.chat_id}, refused=True),
     # spec 037 (changed on purpose by spec 037): `unread_only` on the closed group.
