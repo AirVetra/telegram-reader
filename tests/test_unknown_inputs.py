@@ -104,7 +104,8 @@ async def test_a_client_field_changes_nothing(
     assert given == kept  # the caller's dictionary is not changed
     log = (tmp_path / LOG_NAME).read_text(encoding="utf-8")
     first, second = log.splitlines()
-    assert first == second
+    # Without the time: the two calls can fall in two different seconds.
+    assert first.split(" | ")[1:] == second.split(" | ")[1:]
     assert field not in log and VALUE not in log
 
 
