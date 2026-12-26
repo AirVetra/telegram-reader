@@ -21,6 +21,7 @@ np: Any = importlib.import_module("numpy")
 
 RATE = 48_000
 FRAGMENTS = {"movflags": "frag_keyframe+empty_moov+default_base_moof", "frag_duration": "1000000"}
+STRICT = {"strict": "experimental"}
 
 
 def recording(
@@ -305,3 +306,80 @@ def test_a_jump_of_the_clock_outside_mp4_is_still_called_missing(
 ) -> None:
     """A lost page of Ogg looks the same as a pause the recorder left out."""
     assert read(recording(container, codec, pause_at=3.0))[1]
+
+
+def damaged_opus(pause_at: float, packets: list[int]) -> bytes:
+    """A paused Opus MP4. Each packet of `packets` then says that it holds 2.5 ms, not 20;
+    `-1` stands for the packet whose stated length holds the pause."""
+    data = bytearray(recording("mp4", "libopus", pause_at=pause_at, options=STRICT))
+    with av.open(io.BytesIO(bytes(data)), format="mp4") as file:
+        stated = [(p.pos, p.duration) for p in file.demux(file.streams.audio[0]) if p.size]
+    holder = max(range(len(stated)), key=lambda at: stated[at][1])
+    for number in packets:
+        data[stated[holder if number < 0 else number][0]] = 0x80
+    return bytes(data)
+
+
+@pytest.mark.parametrize(
+    ("pause_at", "packets"),
+    [(3.0, [0]), (3.0, [0, 1, 2, 3, 4]), (3.0, [-1]), (0.02, [-1])],
+    ids=["the-first", "the-first-five", "the-one-with-the-pause", "with-the-pause-at-the-start"],
+)
+def test_short_opus_packets_next_to_a_pause_are_called_missing(
+    pause_at: float, packets: list[int]
+) -> None:
+    seconds, gaps = read(damaged_opus(pause_at, packets))
+    assert seconds < 5.99 and gaps
+
+
+def test_a_short_packet_with_a_pause_in_the_middle_gets_no_allowance_of_the_start() -> None:
+    """A file that states 80 ms of priming and leaves out 6.5 ms. What is left of the 80 ms
+    belongs to the start, so a later packet with a pause may not give less because of it."""
+
+    def stating_80_ms(data: bytes) -> bytes:
+        place = data.index(b"dOps") + 6  # the priming, in samples at 48 kHz
+        return data[:place] + (3840).to_bytes(2, "big") + data[place + 2 :]
+
+    whole = read(stating_80_ms(damaged_opus(1.5, [])))
+    seconds, gaps = read(stating_80_ms(damaged_opus(1.5, [-1])))
+    assert not whole[1]
+    assert whole[0] - seconds > 0.01 and gaps
+
+
+def trimmed_opus(roll: int, damaged: int | None = None) -> bytes:
+    """A paused Opus MP4 cut at the start, with `roll` packets of pre-roll that its edit list
+    leaves out. `damaged`: that packet then says that it holds 2.5 ms, not 20."""
+    source = recording("mp4", "libopus", pause_at=1.5, options=STRICT)
+    out = io.BytesIO()
+    with (
+        av.open(io.BytesIO(source)) as old,
+        av.open(out, "w", format="mp4", options=STRICT) as new,
+    ):
+        sound = old.streams.audio[0]
+        stream = new.add_stream_from_template(sound)
+        packets = [p for p in old.demux(sound) if p.size][25 - roll :]
+        zero = packets[roll].pts
+        for packet in packets:
+            packet.pts -= zero
+            packet.dts = packet.pts
+            packet.stream = stream
+            new.mux(packet)
+    data = bytearray(out.getvalue())
+    if damaged is not None:
+        with av.open(io.BytesIO(bytes(data)), format="mp4") as file:
+            places = [p.pos for p in file.demux(file.streams.audio[0]) if p.size]
+        data[places[damaged]] = 0x80
+    return bytes(data)
+
+
+@pytest.mark.parametrize("roll", [1, 2, 3, 4])
+def test_a_pre_roll_that_the_edit_list_leaves_out_is_not_called_missing(roll: int) -> None:
+    seconds, gaps = read(trimmed_opus(roll))
+    assert seconds > 5.4 and not gaps
+
+
+@pytest.mark.parametrize("damaged", [0, 1, 3, 4, 5, 10])
+def test_a_short_packet_in_or_after_the_pre_roll_is_called_missing(damaged: int) -> None:
+    whole = read(trimmed_opus(4))[0]
+    seconds, gaps = read(trimmed_opus(4, damaged))
+    assert whole - seconds > 0.01 and gaps

@@ -339,6 +339,35 @@ When chats are left over, the last lines name the `chats` to ask for next. Muted
 chats appear only when they hold a mention, unless you set `include_muted`. A group
 with topics gets one line that points to `list_topics`. Nothing is marked as read.
 
+### Who waits, and what they wrote
+
+`waiting_chats` lists the one-to-one chats where someone waits: "Waiting for you:" and
+"Waiting for them:". With `per_chat` (1 to 10; 0 by default) it also shows the waiting
+messages of each chat, so your AI app can answer "who waits for me, and what do they
+want?" in one call. With `with_text`, `unanswered_mentions` shows the text of each mention.
+Without these inputs both lists show no message text. Nothing is marked as read.
+
+- If you already allowed these two tools without a question each time, that permission now
+  also covers message text.
+- The waiting messages are those at the end of the chat from one side, newest first. Text is
+  cut at 500 characters. One line shows the message before them, cut at 200 characters:
+  "Before that, you wrote (#n, time): ..." or "Before that, they wrote (#n, time): ...". A
+  forwarded message says so.
+- When there are more waiting messages than `per_chat`, a line says which `before_message` of
+  `read_messages` shows them.
+- "You reacted to this message." follows a message with your reaction. The chat stays in the
+  list. Telegram does not always say that a reaction is yours, so the line can be missing.
+- The reader does not decide whether a message needs an answer. Your AI app decides this from
+  the text and can be wrong.
+- The chat list can be up to one minute old. The answer says when someone wrote since then,
+  when the last message was deleted, or that the read state is not known.
+- One call reads at most 30 chats and works at most 60 seconds, not counting the waits that
+  Telegram asks for. When chats are left over, the last line gives the `per_chat` and the
+  `chats` (1 to 100 chat numbers) for the next part. With `chats`, the period and the other
+  limits do not apply.
+- Hidden names and links follow the rules of `read_messages`. Excluded chats, chats that are
+  not opened and excluded topics are in no entry and no number.
+
 ### Comments under a channel post
 
 `read_replies` on a channel post returns its comments: one flat list, newest first,
@@ -388,7 +417,10 @@ with `start` reads on from there.
   split by a hyphen at the end of a line is not found.
 - One call downloads at most 20 files and 50 MB, one file at most 20 MB, and takes about 60
   seconds, not counting the waits that Telegram asks for. When older files are left, the
-  last line gives the value for `older_than`.
+  last line gives the value for `older_than`, and with `since_hours` also the `since` value
+  that keeps the period the same in all parts.
+- When Telegram never delivers the first file of a call, the answer names it and the call
+  goes on. A second one in a row ends the call.
 - Files that could not be read are named with the reason, and files of other types are
   counted.
 - Excluded chats are refused before any download, and files of excluded topics are never
@@ -413,7 +445,8 @@ make a group count there, but neither the group nor the topic is named.
 
 `search_chat` and `search_all_chats` have an optional `content` input: `links`,
 `files` or `photos`. Words are then optional, and a word that is only in a file name
-is found too. Videos, voice messages and music are not covered. Both tools combine
+is found too. Videos, voice messages and music are not covered; for words said in a voice
+message use `search_in_voice`. Both tools combine
 `content` with a period and a sender. `search_chat` also takes a topic, and
 `search_all_chats` a type of chat and a folder.
 
@@ -618,9 +651,11 @@ Older messages were not searched yet. To go on, ask again with older_than 4201.
   Telegram asks for do not count), at most 30 messages listened to, 50 MB downloaded (one
   message at most 20 MB and 5 minutes), at most 10 messages with a hit, at most 3,000
   messages looked at, under 40,000 characters. When older messages are left, the last line
-  gives the value for `older_than`. If the 60 seconds are not enough for the first message,
-  the answer says up to which second it was heard, or that it took too long. Other tools
-  of the reader wait while a call runs.
+  gives the value for `older_than`, and with `since_hours` also the `since` value that keeps
+  the period the same in all parts. If the 60 seconds are not enough for the first message,
+  the answer says up to which second it was heard, or that it took too long. When Telegram
+  never delivers the first recording of a call, the answer names it and the call goes on; a
+  second one in a row ends the call. Other tools of the reader wait while a call runs.
 - **What was not searched** is always said with the reason: the first 10 messages by
   number, then a count. "All voice messages of this chat were looked at." appears only when
   everything in that call was heard. After several calls, check the earlier answers too.
@@ -695,9 +730,21 @@ When nothing was counted by then, because the newest messages are all in an excl
 topic, the answer is "No message was counted, and not the whole period was looked at.
 Ask for a period that ends earlier (until)."
 
-Moments in answers are in local time without an offset. In the hour that the clocks
-repeat when they go back, a next part asked with `before` can skip messages of that
-hour, and nothing says so.
+Moments in answers are in local time without an offset. There is one exception, in the hour
+that the clocks repeat when they go back: a moment given for `before` has its offset the
+second time round, for example "2026-10-25 02:20:00+01:00", so that a next part asked with
+`before` skips nothing. The times of messages never have an offset. A
+`before` without an offset in that hour is read as the first of the two.
+
+A period counted back from now would move between two parts. So with `since_hours`, the
+line of `read_messages`, `search_chat`, `search_all_chats`, `search_in_files` and
+`search_in_voice` that says how to go on also gives the `since` value to use. `read_period`
+does the same for `days` and for its default period.
+
+A call with an input that the tool does not have is refused, and the answer names the valid
+inputs. Before, such an input was dropped without a word, so a filter with a wrong name could
+give a wrong answer. Six fields that some apps add to every call are ignored: `_meta`,
+`toolCallId`, `conversation_id`, `sessionId`, `chatInput` and `action`.
 
 `attachment_text` reads the text of PDF, DOCX, XLSX, PPTX and plain text files
 (txt, md, csv, tsv, json, log). Old formats (XLS, PPT, DOC), macro-enabled files

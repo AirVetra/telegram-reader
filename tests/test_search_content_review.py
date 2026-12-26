@@ -281,7 +281,7 @@ async def test_closed_chats_do_not_lift_the_limit(tmp_path: Path) -> None:
     assert "not looked at" not in answer
 
 
-@pytest.mark.parametrize("before", [None, NOW.isoformat()])
+@pytest.mark.parametrize("before", [None, NOW.isoformat()], ids=["no-before", "before"])
 async def test_a_normal_search_stops_at_fifteen_seconds(tmp_path: Path, before: str | None) -> None:
     fake = scene()
     fake.messages[MARIA.chat_id] = [file(n, hours=300 - n, sender=BOOKS) for n in range(250, 0, -1)]
@@ -422,7 +422,7 @@ async def test_a_limit_that_ends_between_two_seconds_says_nothing(
     assert len(numbers(answer)) == 20 and "not shown" not in answer
 
 
-@pytest.mark.parametrize("before", [None, AFTER.isoformat()])
+@pytest.mark.parametrize("before", [None, AFTER.isoformat()], ids=["no-before", "before"])
 async def test_closed_chats_with_the_newest_hits_are_passed(
     tmp_path: Path, before: str | None
 ) -> None:
@@ -625,10 +625,11 @@ async def test_neighbouring_results_with_many_links_stay_within_the_answer(
 
 @pytest.mark.parametrize("tool", ["search_chat", "search_all_chats"])
 async def test_voice_is_not_a_type_of_the_searches(tmp_path: Path, tool: str) -> None:
-    """Spec 057: the voice filter is for `search_in_voice` only."""
+    """Spec 057: the voice filter is for `search_in_voice` only. `search_chat` says so."""
     fake = scene()
     arguments = {"content": "voice"} | ({"chat": GARDEN.chat_id} if tool == "search_chat" else {})
     result = await server_for(fake, tmp_path).call_tool(tool, arguments)
     assert result.is_error  # type: ignore[union-attr]
-    assert result.content[0].text == errors.BAD_CONTENT  # type: ignore[union-attr]
+    expected = errors.SPOKEN_CONTENT if tool == "search_chat" else errors.BAD_CONTENT
+    assert result.content[0].text == expected  # type: ignore[union-attr]
     assert not fake.calls

@@ -3042,6 +3042,7 @@ def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
         service=isinstance(msg, types.MessageService),
         plain=msg.message or "",
         links=_entity_links(msg),
+        out=bool(msg.out),
     )
     return _with_rich(info, msg)
 

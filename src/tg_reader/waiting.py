@@ -22,7 +22,15 @@ from pathlib import Path
 
 from tg_reader import errors
 from tg_reader.errors import ChatNotFound, InvalidInput, LongWait, TgError
-from tg_reader.formatting import MAX_ANSWER, NO_NAME, SEPARATOR, Answer, header, unanswered_line
+from tg_reader.formatting import (
+    MAX_ANSWER,
+    NO_NAME,
+    SEPARATOR,
+    Answer,
+    header,
+    message_body,
+    unanswered_line,
+)
 from tg_reader.names import display_name
 from tg_reader.service import (
     MAX_HOURS,
@@ -61,6 +69,7 @@ _log = logging.getLogger(__name__)
 
 MAX_WAITING_LIMIT = 50  # chats per part (functional 2.1)
 _CLOSING_MARGIN = 30
+READ_NOT_KNOWN = "read state not known"  # spec 058
 
 
 # --- The waiting overview (B5, functional 2.1, 2.2; tech spec 2.3) ---------------------------
@@ -68,10 +77,11 @@ _CLOSING_MARGIN = 30
 
 @dataclass(frozen=True)
 class WaitingLine:
-    """One chat of "Waiting for them": `read` is the read state of the owner's last message."""
+    """One chat of "Waiting for them": `read` is the read state of the owner's last message;
+    `None` when it is not known (spec 058: a message newer than the chat list)."""
 
     chat: ChatInfo
-    read: bool
+    read: bool | None
 
 
 @dataclass(frozen=True)
@@ -138,14 +148,7 @@ async def waiting_chats(
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         defaults = await waiter.call(ctx.client.notify_defaults)
         pool = ctx.access.filter(ctx.chats)
-    for_you = sorted(
-        (chat for chat in pool if _is_unanswered(chat) and _within_limits(chat, query, now)),
-        key=_unanswered_order,
-    )
-    for_them = sorted(
-        (chat for chat in pool if _is_sent(chat) and _within_limits(chat, query, now)),
-        key=_unanswered_order,
-    )
+    for_you, for_them = choose_waiting(pool, query, now)
     shown_you = tuple(for_you[: query.limit])
     shown_them = tuple(WaitingLine(chat, _is_read(chat)) for chat in for_them[: query.limit])
     you = UnansweredResult(shown_you, len(for_you) - len(shown_you), query.limited, defaults, now)
@@ -154,18 +157,36 @@ async def waiting_chats(
     )
 
 
+def choose_waiting(
+    pool: list[ChatInfo], query: UnansweredQuery, now: datetime.datetime
+) -> tuple[list[ChatInfo], list[ChatInfo]]:
+    """The chats of both parts in the order of the answer; `pool` is filtered by access."""
+    for_you = sorted(
+        (chat for chat in pool if _is_unanswered(chat) and _within_limits(chat, query, now)),
+        key=_unanswered_order,
+    )
+    for_them = sorted(
+        (chat for chat in pool if _is_sent(chat) and _within_limits(chat, query, now)),
+        key=_unanswered_order,
+    )
+    return for_you, for_them
+
+
 def waiting_them_line(line: WaitingLine, result: WaitingResult) -> str:
     """`<chat number>  <name>  sent <time>  waiting <time>  read|not read yet`, then ", muted"
     and ", archived" (functional 2.1)."""
     chat = line.chat
     last = (chat.unread.last_date if chat.unread else None) or result.now  # set for these
+    state = str(ReadState.READ if line.read else ReadState.NOT_READ)
+    if line.read is None:
+        state = READ_NOT_KNOWN
     text = SEPARATOR.join(
         [
             str(chat.chat_id),
             display_name(chat.name) or NO_NAME,
             f"sent {last.astimezone():%Y-%m-%d %H:%M}",
             f"waiting {errors.waiting_text(result.now - last)}",
-            str(ReadState.READ if line.read else ReadState.NOT_READ),
+            state,
         ]
     )
     if is_muted(chat, result.defaults):
@@ -231,6 +252,7 @@ class _Budget:
 
 MENTION_DEFAULT_HOURS = 168  # the last 7 days (functional 2.1)
 MAX_MENTION_LIMIT = 50
+MENTION_TEXT = 500  # characters of one mention with `with_text` (spec 058)
 MENTION_PAGE = 100  # hits per mention search page
 MAX_MENTION_PAGES_PER_GROUP = 3  # pages one group's mention search may take (decision 2)
 MAX_MENTION_GROUPS = 30  # groups checked per call (functional 2.3, decision 1)
@@ -758,11 +780,11 @@ def mention_line(line: MentionLine, result: MentionsResult) -> str:
     return text
 
 
-def unanswered_mentions_answer(result: MentionsResult) -> Answer:
+def unanswered_mentions_answer(result: MentionsResult, with_text: bool = False) -> Answer:
     """Header, one line per mention, "<n> more mentions." and the closing lines of spec 054
     and spec 053, "Not checked yet" last; with no line a no-match text without a header.
     A later part never says that the whole period was covered. `shown` counts mention
-    lines."""
+    lines. `with_text` (spec 058): under each line, the message as `read_messages` shows it."""
     notes = _closing_notes(result)
     if not result.lines:
         unchecked = result.not_yet or result.failed or result.capped
@@ -778,6 +800,11 @@ def unanswered_mentions_answer(result: MentionsResult) -> Answer:
             text = errors.NO_MENTIONS_DEFAULT
         return Answer("\n".join([text, *notes]), 0)
     lines = [mention_line(line, result) for line in result.lines]
+    if with_text:
+        lines = [
+            f"{line}\n{message_body(item.message, max_text=MENTION_TEXT)}"
+            for line, item in zip(lines, result.lines, strict=True)
+        ]
     reserve = (
         len(errors.more_mentions(result.more + len(lines)))
         + sum(len(note) + 1 for note in notes)

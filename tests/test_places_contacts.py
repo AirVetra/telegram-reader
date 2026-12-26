@@ -494,7 +494,7 @@ TOOLS = [
     ("read_period", CHAT),
     ("read_replies", {"chat": NEWS.chat_id, "message": 5}),
     ("search_chat", {**CHAT, "words": "meet"}),
-    ("search_chat", {**CHAT, "words": "meet", "before_each": 1, "after_each": 1}),
+    ("search_chat", {**CHAT, "words": "meet", "messages_before": 1, "messages_after": 1}),
     ("search_all_chats", {"words": "meet"}),
     ("search_public_posts", {"hashtag": "#news"}),
     ("saved_by_tag", {"tag": "⭐"}),

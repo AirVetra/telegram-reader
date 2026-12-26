@@ -134,10 +134,13 @@ async def test_the_word_true_is_still_text(tmp_path: Path, tool: str, name: str)
     arguments = {"chat": CHAT, "words": "word", name: "true"}
     if tool == "read_messages" and name == "sender":
         tool = "search_chat"
+    if tool == "read_messages":
+        del arguments["words"]  # it has no such input; the call would be refused for that
     async with Client(server) as client:
         is_error, text = await _answer(client, tool, arguments)
     # The reader's own answer for a chat or person it cannot find by this text.
     assert is_error and "validation error" not in text and REFUSAL not in text, text
+    assert not text.startswith("Unknown input"), text
 
 
 @pytest.mark.parametrize("right", [5, "5", 5.0])

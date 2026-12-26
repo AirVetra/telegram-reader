@@ -137,7 +137,7 @@ BY_NAME = [
         "are in a chat that is excluded or not open",
     ),
     ("read_messages", {"chat": OTHER_NUMBER}, "Family Test", "forwarded from a hidden sender"),
-    ("people_counts", {"chat": OTHER_NUMBER, "since_hours": 8760}, "Family Test", "hidden"),
+    ("people_counts", {"chat": OTHER_NUMBER, "days": 365}, "Family Test", "hidden"),
     ("search_all_chats", {"words": "said"}, "Family Test", "a hidden sender"),
 ]
 

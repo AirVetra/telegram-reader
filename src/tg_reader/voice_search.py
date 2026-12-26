@@ -20,6 +20,7 @@ from tg_reader.errors import (
     ApiKeysRejected,
     InvalidInput,
     LongWait,
+    NotAnswering,
     NotSignedIn,
     Offline,
     SignInInvalid,
@@ -132,6 +133,7 @@ class VoiceSearchResult:
     wait: str | None = None  # how long Telegram asks to wait, when that ended the call
     offline: bool = False  # Telegram could not be reached, and that ended the call
     capped: tuple[int, ...] = ()  # the text was longer than is kept: only its start
+    fixed_since: datetime.datetime | None = None  # the start, when `since_hours` was given
 
 
 def _text_of(
@@ -201,6 +203,7 @@ class _Run:
         self.older_than: int | None = None
         self.wait: str | None = None
         self.offline = False
+        self.passed = False  # a message that Telegram never delivered was passed
 
     def left(self) -> float:
         return self.budget - (
@@ -246,8 +249,10 @@ class _Run:
         self.older_than = offset_id
 
     def stop(self, exc: LongWait | Offline, older_than: int) -> None:
-        """End the call and keep what was found; with nothing searched, the error of today."""
-        if not self.searched:
+        """End the call and keep what was found; with nothing searched, the error of today,
+        except after a passed message: then the second in a row is answered, so that the
+        next call gets further."""
+        if not self.searched and not (self.passed and isinstance(exc, NotAnswering)):
             raise exc
         if isinstance(exc, LongWait):
             self.wait = exc.time_text
@@ -340,6 +345,11 @@ class _Run:
         except (SignInInvalid, ApiKeysRejected):
             raise
         except (LongWait, Offline) as exc:
+            # One message that never comes must not stop every next call at the same place.
+            if first and isinstance(exc, NotAnswering):
+                self.passed = True
+                self.not_searched.append(Skipped(number, errors.PASSED_IN_SEARCH))
+                return True
             self.stop(exc, number + 1)
             return False
         except TgError:
@@ -522,6 +532,7 @@ async def search_in_voice(
         run.wait,
         run.offline,
         tuple(run.capped),
+        None if since_hours is None else query.start,
     )
 
 
@@ -584,9 +595,9 @@ def _closing_lines(result: VoiceSearchResult, older_than: int | None) -> list[st
         had = "message had" if result.silent == 1 else "messages had"
         lines.append(f"{result.silent} {had} no words.")
     if result.not_searched:
-        named = ", ".join(
-            f"message {s.number} ({s.reason})" for s in result.not_searched[:MAX_NAMED]
-        )
+        # A passed message first, so that it is named however many others there are.
+        skipped = sorted(result.not_searched, key=lambda s: s.reason != errors.PASSED_IN_SEARCH)
+        named = ", ".join(f"message {s.number} ({s.reason})" for s in skipped[:MAX_NAMED])
         more = len(result.not_searched) - MAX_NAMED
         lines.append(f"Not searched: {named}{f', and {more} more' if more > 0 else ''}.")
     lines.extend(
@@ -604,10 +615,13 @@ def _closing_lines(result: VoiceSearchResult, older_than: int | None) -> list[st
     if result.wait is not None:
         lines.append(f"Telegram asks to wait {result.wait}.")
     if older_than is not None:
-        lines.append(
+        line = (
             f"Older messages were not searched yet. To go on, ask again with older_than "
             f"{older_than}."
         )
+        if result.fixed_since is not None:
+            line += f" {errors.use_since(result.fixed_since)}"
+        lines.append(line)
     return lines
 
 

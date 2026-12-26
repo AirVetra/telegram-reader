@@ -852,6 +852,7 @@ class ReadResult:
     # A pinned answer of a group with an excluded topic: pins without topic information are
     # not in it, and the answer says so.
     unlabelled_left_out: bool = False
+    fixed_since: datetime.datetime | None = None  # the start, when `since_hours` was given
 
 
 def parse_period(
@@ -1231,6 +1232,7 @@ async def read_messages(
         before=before_message is not None,
         topic=topic is not None,
         unlabelled_left_out=pinned_only and bool(readable.skip_topics),
+        fixed_since=None if since_hours is None else start,
     )
 
 
@@ -1770,6 +1772,7 @@ class SearchResult:
     groups: "tuple[Group, ...] | None" = None  # spec 029: `None` = no window asked
     content: Content | None = None  # spec 042
     higher_limit: bool = False  # spec 042: a higher `limit` would show more
+    fixed_since: datetime.datetime | None = None  # the start, when `since_hours` was given
 
 
 @dataclass(frozen=True)
@@ -1814,6 +1817,8 @@ def validate_search_chat(
     content: str | None = None,
 ) -> SearchQuery:
     """Check the arguments before any connection, in the order of functional spec 2.6 step 1."""
+    if (content or "").strip().casefold() in ("voice", "audio"):
+        raise InvalidInput(errors.SPOKEN_CONTENT)
     kind = parse_content(content)
     sender_text = _sender_text(sender)
     has_words = words is not None and bool(words.strip())
@@ -1904,6 +1909,7 @@ async def search_chat(
         limit = min(limit, MAX_WINDOW_RESULTS)
     limited = query.start is not None or query.before_at is not None
     has_sender = query.sender_text is not None
+    fixed = None if since_hours is None else query.start
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         target = await resolve_chat(ctx, waiter, chat)
         if note is not None:
@@ -1964,7 +1970,7 @@ async def search_chat(
                 result = await _search_chat_windows(
                     ctx, waiter, readable, page, query, window_before, window_after, limited
                 )
-                return replace(result, higher_limit=higher)
+                return replace(result, higher_limit=higher, fixed_since=fixed)
             page = replace(page, messages=await label_topics(ctx, waiter, target, page.messages))
             return SearchResult(
                 page,
@@ -1973,6 +1979,7 @@ async def search_chat(
                 has_sender,
                 content=query.content,
                 higher_limit=higher,
+                fixed_since=fixed,
             )
         if topic_number is not None:
             page = await _search_topic(
@@ -1990,9 +1997,11 @@ async def search_chat(
                 result = await _search_chat_windows(
                     ctx, waiter, readable, page, query, window_before, window_after
                 )
-                return replace(result, higher_limit=higher)
+                return replace(result, higher_limit=higher, fixed_since=fixed)
             page = replace(page, messages=await label_topics(ctx, waiter, target, page.messages))
-            return SearchResult(page, query.words, limited, has_sender, higher_limit=higher)
+            return SearchResult(
+                page, query.words, limited, has_sender, higher_limit=higher, fixed_since=fixed
+            )
         try:
             page = await waiter.call(
                 lambda: ctx.client.search_messages(
@@ -2018,9 +2027,11 @@ async def search_chat(
             result = await _search_chat_windows(
                 ctx, waiter, readable, page, query, window_before, window_after
             )
-            return replace(result, higher_limit=higher)
+            return replace(result, higher_limit=higher, fixed_since=fixed)
         page = replace(page, messages=await label_topics(ctx, waiter, target, page.messages))
-    return SearchResult(page, query.words, limited, has_sender, higher_limit=higher)
+    return SearchResult(
+        page, query.words, limited, has_sender, higher_limit=higher, fixed_since=fixed
+    )
 
 
 async def _search_chat_windows(
@@ -2072,6 +2083,7 @@ class SearchAllResult:
     not_looked_at: datetime.datetime | None = None  # spec 042, as in `MessagePage`
     not_shown_at: datetime.datetime | None = None  # spec 042, as in `MessagePage`
     higher_limit: bool = False  # spec 042: a higher `limit` would show more
+    fixed_since: datetime.datetime | None = None  # the start, when `since_hours` was given
 
 
 # --- Windows around search results (spec 029, tech spec 2.3) -----------------
@@ -2286,6 +2298,7 @@ async def search_all_chats(
     windowed = window_before + window_after > 0
     if windowed:
         wanted = min(wanted, MAX_WINDOW_RESULTS)  # the one limit of both paths
+    fixed = None if since_hours is None else since_at
     limited = (
         since_hours is not None
         or since is not None
@@ -2341,7 +2354,7 @@ async def search_all_chats(
                 kind,
             )
             higher = wanted < (MAX_WINDOW_RESULTS if windowed else MAX_SEARCH_LIMIT)
-            result = replace(result, content=kind, higher_limit=higher)
+            result = replace(result, content=kind, higher_limit=higher, fixed_since=fixed)
             if windowed:
                 return replace(
                     result,
@@ -2517,6 +2530,7 @@ async def search_all_chats(
         not_looked_at=stopped_inside,
         not_shown_at=split,
         higher_limit=wanted < (MAX_WINDOW_RESULTS if windowed else MAX_SEARCH_LIMIT),
+        fixed_since=fixed,
     )
 
 
@@ -4321,6 +4335,7 @@ class PeriodResult:
     messages: tuple[MessageInfo, ...]
     after: int | None
     more: bool
+    again: str = ""  # with `more`: the fixed period to ask with
 
 
 async def read_period(
@@ -4346,9 +4361,17 @@ async def read_period(
     whole message would not fit in `capacity` characters (`block_size` measures one message,
     after the hidden names are applied). No count and no time limit: each part is small.
     """
-    start, end = parse_range(
-        days, since, until, now or datetime.datetime.now(datetime.UTC), DEFAULT_READ_DAYS
-    )
+    moment = now or datetime.datetime.now(datetime.UTC)
+    start, end = parse_range(days, since, until, moment, DEFAULT_READ_DAYS)
+    again = ""
+    if since is None and end == moment:  # counted back from "now": the next part must not move
+        longest = datetime.timedelta(days=MAX_RANGE_DAYS - 31)  # a month to go on
+        again = errors.use_since(
+            start,
+            None if days is None else "days",
+            end if end - start > longest else None,  # or a fixed start would get too long
+        )
+        capacity -= len(again) + 1  # its room in the closing line
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         target = await resolve_chat(ctx, waiter, chat)
         if note is not None:
@@ -4398,7 +4421,7 @@ async def read_period(
                 cursor = chunk.messages[-1].id
     if not part and after_message is not None:
         raise errors.NoMoreAfter(after_message)
-    return PeriodResult(target, start, end, tuple(part), after_message, more)
+    return PeriodResult(target, start, end, tuple(part), after_message, more, again)
 
 
 @dataclass(frozen=True)

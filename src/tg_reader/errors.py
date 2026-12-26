@@ -563,6 +563,30 @@ BOTH_PERIOD_ARGUMENTS = "Give either since_hours or since, not both."
 GIVE_A_WORD = "Give at least one word to search for."
 # Spec 042, search by type of content (functional 2.1 and 2.5).
 BAD_CONTENT = "The content must be links, files or photos."
+# `search_chat` asked for `voice` or `audio`: name the tool that does search speech.
+SPOKEN_CONTENT = (
+    f"{BAD_CONTENT} For words said in a voice message or a round video message, use "
+    "search_in_voice. It does not search audio files: voice_text gives the words of one."
+)
+_NAMES_SHOWN = 5
+_NAME_CUT = 40
+
+
+def unknown_inputs(unknown: Sequence[str], valid: Sequence[str]) -> str:
+    """A call with inputs that the tool does not have: their names, never their values. A name is
+    the caller's text, so it is cut and keeps its printable characters only."""
+    names = [
+        "".join(c for c in name if c.isprintable())[:_NAME_CUT] or "(not printable)"
+        for name in unknown
+    ]
+    listed = ", ".join(names[:_NAMES_SHOWN])
+    if len(names) > _NAMES_SHOWN:
+        listed += f" and {len(names) - _NAMES_SHOWN} more"
+    head = "Unknown input" if len(names) == 1 else "Unknown inputs"
+    known = f"Valid inputs: {', '.join(valid)}." if valid else "This tool takes no inputs."
+    return f"{head}: {listed}. Nothing was done. {known}"
+
+
 CONTENT_REFUSED = (
     "Telegram refused to search by content here. This does not mean that there is nothing: "
     "search one chat, or search without content."
@@ -1573,6 +1597,29 @@ WORD_TOO_LONG = "A word can be at most {count} characters."
 OLDER_THAN_NOT_A_NUMBER = "older_than must be a message number above 0."
 PROTECTED_CHAT_FILES = "Saving is switched off in this chat, so its files are not read."
 SEARCH_STOPPED_OFFLINE = "Telegram could not be reached, so the search stopped."
+# A file or recording passed in a search (NotAnswering): always named, never "looked at".
+PASSED_IN_SEARCH = "Telegram did not deliver it; it may work later"
+
+
+def use_since(
+    start: datetime.datetime,
+    instead: str | None = "since_hours",
+    until: datetime.datetime | None = None,
+) -> str:
+    """Goes with a going-on line of a period counted back from "now": counted again, the
+    period would move and the next part would skip its oldest messages."""
+
+    # With an end, the fractions stay: cut off, the newest second would be lost, or the
+    # period would get longer than `read_period` takes.
+    timespec = "seconds" if until is None else "auto"
+
+    def quoted(moment: datetime.datetime) -> str:
+        return f'"{moment.astimezone().isoformat(timespec=timespec)}"'
+
+    end = "" if until is None else f" and until {quoted(until)}"
+    place = "" if instead is None else f" instead of {instead}"
+    return f"Use since {quoted(start)}{end}{place}."
+
 
 # --- search_in_voice (spec 057) ------------------------------------------------------------------
 

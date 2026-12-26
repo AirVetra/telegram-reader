@@ -3,7 +3,9 @@
 @spec: 020-local-call-log
 """
 
+import datetime
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,7 +25,7 @@ from fakes import unread_chat
 
 from tg_reader.access import FolderRule
 from tg_reader.call_log import LINE_PATTERN
-from tg_reader.telegram.models import ChatKind, GlobalPage, Hit, PostHit, PostsPage
+from tg_reader.telegram.models import ChatInfo, ChatKind, GlobalPage, Hit, PostHit, PostsPage
 
 PLANTED = (
     "zebracanary",  # a word in messages and searches
@@ -163,3 +165,47 @@ async def test_sent_chats_log_line_has_no_names(
     )
     planted = ("canaryperiodword", "Canary Person", "7771", "7772", "not read yet", "read 2026")
     assert [word for word in planted if word in haystacks] == []
+
+
+def file_texts(folder: Path) -> list[str]:
+    return [p.read_bytes().decode("utf-8") for p in folder.rglob("*") if p.is_file()]
+
+
+async def test_the_words_of_waiting_messages_reach_no_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Spec 058, AC-16: with `per_chat` and `with_text` the log holds the tool, the number of
+    shown messages and the outcome, and no file and no log line holds a text or a name."""
+    recent = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=1)
+    fake = scene()
+    fake.dialogs.append(
+        unread_chat(7771, ChatKind.PERSON, "Waiting Canary", last=recent, last_out=False)
+    )
+    person = ChatInfo(7771, ChatKind.PERSON, "Waiting Canary", None, False)
+    fake.messages[7771] = [
+        msg(3, "canaryword three", person),
+        msg(2, "canaryword two", person),
+        msg(1, "canaryword before", BORIS, out=True),
+    ]
+    ping = replace(msg(30, "canaryword ping", ANNA, names_owner=True), date=recent)
+    fake.mentions_hits[GROUP.chat_id] = [ping]
+    caplog.set_level(logging.DEBUG)
+    server, folder = logged_server(fake, tmp_path, steady_clock=True)
+    shown = [
+        await call(server, "waiting_chats", per_chat=2),
+        await call(server, "waiting_chats", per_chat=1, chats=[7771, 8888]),
+        await call(server, "unanswered_mentions", with_text=True),
+    ]
+    assert all("canaryword" in text for _, text in shown)
+    await call(server, "waiting_chats", per_chat=11)
+    stamp = "2026-12-18 14:03:22 | "
+    assert read_log(folder) == [
+        f"{stamp}waiting_chats | - | 2 | ok",  # not the message before the waiting ones
+        f"{stamp}waiting_chats | - | 1 | ok",
+        f"{stamp}unanswered_mentions | - | 1 | ok",
+        f"{stamp}waiting_chats | - | 0 | refused",
+    ]
+    places = file_texts(tmp_path)
+    places += [record.getMessage() for record in caplog.records]
+    planted = ("canaryword", "Waiting Canary", "7771", "8888")
+    assert [word for word in planted if any(word in place for place in places)] == []

@@ -90,6 +90,13 @@ _HOST_IN_WORDS = re.compile(
     rf"(?:{'|'.join(map(re.escape, (*TELEGRAM_HOSTS, *_WEB_HOSTS)))})"
     r"""(?![a-z0-9_-]|\.[a-z0-9])[^\s"'<>]*"""
 )
+# What Unicode calls "default ignorable": nothing is seen of it, and a host name is read as if
+# it were not there (UTS #46). Only some of it is a format character.
+_UNSEEN = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e"
+    "\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3"
+    "\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
 _AFTER_A_LINK = ".,;:!?)]}"  # punctuation that ends a sentence, not an address
 _WEB_NUMBER = re.compile(r"(-?[0-9]{1,18})(?:_([0-9]{1,18}))?")
 _LEGACY_PEER = re.compile(r"([ucsg])([0-9]{1,18})(?:_.*)?")
@@ -145,7 +152,7 @@ def _numbers(values: Sequence[str]) -> frozenset[int]:
 def _host(name: str) -> str:
     """A host name as a browser reads it: also with full-width letters and other dots."""
     name = unicodedata.normalize("NFKC", unquote(name)).replace("\u3002", ".")
-    return name.casefold().rstrip(".").removeprefix("www.")
+    return _UNSEEN.sub("", name).casefold().rstrip(".").removeprefix("www.")
 
 
 def _is_web_host(host: str) -> bool:
@@ -215,8 +222,9 @@ class _AddressReader:
         try:
             self._outer(cleaned, depth)
         except ValueError:
-            lower = cleaned.casefold()
-            if any(name in lower for name in (*TELEGRAM_HOSTS, *_WEB_HOSTS)):
+            # Compared as a host is: decoded, plain letters, without unseen characters.
+            text = _UNSEEN.sub("", _words(cleaned)).casefold()
+            if any(name in text for name in (*TELEGRAM_HOSTS, *_WEB_HOSTS)):
                 self.found.append(_UNDECIDED)
         self._inside(cleaned, spaced, depth)
 
@@ -256,9 +264,15 @@ class _AddressReader:
             whole = _plain(_compact(value))
             if _is_telegram(whole):
                 self.read(whole, depth + 1)
-            for match in _HOST_IN_WORDS.finditer(_words(value)):
+            words = _words(value)
+            found = [match.group() for match in _HOST_IN_WORDS.finditer(words)]
+            seen = _UNSEEN.sub("", words)  # a host written with an unseen character in it
+            if seen != words:  # added to what is found as written, never in its place
+                more = (match.group() for match in _HOST_IN_WORDS.finditer(seen))
+                found += [host for host in more if host not in found]
+            for host in found:
                 self._count_start()
-                self.read(match.group().rstrip(_AFTER_A_LINK), depth + 1)
+                self.read(host.rstrip(_AFTER_A_LINK), depth + 1)
 
     def _outer(self, cleaned: str, depth: int) -> None:
         lower = cleaned.casefold()
@@ -440,14 +454,15 @@ def loose_reading(address: str) -> tuple[frozenset[str], frozenset[int]]:
     if len(address) > MAX_CHECKED_ADDRESS:
         return frozenset(), frozenset()
     text = _words(address).casefold()
-    if _SIGN.search(text) is None:
+    seen = _UNSEEN.sub("", text)
+    if _SIGN.search(text) is None and _SIGN.search(seen) is None:
         return frozenset(_AT_NAME.findall(_outside_the_path(address, text))), frozenset()
     numbers: set[int] = set()
-    for written, digits in _WRITTEN_NUMBER.findall(text):
+    for written, digits in _WRITTEN_NUMBER.findall(text) + _WRITTEN_NUMBER.findall(seen):
         numbers.add(_CHANNEL_BASE - int(digits))
         if written == "chat_id=":  # also the number of a basic group
             numbers.add(-int(digits))
-    return frozenset(_WORD.findall(text)), frozenset(numbers)
+    return frozenset(_WORD.findall(text) + _WORD.findall(seen)), frozenset(numbers)
 
 
 def _outside_the_path(address: str, text: str) -> str:
@@ -602,7 +617,8 @@ def mask(address: str) -> str:
 def chat_target_host(address: str) -> bool:
     """True when the host of `address` is one of Telegram's."""
     host = re.sub(r"(?i)^[a-z][a-z0-9+.-]*:[/\\]*", "", address).rsplit("@", 1)[-1]
-    host = _plain(host.partition(":")[0]).casefold().rstrip(".").removeprefix("www.")
+    host = _UNSEEN.sub("", _plain(host.partition(":")[0]))
+    host = host.casefold().rstrip(".").removeprefix("www.")
     return host in TELEGRAM_HOSTS
 
 

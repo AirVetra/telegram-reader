@@ -181,6 +181,13 @@ class SherpaParts:
         owed: float | None = None  # sound the packet before did not give; `None`: held a pause
         primed = 0.0  # of that, before the first full packet
         full = unheard = False  # a full packet was seen; a later one gave less
+        # Opus states its priming, and its packets are all of one length. So a damaged packet
+        # that says it holds less is seen among the first ones and where a pause follows.
+        opus = table and stream.codec_context.name in ("opus", "libopus")
+        skip = _pre_skip(stream.codec_context.extradata) if opus else 0.0
+        may_prime = min(MAX_PRIMING, skip + SHORT_PACKET) if opus else MAX_PRIMING
+        heard = longest = 0.0  # sound of the packet before, and the most of any packet
+        holder = float("inf")  # the least sound of a packet that holds a pause
 
         def take(frames: list[Any]) -> None:
             nonlocal count
@@ -220,6 +227,10 @@ class SherpaParts:
                         if _meets(start, stated):
                             paused = True
                             owed = None  # the packet before holds the pause
+                            # What may still be left out at the start was left out of it,
+                            # unless a full packet came before: then it is not at the start.
+                            left = 0.0 if full else max(0.0, may_prime - primed)
+                            holder = min(holder, heard + left)
                         else:
                             self.gaps = True
                     clock = start + length
@@ -243,14 +254,19 @@ class SherpaParts:
             if table and packet.size:
                 if owed is not None and owed > SHORT_PACKET:
                     primed += owed
-                    unheard |= full or primed > MAX_PRIMING
+                    unheard |= full or primed > may_prime
                 elif owed is not None:
                     unheard |= owed < -SHORT_PACKET  # more than stated: the table is wrong
                     full = True
                 owed = _missing(packet, frames)
+                if opus and packets == 1:  # the edit list can leave out more than the priming
+                    may_prime = min(MAX_PRIMING, max(skip, -_start_of(packet)) + SHORT_PACKET)
+                heard = _heard(frames)
+                longest = max(longest, heard)
                 if frames:
                     stated = _end_of(packet)
         # A table that was cut or damaged names packets that never arrive.
+        unheard |= opus and holder < longest - SHORT_PACKET
         self.gaps |= paused and (unheard or packets != stream.frames)
         if resampler is not None:
             take(resampler.resample(None))
@@ -364,12 +380,32 @@ def _end_of(packet: Any) -> float | None:
     return float((packet.pts + packet.duration) * packet.time_base)
 
 
+def _start_of(packet: Any) -> float:
+    """The time the packet states for its start, in seconds; before 0, an edit list or the
+    priming leaves that much out. 0 without a time."""
+    if packet.pts is None or packet.time_base is None:
+        return 0.0
+    return float(packet.pts * packet.time_base)
+
+
 def _missing(packet: Any, frames: list[Any]) -> float:
     """Seconds of sound the packet states and did not give; without a stated length, endless."""
     if not packet.duration or packet.time_base is None:
         return float("inf")
-    heard = sum(frame.samples / frame.sample_rate for frame in frames)
-    return float(float(packet.duration * packet.time_base) - heard)
+    return float(float(packet.duration * packet.time_base) - _heard(frames))
+
+
+def _heard(frames: list[Any]) -> float:
+    """Seconds of sound of the decoded frames of one packet."""
+    return float(sum(frame.samples / frame.sample_rate for frame in frames))
+
+
+def _pre_skip(head: bytes | None) -> float:
+    """Seconds an Opus stream says its decoder drops at the start (RFC 7845, "OpusHead":
+    two bytes from byte 10, in samples of 48 kHz); 0 without such a head."""
+    if not head or len(head) < 12 or not head.startswith(b"OpusHead"):
+        return 0.0
+    return int.from_bytes(head[10:12], "little") / 48_000
 
 
 def _meets(start: float, stated: float | None) -> bool:
