@@ -49,6 +49,7 @@ from tg_reader.telegram.models import (
     ChatKind,
     Content,
     MessageInfo,
+    Paging,
     topic_of,
 )
 from tg_reader.waits import FloodWaiter
@@ -196,6 +197,7 @@ class _Run:
             if self.since is None
             else (self.since - datetime.timedelta(seconds=1)).astimezone(datetime.UTC)
         )
+        paging = Paging(offset_id)
         for number in range(MAX_SEARCH_PAGES):
             if number and self.left() <= 0:
                 break
@@ -222,9 +224,10 @@ class _Run:
             for facts in page.facts:
                 if not await self.handle(facts):
                     return
-            if page.next_offset_id is None:
+            following = paging.step(page.next_offset_id, page.received, page.total)
+            if following is None:
                 return
-            offset_id = page.next_offset_id
+            offset_id = following
         self.older_than = offset_id
 
     def _stop_for_wait(self, exc: LongWait, older_than: int) -> None:

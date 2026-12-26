@@ -1,6 +1,6 @@
 """Build the argument model and the input schema of each tool once per test run.
 
-`build_server` registers 30 tools, and the SDK makes a new pydantic model and a new JSON schema
+`build_server` registers 34 tools, and the SDK makes a new pydantic model and a new JSON schema
 for each one every time. The suite builds thousands of servers, and all get the same models. A
 model is kept under the function's code and its full signature (types, defaults, limits and
 descriptions), so a tool that differs in any of these gets a model of its own. The server, the

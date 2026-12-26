@@ -76,6 +76,10 @@ ARGUMENTS: dict[str, dict[str, Any]] = {
     "search_chat": {"chat": -1, "words": "a"},
     "search_all_chats": {"words": "a"},
     "search_public_posts": {"hashtag": "#abc"},
+    "list_chats": {},
+    "scheduled_messages": {},  # spec 062
+    "search_public_chats": {"words": "x"},  # spec 062
+    "chat_info": {"chat": -1},  # spec 062
     "unread_chats": {},
     "unanswered_chats": {},
     "sent_chats": {},

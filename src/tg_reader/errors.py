@@ -113,6 +113,27 @@ STORED_SIGN_IN_DAMAGED = (
     f"The sign-in stored on {_HERE} is damaged and cannot be used. "
     "Run the sign-in command to sign in again."
 )
+KEYCHAIN_FAILED_NOT_RECOGNISED = (
+    f"The {_STORE} could not be updated, so the old sign-in is still stored on {_HERE}. "
+    "Run the command again."
+)
+SIGN_IN_NOT_RECOGNISED = (
+    f"Telegram does not recognise the sign-in stored on {_HERE}. Try again; if this stays, "
+    "run the sign-in command to sign in again."
+)
+_END_IF_LISTED = f"If {_HERE} still shows in Telegram → Settings → Devices, end it there."
+SIGN_IN_NOT_RECOGNISED_REMOVED = (
+    f"Telegram does not recognise the stored sign-in, so it was removed from {_HERE}. "
+    f"{_END_IF_LISTED}"
+)
+SIGN_OUT_NOT_RECOGNISED = (
+    f"Telegram does not recognise the stored sign-in, so it could not be used to sign out. It "
+    f"was removed from {_HERE}; the app keys are kept. {_END_IF_LISTED}"
+)
+SIGN_OUT_NOT_RECOGNISED_ALL = (
+    f"Telegram does not recognise the stored sign-in, so it could not be used to sign out. It "
+    f"was removed from {_HERE} with the app keys. {_END_IF_LISTED}"
+)
 SIGN_OUT_SESSION_DAMAGED = (
     f"The sign-in stored on {_HERE} was damaged, so it could not be used to sign out on "
     f"Telegram. It was removed from {_HERE}; the app keys are kept. If {_HERE} still shows "
@@ -209,6 +230,10 @@ MCP_NOT_SIGNED_IN = (
 MCP_SIGN_IN_INVALID = (
     "The Telegram sign-in is no longer valid (it was ended in Telegram). "
     "Ask the owner to run the sign-in command in their own terminal."
+)
+MCP_SIGN_IN_NOT_RECOGNISED = (
+    "Telegram does not recognise the stored sign-in. Try again; if this stays, ask the owner "
+    "to run the sign-in command in their own terminal."
 )
 MCP_STORED_SIGN_IN_DAMAGED = (
     f"The Telegram sign-in stored on {_HERE} is damaged and cannot be used. "
@@ -364,8 +389,60 @@ def counts_stopped_by_wait(time: str, start: str) -> str:
 CHAT_NOT_FOUND_HINT = "Give a chat number or an @name; find_chats finds a chat by its name."
 
 
+# --- links as `chat` (spec 061) -------------------------------------------------------------------
+
+INVITE_OR_PHONE_LINK = (
+    "This is an invite or phone link. The reader never opens or joins through such links. If you "
+    "are in the chat, find_chats finds it by name."
+)
+LINK_NAMES_NO_CHAT = (
+    "This Telegram link does not name a chat or a message that the reader can open."
+)
+LINK_NEEDS_A_MESSAGE = "Give the message number, or a link to one message as `chat`."
+LONG_NUMBER_HINT = "If this number comes from a t.me/c/ link, give the whole link."
+
+
+def link_two_values(name: str) -> str:
+    return f"This link names two different values for `{name}`."
+
+
+def link_conflict(what: str, linked: int, name: str, given: str) -> str:
+    return f"The link names {what} {linked}, but the input `{name}` says {given}. Give one of them."
+
+
+def link_comment_refused(comment: int, post: int) -> str:
+    return (
+        f"This link names comment {comment} under post {post}. This tool cannot open a comment; "
+        "read_replies with this link shows it."
+    )
+
+
+def link_newer_comments(comment: int) -> str:
+    return (
+        f"The link names comment {comment}, so newer comments are not shown. If {comment} is not "
+        "in the list, Telegram did not return it."
+    )
+
+
+def link_message_not_used(message: int) -> str:
+    return (
+        f"The link names message {message}, which this tool does not use. To see that message, "
+        "call read_around with this link."
+    )
+
+
+def link_may_be_a_topic(number: int) -> str:
+    return f"If {number} is a topic, give topic {number}."
+
+
+def link_topic_to_give(thread: int) -> str:
+    return f"To read only that topic, give topic {thread}."
+
+
 def chat_not_found(text: str) -> str:
     base = f"Chat not found: {text}."
+    if re.fullmatch(r"[0-9]{10,}", text):  # by the form of the number only (spec 061)
+        return f"{base} {LONG_NUMBER_HINT}"
     if re.fullmatch(r"-?[0-9]+", text) or text.startswith("@"):
         return base
     return f"{base} {CHAT_NOT_FOUND_HINT}"
@@ -538,6 +615,21 @@ def comments_line(count: int) -> str:
     return f"comments: {count}"
 
 
+def post_facts_line(
+    views: int | None, forwards: int | None, edited: datetime.datetime | None
+) -> str | None:
+    """`views: <n>, forwards: <n>, edited: <local time>` with the parts that Telegram sent, or
+    `None` without any (spec 061)."""
+    parts = []
+    if views is not None:
+        parts.append(f"views: {views}")
+    if forwards is not None:
+        parts.append(f"forwards: {forwards}")
+    if edited is not None:
+        parts.append(f"edited: {edited.astimezone():%Y-%m-%d %H:%M}")
+    return ", ".join(parts) or None
+
+
 # Spec 045, reaction counts in a message block.
 def reactions_line(kinds: Sequence[str], more: int) -> str:
     """`reactions: <label> <count>, ...`, and how many kinds are not shown."""
@@ -610,6 +702,50 @@ GIVE_ONE_HASHTAG = "Give one hashtag to search for, for example #AI."
 ASK_ROWS = "Ask for between 1 and 100 rows."
 NOT_MEMBER = "People counts and poll voters are only for chats the owner is a member of."
 ASK_DAYS = "Ask for between 1 and 366 days."
+# Spec 062, chat_info.
+NOT_GROUP_OR_CHANNEL = "chat_info is for groups and channels only."
+CHAT_FACTS_REFUSED = "Telegram does not give the facts of this chat to this account."
+# Spec 062, search_public_chats.
+PUBLIC_SEARCH_WORDS = "Give search words of 1 to 100 characters."
+ASK_PUBLIC_CHATS = "Ask for between 1 and 50 chats."
+PUBLIC_SEARCH_TOO_SHORT = "Telegram needs a longer text to search."
+NO_PUBLIC_CHATS = "No public group or channel found for these words."
+PUBLIC_SEARCH_CLOSING = (
+    "Telegram chooses these results and the list may not be complete. It compares the words "
+    "with names and @names, not with descriptions or posts. To read a chat that is not joined, "
+    "use its @name."
+)
+# Spec 062, scheduled_messages.
+ASK_SCHEDULED = "Ask for between 1 and 100 messages."
+BAD_AFTER_SCHEDULED = "after_message must be a whole number above 0."
+NO_SAVED_MESSAGES = "Saved Messages is not in the chat list."
+SCHEDULED_NOT_MEMBER = "Scheduled messages are only for chats the owner is a member of."
+SCHEDULED_NEEDS_ADMIN = "Telegram shows the scheduled messages of this chat to its admins only."
+SCHEDULE_NUMBER_GONE = (
+    "This number is not in the schedule any more. Ask again without after_message."
+)
+NO_SCHEDULED = "No scheduled messages in this chat."
+NO_REMINDERS = "No reminders in Saved Messages."
+
+
+def scheduled_in(chat: str) -> str:
+    return (
+        f"Scheduled in: {chat}. The numbers below belong to the schedule only; "
+        "other tools cannot use them."
+    )
+
+
+def more_scheduled(count: int, after: int) -> str:
+    what = "message" if count == 1 else "messages"
+    return f"{count} more scheduled {what}; ask again with after_message {after}."
+
+
+def more_public_chats(count: int, *, at_limit: bool) -> str:
+    how = "give more exact words" if at_limit else "ask with a larger limit"
+    found = "was" if count == 1 else "were"
+    return f"{count} more {found} found; {how}."
+
+
 # Spec 038, who reacted (functional 2.3 and 2.4).
 REACTIONS_NOT_MEMBER = "Who reacted is only for chats the owner is a member of."
 NO_REACTIONS = "This message has no reactions."
@@ -754,6 +890,37 @@ def folder_not_found(text: str) -> str:
 
 def more_than_one_folder(name: str) -> str:
     return f"More than one folder has the name {name}. Rename one in Telegram."
+
+
+NO_CHATS = "No chats."
+NO_CHATS_WITH_FILTERS = "No chats with these filters."
+NO_MORE_CHATS = "No more chats."
+BAD_NEXT_PART = "next_part is not valid; ask again without it."
+
+
+def more_list_chats(n: int, value: str) -> str:
+    return (
+        f"{more_folder_chats(n)} For the next part, ask again with the same inputs and "
+        f'next_part "{value}".'
+    )
+
+
+def list_moved(n: int, since: str | None) -> str:
+    chats = "1 chat" if n == 1 else f"{n} chats"
+    after = "" if since is None else f" since {since}"
+    return f"{chats} got new messages{after}; ask without next_part to see them."
+
+
+def draft_heading(moment: str | None) -> str:
+    return "Draft, not sent:" if moment is None else f"Draft of {moment}, not sent:"
+
+
+def list_went_on(moment: str | None) -> str:
+    if moment is None:
+        return "Went on from next_part: only the chats after its point are listed."
+    return (
+        f"Went on from next_part: only chats with a last message at or before {moment} are listed."
+    )
 
 
 def more_folder_chats(n: int) -> str:
@@ -914,6 +1081,16 @@ class StoredSessionDamaged(TgError):
 
 class SessionEnded(TgError):
     """Telegram rejected the stored sign-in during a read (ended from Settings > Devices)."""
+
+
+class SignInNotRecognised(TgError):
+    """Telegram does not know the key of the stored sign-in. It can be temporary, so only
+    `login` and `logout` remove the sign-in."""
+
+
+class SignInRefused(TgError):
+    """Telegram answered 401 without saying that the sign-in ended. Tools and `status` keep
+    the sign-in; `login` and `logout` may remove it."""
 
 
 class Offline(TgError):
@@ -1104,6 +1281,14 @@ class ReactionsNotMember(TgError):
     """Who reacted needs a chat the owner is a member of (spec 038)."""
 
 
+class ChatFactsRefused(TgError):
+    """Telegram does not give the facts of this chat to this account (spec 062)."""
+
+
+class ScheduledNeedsAdmin(TgError):
+    """Telegram shows this chat's schedule to its admins only (spec 062)."""
+
+
 class NoMoreAfter(TgError):
     """A part of a period was asked for after a message and nothing follows (spec 026)."""
 
@@ -1145,6 +1330,7 @@ _FIXED: dict[type[TgError], str] = {
     NotInTerminal: NOT_IN_TERMINAL,
     NotSignedIn: NOT_SIGNED_IN,
     SignInInvalid: SIGN_IN_INVALID,
+    SignInNotRecognised: SIGN_IN_NOT_RECOGNISED,
     StoredSessionDamaged: STORED_SIGN_IN_DAMAGED,
     Offline: OFFLINE,
     NotAnswering: NOT_ANSWERING,
@@ -1202,6 +1388,7 @@ def message_for(error: TgError) -> str:
 _MCP_FIXED: dict[type[TgError], str] = {
     NotSignedIn: MCP_NOT_SIGNED_IN,
     SignInInvalid: MCP_SIGN_IN_INVALID,
+    SignInNotRecognised: MCP_SIGN_IN_NOT_RECOGNISED,
     StoredSessionDamaged: MCP_STORED_SIGN_IN_DAMAGED,
     Offline: MCP_OFFLINE,
     NotAnswering: NOT_ANSWERING,
@@ -1229,6 +1416,8 @@ _MCP_FIXED: dict[type[TgError], str] = {
     ContentRefused: CONTENT_REFUSED,
     NotMember: NOT_MEMBER,
     ReactionsNotMember: REACTIONS_NOT_MEMBER,
+    ChatFactsRefused: CHAT_FACTS_REFUSED,
+    ScheduledNeedsAdmin: SCHEDULED_NEEDS_ADMIN,
     ChannelPoll: CHANNEL_POLL,
     AnonymousPoll: ANONYMOUS_POLL,
     NoVotesYet: NO_VOTES_YET,
@@ -1619,6 +1808,33 @@ def use_since(
     end = "" if until is None else f" and until {quoted(until)}"
     place = "" if instead is None else f" instead of {instead}"
     return f"Use since {quoted(start)}{end}{place}."
+
+
+# --- the most viewed posts (spec 061) -------------------------------------------------------------
+
+ASK_POSTS = "Ask for between 1 and 20 posts."
+MOST_VIEWED_OR_AFTER = "Give either most_viewed or after_message, not both."
+ONLY_CHANNEL_POSTS = "Only posts of a channel have view counts."
+NO_VIEWED_POSTS = "No posts with view counts in this period."
+
+
+def most_viewed_title(period: str, shown: int, compared: int) -> str:
+    posts = "post" if compared == 1 else "posts"
+    return f"{period}: the {shown} most viewed of {compared} {posts}, most views first."
+
+
+def posts_not_shown(shown: int, chosen: int) -> str:
+    return (
+        f"Only {shown} of the {chosen} chosen posts fit in this answer. For an answer that is not "
+        "cut, ask again with a smaller most_viewed; to see other posts, ask for a shorter period."
+    )
+
+
+def only_first_compared(up_to: datetime.datetime, rest: str) -> str:
+    return (
+        f"The first 3,000 messages were compared, up to {up_to.astimezone():%Y-%m-%d %H:%M}. "
+        f"There may be more; for them, ask again with most_viewed. {rest}"
+    )
 
 
 # --- search_in_voice (spec 057) ------------------------------------------------------------------

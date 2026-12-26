@@ -25,8 +25,11 @@ from tg_reader.errors import (
     PasswordWrong,
     QrExpired,
     QrTimeout,
+    SessionEnded,
     SignInCopyLeft,
     SignInLost,
+    SignInNotRecognised,
+    SignInRefused,
     SignInUnchecked,
     StoredSessionDamaged,
     TgError,
@@ -54,6 +57,10 @@ type ClientFactory = Callable[[Credentials], TelegramPort]
 
 QR_TOTAL_SECONDS = 120.0  # how long the QR sign-in waits in total (functional spec 2.1.1)
 MAX_ATTEMPTS = 3  # code attempts, and password attempts (spec 2.2)
+RECHECK_AFTER = 3.0  # seconds before the second look at a sign-in that may still work
+
+# Answers that do not say the sign-in ended: it is removed only when they repeat.
+_UNCLEAR = (SignInNotRecognised, SignInRefused)
 
 
 class _Cancelled(Exception):
@@ -72,6 +79,7 @@ class _State:
     waiter: FloodWaiter = field(default_factory=FloodWaiter)  # one wait budget per run
     clock: Clock = time.monotonic
     use_code: bool = False
+    sleep: Sleep = asyncio.sleep
     qr_factory: ClientFactory = connect_client
 
 
@@ -114,10 +122,13 @@ async def _check_stored(creds: Credentials, factory: ClientFactory, waiter: Floo
     """
     client = factory(creds)
     try:
-        await client.connect()
+        await waiter.call(client.connect)
         me = await waiter.call(client.get_me)
+    except SessionEnded:
+        return False
     finally:
-        await client.disconnect()
+        with contextlib.suppress(TgError):  # must not hide the real outcome
+            await client.disconnect()
     if me is not None:
         print(errors.already_signed_in(me.full_name))
         return True
@@ -132,7 +143,7 @@ async def _flow(term: Terminal, factory: ClientFactory, state: _State) -> None:
     state.kept = True  # an item exists, with or without a session
     keys = stored
     if stored.session is not None:
-        damaged = False
+        damaged = unknown = False
         try:
             if await _check_stored(stored, factory, state.waiter):
                 return
@@ -143,17 +154,30 @@ async def _flow(term: Terminal, factory: ClientFactory, state: _State) -> None:
             return
         except StoredSessionDamaged:  # not signed in: the stored session cannot be read
             damaged = True
-        # The session was ended elsewhere or is damaged: keep the keys, drop only the session.
+        except _UNCLEAR as first:  # one such answer may pass: look again before removing
+            await state.sleep(RECHECK_AFTER)
+            try:
+                if await _check_stored(stored, factory, state.waiter):
+                    return
+            except _UNCLEAR as again:
+                if (type(again), again.error_name) != (type(first), first.error_name):
+                    raise
+                unknown = True
+        _require_qr(state)  # before anything is removed
+        # The session cannot be used any more: keep the keys, drop only the session.
         try:
             kept = secrets_store.clear_session(stored.session)
         except secrets_store.STORE_ERRORS as exc:
-            print(_clear_failed(exc, damaged))
+            print(_clear_failed(exc, damaged, unknown))
             raise _Stopped from None
         if kept is not None and kept.session is not None:
             # A newer sign-in was stored meanwhile: check that one, make no new one.
             await _flow(term, factory, state)
             return
-        print(errors.STORED_SIGN_IN_DAMAGED if damaged else errors.SIGN_IN_INVALID)
+        if unknown:
+            print(errors.SIGN_IN_NOT_RECOGNISED_REMOVED)
+        else:
+            print(errors.STORED_SIGN_IN_DAMAGED if damaged else errors.SIGN_IN_INVALID)
         keys = kept or stored.without_session()
     await _sign_in(term, factory, state, keys)
 
@@ -175,9 +199,20 @@ def _newer_keys_after_rejection(rejected: Credentials) -> bool:
     return False
 
 
-def _clear_failed(exc: TgError, damaged: bool) -> str:
+def _require_qr(state: _State) -> None:
+    """Stop before a QR sign-in in a window that cannot draw the code."""
+    if not state.use_code and not platforms.console_draws_colour():
+        print(errors.QR_NOT_DRAWN)
+        raise _Stopped
+
+
+def _clear_failed(exc: TgError, damaged: bool, unknown: bool) -> str:
     """The text when the old session could not be removed from the store. Only a session that
     ended on Telegram may be called signed out."""
+    if unknown:  # not known to have ended on Telegram: never "signed out"
+        if isinstance(exc, SignInLost | SignInCopyLeft | SignInUnchecked):
+            return message_for(exc)
+        return errors.KEYCHAIN_FAILED_NOT_RECOGNISED
     own = isinstance(exc, SignInCopyLeft | SignInUnchecked) or (
         isinstance(exc, SignInLost) and damaged
     )
@@ -194,9 +229,7 @@ async def _sign_in(
     term: Terminal, factory: ClientFactory, state: _State, keys: Credentials | None
 ) -> None:
     """Sign in with `keys` from the Keychain (no prompts), or ask for them when None."""
-    if not state.use_code and not platforms.console_draws_colour():
-        print(errors.QR_NOT_DRAWN)  # before any question, and no code is asked from Telegram
-        raise _Stopped
+    _require_qr(state)  # before any question, and no code is asked from Telegram
     if platforms.warns_about_the_store():  # before anything that would be stored is asked
         print(errors.KEYRING_WARNING)
     if keys is None:
@@ -383,7 +416,11 @@ def run(
             else client_factory
         )
     state = _State(
-        waiter=FloodWaiter(sleep), clock=clock, use_code=use_code, qr_factory=qr_client_factory
+        waiter=FloodWaiter(sleep),
+        clock=clock,
+        use_code=use_code,
+        sleep=sleep,
+        qr_factory=qr_client_factory,
     )
     try:
         asyncio.run(_flow(term, client_factory, state))

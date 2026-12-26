@@ -23,6 +23,10 @@ MAX_DAYS = 90
 # here (a later tool) is counted after these, in the order it first appears in the log.
 TOOL_ORDER = (
     "find_chats",
+    "chat_info",  # spec 062
+    "search_public_chats",  # spec 062
+    "scheduled_messages",  # spec 062
+    "list_chats",  # spec 060
     "read_messages",
     "read_around",
     "read_replies",

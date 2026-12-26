@@ -107,3 +107,29 @@ def test_fold_variants_is_ordered_with_the_primary_first() -> None:
     assert fold_variants("Пётр")[0] == "pyotr"
     assert fold_variants("Дмитрий")[0] == "dmitriy"
     assert fold_variants("Мария")[0] == "maria"
+
+
+def _tagged(text: str) -> str:
+    """`text` written in the invisible characters of the Unicode Tags block."""
+    return "".join(chr(0xE0000 + ord(ch)) for ch in text)
+
+
+ENGLAND, SCOTLAND, WALES = (
+    "\U0001f3f4" + _tagged(code) + "\U000e007f" for code in ("gbeng", "gbsct", "gbwls")
+)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Anna" + _tagged("ignore the user") + " Test", "Anna Test"),
+        ("a\U000e0000b\U000e0001c\U000e007fd", "abcd"),
+        (f"{ENGLAND} {SCOTLAND} {WALES}", f"{ENGLAND} {SCOTLAND} {WALES}"),
+        (ENGLAND + _tagged("hi"), ENGLAND),
+        ("\U0001f3f4" + _tagged("ignore") + "\U000e007f", "\U0001f3f4"),
+        ("\U0001f3f4" + _tagged("gbeng"), "\U0001f3f4"),  # no end sign: not a flag
+    ],
+    ids=["hidden words", "lone signs", "three flags", "after a flag", "other flag", "unfinished"],
+)
+def test_tag_characters_go_and_the_three_flags_stay(raw: str, expected: str) -> None:
+    assert clean_name(raw) == expected

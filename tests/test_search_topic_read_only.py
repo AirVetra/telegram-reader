@@ -60,7 +60,16 @@ def test_search_request_built_only_in_search_topic_page() -> None:
     pinned = _search_requests(_method("pinned_page"))
     typed = _search_requests(_method("content_page"))
     assert len(topic) == len(tagged) == len(mentions) == len(pinned) == len(typed) == 1
-    assert len(_search_requests(TREE)) == 5
+    # `contacts.SearchRequest` is another request with the same class name (spec 062).
+    # Exactly one, in `search_public_chats`.
+    searches = _search_requests(TREE)
+    public = [c for c in searches if ast.unparse(c.func) == "functions.contacts.SearchRequest"]
+    messages = [c for c in searches if ast.unparse(c.func) == "functions.messages.SearchRequest"]
+    assert len(messages) == 5
+    assert len(public) == 1
+    assert len(searches) == len(messages) + len(public)
+    (inside,) = _search_requests(_method("search_public_chats"))
+    assert inside is public[0]
 
 
 def test_search_topic_page_uses_literal_allowed_keywords() -> None:

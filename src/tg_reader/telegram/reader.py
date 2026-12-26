@@ -24,12 +24,16 @@ from telethon.tl import functions, types
 
 from tg_reader.access import FolderRule, Readable
 from tg_reader.errors import (
+    PUBLIC_SEARCH_TOO_SHORT,
     ApiKeysRejected,
+    ChatFactsRefused,
+    ChatNotFound,
     CodeExpired,
     CodeWrong,
     CommentsRefused,
     ContentRefused,
     FloodWait,
+    InvalidInput,
     NextPartExpired,
     NoCommentSection,
     NotAnswering,
@@ -39,8 +43,11 @@ from tg_reader.errors import (
     PhoneRejected,
     PhoneUnregistered,
     QrExpired,
+    ScheduledNeedsAdmin,
     SessionEnded,
     SignInLimited,
+    SignInNotRecognised,
+    SignInRefused,
     StoredSessionDamaged,
     TagsNeedPremium,
     TgError,
@@ -67,12 +74,16 @@ from tg_reader.telegram.models import (
     AttachmentFacts,
     CallInfo,
     CallResult,
+    ChatFacts,
     ChatInfo,
     ChatKind,
+    ChecklistInfo,
+    ChecklistItem,
     CommentsPage,
     CommonChatsPage,
     Content,
     ContentPage,
+    DraftInfo,
     EventInfo,
     EventKind,
     GlobalPage,
@@ -98,12 +109,14 @@ from tg_reader.telegram.models import (
     PostHit,
     PostsCursor,
     PostsPage,
+    PublicChat,
     QrToken,
     ReactionCountFacts,
     ReactionEntry,
     ReactionFacts,
     ReactionListPage,
     SavedTag,
+    ScheduledItem,
     SearchCursor,
     SharedContact,
     TopicInfo,
@@ -382,6 +395,24 @@ class TelegramPort(Protocol):
         """
         ...
 
+    async def chat_facts(self, chat: Readable) -> ChatFacts:
+        """The facts of one group or channel (one request, a read; spec 062). Raises
+        `ChatNotFound` when a channel has no known peer, `ChatFactsRefused` when Telegram does
+        not give the facts to this account, `SessionEnded` if the sign-in was ended."""
+        ...
+
+    async def search_public_chats(self, words: str) -> tuple[PublicChat, ...]:
+        """The public groups and channels Telegram finds for `words` (one `contacts.search`, a
+        read; spec 062), in its order, each once. Raises `InvalidInput` for words that are too
+        short for Telegram, `SessionEnded` if the sign-in was ended."""
+        ...
+
+    async def scheduled_messages(self, chat: Readable) -> tuple[ScheduledItem, ...]:
+        """Every message of one chat's schedule (one `messages.getScheduledHistory`, a read;
+        spec 062). Nothing has a link. Raises `ScheduledNeedsAdmin`, `ChatNotFound` for a
+        chat with no known peer, `SessionEnded` if the sign-in was ended."""
+        ...
+
     async def topic_titles(self, chat_id: int, numbers: tuple[int, ...]) -> dict[int, str]:
         """The names of the live forum topics among `numbers` (at most 100) of the chat
         `chat_id` (one request, a read; spec 018). A deleted or unknown number is absent.
@@ -550,14 +581,33 @@ def peer_ids(peer: Any) -> tuple[int, int] | None:
 _GAVE_UP = "Request was unsuccessful"
 
 
+# The 401 answers that mean the sign-in has ended. Others do not (for example
+# SESSION_PASSWORD_NEEDED, ACTIVE_USER_REQUIRED, AUTH_KEY_PERM_EMPTY): the sign-in is kept.
+_ENDED = (
+    errors.AuthKeyUnregisteredError,
+    errors.AuthKeyInvalidError,
+    errors.SessionRevokedError,
+    errors.SessionExpiredError,
+    errors.UserDeactivatedError,
+    errors.UserDeactivatedBanError,
+)
+
+
 def translate(exc: BaseException) -> TgError | None:
     """Map a Telethon or network exception to our error type, or `None` if unknown."""
     match exc:
         case errors.TypeNotFoundError():
             # Its text holds the unread rest of Telegram's answer: only this name goes on.
             return TgError("UnknownAnswerType")
-        case errors.UnauthorizedError():
+        # AUTH_KEY_DUPLICATED: Telegram has already ended the sign-in (error page, 406).
+        case errors.AuthKeyDuplicatedError():
             return SessionEnded("SessionEnded")
+        case errors.AuthKeyNotFound():
+            return SignInNotRecognised("SignInNotRecognised")
+        case errors.UnauthorizedError() if isinstance(exc, _ENDED):
+            return SessionEnded("SessionEnded")
+        case errors.UnauthorizedError():
+            return SignInRefused(type(exc).__name__.removesuffix("Error"))
         case errors.PhoneCodeInvalidError():
             return CodeWrong("PhoneCodeInvalid")
         case errors.PhoneCodeExpiredError():
@@ -612,6 +662,19 @@ async def _translating() -> AsyncIterator[None]:
 GROUP_LOOKUP_BATCH = 100  # numbers in one `messages.getChats` (our choice, spec 055)
 GROUP_LOOKUP_TIMEOUT = 10  # seconds for one answer
 _INVALID_NUMBER = (errors.ChatIdInvalidError, errors.PeerIdInvalidError)
+# The refusals of the two facts requests (spec 062); other errors keep the general text.
+_NO_FACTS = (
+    errors.ChannelInvalidError,
+    errors.ChannelPrivateError,
+    errors.ChannelPublicGroupNaError,
+    errors.ChatIdInvalidError,
+    errors.PeerIdInvalidError,
+)
+# What the reader always asks `contacts.search` for (spec 062), so that a cut by access can
+# still fill the answer.
+_PUBLIC_SEARCH_LIMIT = 50
+# The `schedule_date` that means "when the person comes online" (spec 062).
+_WHEN_ONLINE = 0x7FFFFFFE
 _INPUT_CHANNELS = (types.InputChannel, types.InputChannelFromMessage)
 
 
@@ -639,18 +702,27 @@ class TelethonReader:
 
     async def connect(self) -> None:
         async with _translating():
-            await self._client.connect()
+            try:
+                await self._client.connect()
+            except (errors.FloodWaitError, errors.FloodPremiumWaitError):
+                # Telethon returns at once from a second connect on an open connection, so
+                # close it: the retry then does the whole connect again.
+                await self._client.disconnect()
+                raise
 
     async def get_me(self) -> Me | None:
+        # Not `is_user_authorized()`: it answers False to every Telegram error, a wait too.
         async with _translating():
-            try:
-                if not await self._client.is_user_authorized():
+            user = await self._client.get_me()
+            if user is None:
+                # `get_me()` gives None for every 401 answer: ask again to learn which one.
+                try:
+                    answer = await self._client(
+                        functions.users.GetUsersRequest([types.InputUserSelf()])
+                    )
+                except _ENDED:
                     return None
-                user = await self._client.get_me()
-            except errors.UnauthorizedError:
-                return None
-        if user is None:
-            return None
+                user = answer[0]
         return _me_from(user)
 
     async def send_code(self, phone: str) -> str:
@@ -732,6 +804,8 @@ class TelethonReader:
                         protected=_is_protected(entity),
                         forum=_is_forum(entity),
                         forbidden=isinstance(entity, types.ChatForbidden),
+                        # The raw dialog only: Telethon's own draft object can write.
+                        draft=_draft_info(getattr(getattr(dialog, "dialog", None), "draft", None)),
                     )
         return list(chats.values())
 
@@ -887,7 +961,7 @@ class TelethonReader:
                         more = True
                         break
                     found.append(_message_info(msg, chat.chat))
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return MessagePage(tuple(found), more)
 
@@ -906,6 +980,8 @@ class TelethonReader:
         found: list[MessageInfo] = []
         more = False
         answered = False
+        received = 0
+        last = 0  # number of the last message received
         async with _translating():
             try:
                 try:
@@ -913,7 +989,10 @@ class TelethonReader:
                         peer, limit=limit + 1, offset_id=before or 0, reply_to=topic
                     ):
                         answered = True
+                        received += 1
+                        last = int(msg.id)
                         if since is not None and msg.date < since:
+                            received = 0  # the period ended the read, not the request's limit
                             break
                         info = _message_info(msg, chat.chat)
                         if topic_of(chat.chat, info) != topic:
@@ -929,9 +1008,14 @@ class TelethonReader:
                     if answered or not _general_refused(topic, exc):
                         raise
                     return await self._general_from_whole_chat(peer, chat, limit, before, since)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
-        return MessagePage(tuple(found), more)
+        # Telegram gave all that was asked (`limit` + 1) and some were dropped here: older
+        # ones may exist.
+        if received > limit and len(found) <= limit:
+            more = True
+        # With nothing left to show, the next part still needs a number to start at.
+        return MessagePage(tuple(found), more, scanned_to=last if more and not found else None)
 
     async def _general_from_whole_chat(
         self,
@@ -1002,7 +1086,7 @@ class TelethonReader:
                         more = True
                         scanned_to = int(msg.id)
                         break
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return MessagePage(tuple(found), more, scanned_to=scanned_to)
 
@@ -1020,7 +1104,7 @@ class TelethonReader:
                 ):
                     if _of_this_chat(msg, chat.chat) and msg.id <= message:
                         kept.append(_message_info(msg, chat.chat))
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return tuple(kept)
 
@@ -1034,7 +1118,7 @@ class TelethonReader:
                 response = await self._client(
                     functions.messages.GetRichMessageRequest(peer=peer, id=message)
                 )
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
             except (errors.FloodWaitError, errors.FloodPremiumWaitError):
                 raise  # `_translating` makes it a wait
@@ -1074,7 +1158,7 @@ class TelethonReader:
                         # never counted. `seen` still counts it, so paging goes on.
                         if not in_excluded_topic(item.topic_id, chat.skip_topics):
                             items.append(item)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return ActivityPage(
             tuple(items),
@@ -1095,7 +1179,7 @@ class TelethonReader:
                 async for msg in self._client.iter_messages(peer, offset_id=message + 1, limit=1):
                     if _of_this_chat(msg, chat.chat) and msg.id == message:
                         found = msg
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         if found is None:
             return None
@@ -1116,7 +1200,7 @@ class TelethonReader:
                 async for msg in self._client.iter_messages(peer, offset_id=message + 1, limit=1):
                     if _of_this_chat(msg, chat.chat) and msg.id == message:
                         found = msg
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         if found is None:
             return None
@@ -1138,7 +1222,7 @@ class TelethonReader:
                         peer=peer, id=message, limit=limit, offset=offset
                     )
                 )
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         users = {u.id: u for u in getattr(response, "users", ()) if isinstance(u, types.User)}
         chats = {utils.get_peer_id(c): c for c in getattr(response, "chats", ())}
@@ -1162,7 +1246,7 @@ class TelethonReader:
                         peer=peer, id=message, limit=limit, option=option, offset=offset
                     )
                 )
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         users = {u.id: u for u in getattr(response, "users", ()) if isinstance(u, types.User)}
         votes = tuple(_poll_vote(v, users) for v in getattr(response, "votes", ()))
@@ -1183,7 +1267,7 @@ class TelethonReader:
                 async for msg in self._client.iter_messages(peer, reverse=True, offset_date=margin):
                     if _of_this_chat(msg, chat.chat) and msg.date >= start:
                         return int(msg.id)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return None
 
@@ -1204,7 +1288,7 @@ class TelethonReader:
                     # message Telegram may fill the page with older ones: drop them.
                     if _of_this_chat(msg, chat.chat) and msg.id > after:
                         kept.append(_message_info(msg, chat.chat))
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return AfterChunk(tuple(kept), len(kept) < limit)
 
@@ -1230,7 +1314,7 @@ class TelethonReader:
         async with _translating():
             try:
                 response = await self._client(request)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
             except errors.MsgIdInvalidError as exc:
                 raise NoCommentSection("NoCommentSection") from exc
@@ -1264,7 +1348,7 @@ class TelethonReader:
                     if _of_this_chat(msg, chat.chat) and msg.id == message:
                         self._found[(chat.chat.chat_id, message)] = msg
                         return _attachment_facts(msg, chat.chat)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return None
 
@@ -1381,7 +1465,7 @@ class TelethonReader:
                         more = True
                         scanned_until = msg.date
                         break
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return MessagePage(tuple(found), more, scanned_until, not_shown_at=not_shown_at)
 
@@ -1414,7 +1498,7 @@ class TelethonReader:
         async with _translating():
             try:
                 response = await self._client(request)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
             except _CONTENT_REFUSALS as exc:
                 if content is None:
@@ -1427,7 +1511,8 @@ class TelethonReader:
         next_cursor = None
         if last is not None:
             peer = last.input_chat or types.InputPeerEmpty()
-            next_cursor = SearchCursor(int(response.next_rate or 0), peer, int(last.id))
+            rate = int(response.next_rate or 0) or int(last.date.timestamp())
+            next_cursor = SearchCursor(rate, peer, int(last.id))
         return GlobalPage(hits, next_cursor, False)
 
     async def common_chats_page(self, user: int, *, max_id: int, limit: int) -> CommonChatsPage:
@@ -1441,7 +1526,7 @@ class TelethonReader:
                         user_id=utils.get_input_user(peer), max_id=max_id, limit=limit
                     )
                 )
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
             except errors.UserIdInvalidError:
                 return CommonChatsPage((), None)  # for example a deleted account
@@ -1466,7 +1551,7 @@ class TelethonReader:
         async with _translating():
             try:
                 response = await self._client(request)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
             except errors.OffsetPeerIdInvalidError as exc:
                 raise NextPartExpired("OffsetPeerIdInvalid") from exc
@@ -1531,7 +1616,7 @@ class TelethonReader:
                 response = await self._client(
                     functions.messages.GetOutboxReadDateRequest(peer=peer, msg_id=message_id)
                 )
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
             except errors.RPCError as exc:
                 refusal = _read_date_refusal(exc)
@@ -1542,6 +1627,76 @@ class TelethonReader:
         if isinstance(response, types.OutboxReadDate) and isinstance(date, datetime.datetime):
             return OutboxRead(date)
         return OutboxRead(None)
+
+    async def chat_facts(self, chat: Readable) -> ChatFacts:
+        number = chat.chat.chat_id
+        basic = chat.chat.kind is ChatKind.GROUP
+        request: Any
+        if basic:
+            request = functions.messages.GetFullChatRequest(chat_id=-number)
+        else:
+            peer = self._peers.get(number)
+            if peer is None:
+                raise ChatNotFound(str(number))
+            request = functions.channels.GetFullChannelRequest(
+                channel=utils.get_input_channel(peer)
+            )
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except _NO_FACTS as exc:
+                raise ChatFactsRefused("ChatFactsRefused") from exc
+        return _chat_facts(response, number, basic)
+
+    async def search_public_chats(self, words: str) -> tuple[PublicChat, ...]:
+        # Only the two documented inputs: `broadcasts` and `bots` are never set.
+        request = functions.contacts.SearchRequest(q=words, limit=_PUBLIC_SEARCH_LIMIT)
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except (errors.QueryTooShortError, errors.SearchQueryEmptyError) as exc:
+                raise InvalidInput(PUBLIC_SEARCH_TOO_SHORT) from exc
+        return _public_chats(response)
+
+    async def scheduled_messages(self, chat: Readable) -> tuple[ScheduledItem, ...]:
+        number = chat.chat.chat_id
+        peer = self._peers.get(number)  # InputPeerSelf for Saved Messages
+        if peer is None:
+            raise ChatNotFound(str(number))
+        # `hash=0` asks for the whole schedule every time. Not `iter_messages(scheduled=True)`.
+        request = functions.messages.GetScheduledHistoryRequest(peer=peer, hash=0)
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except errors.ChatAdminRequiredError as exc:
+                raise ScheduledNeedsAdmin("ScheduledNeedsAdmin") from exc
+            except errors.PeerIdInvalidError as exc:
+                raise ChatNotFound(str(number)) from exc
+        if isinstance(response, types.messages.MessagesNotModified):
+            raise TgError("UnknownAnswerType")
+        entities = {utils.get_peer_id(x): x for x in (*response.users, *response.chats)}
+        items: list[ScheduledItem] = []
+        for msg in response.messages:
+            if isinstance(msg, types.MessageEmpty):
+                continue
+            _finish_init(self._client, msg, entities)
+            if not _of_this_chat(msg, chat.chat):
+                continue
+            items.append(
+                ScheduledItem(
+                    dataclasses.replace(_message_info(msg, chat.chat), link=None),
+                    when_online=int(msg.date.timestamp()) == _WHEN_ONLINE,
+                    processing=getattr(msg, "video_processing_pending", None) is True,
+                    repeat=_real_int(getattr(msg, "schedule_repeat_period", None)),
+                )
+            )
+        return tuple(items)
 
     async def topic_titles(self, chat_id: int, numbers: tuple[int, ...]) -> dict[int, str]:
         if len(numbers) > _TOPICS_PER_REQUEST:
@@ -1554,7 +1709,7 @@ class TelethonReader:
                 response = await self._client(
                     functions.messages.GetForumTopicsByIDRequest(peer=peer, topics=list(numbers))
                 )
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         return {
             int(topic.id): str(topic.title)
@@ -1577,7 +1732,7 @@ class TelethonReader:
                         limit=_TOPICS_PER_REQUEST,
                     )
                 )
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         dates = {
             int(m.id): m.date
@@ -1595,6 +1750,7 @@ class TelethonReader:
                 unread=None if t.short else int(t.unread_count),
                 mentions=None if t.short else int(t.unread_mentions_count),
                 hidden=t.hidden is True,
+                draft=_topic_draft(t),
             )
             for t in live
         )
@@ -1653,7 +1809,7 @@ class TelethonReader:
                         whole = True
                 if whole:
                     response = await self._client(request(None))
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         entities = {
             utils.get_peer_id(x): x
@@ -1673,8 +1829,8 @@ class TelethonReader:
             if not chat.allows(info):  # defence in depth: never an excluded topic
                 continue
             kept.append(info)
-        following = int(raw[-1].id) if len(raw) >= _TOPIC_SEARCH_PAGE else None
-        return TopicSearchPage(tuple(kept), following)
+        following = _next_offset(response, raw, _TOPIC_SEARCH_PAGE)
+        return TopicSearchPage(tuple(kept), following, _count_of(response), len(raw))
 
     async def content_page(
         self,
@@ -1710,7 +1866,7 @@ class TelethonReader:
         async with _translating():
             try:
                 response: Any = await self._client(request)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
             except _CONTENT_REFUSALS as exc:
                 raise ContentRefused("ContentRefused") from exc
@@ -1738,8 +1894,10 @@ class TelethonReader:
                         dataclasses.replace(_attachment_facts(msg, chat.chat), message=info)
                     )
                     self._found[(chat.chat.chat_id, info.id)] = msg
-        following = int(messages[-1].id) if len(messages) >= _CONTENT_PAGE else None
-        return ContentPage(tuple(kept), following, oldest, tuple(facts))
+        following = _next_offset(response, messages, _CONTENT_PAGE)
+        return ContentPage(
+            tuple(kept), following, oldest, tuple(facts), _count_of(response), len(messages)
+        )
 
     async def pinned_page(self, chat: Readable, *, offset_id: int) -> PinnedPage:
         peer = self._peers.get(chat.chat.chat_id)
@@ -1764,7 +1922,7 @@ class TelethonReader:
         async with _translating():
             try:
                 response: Any = await self._client(request)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         entities = {
             utils.get_peer_id(x): x
@@ -1778,8 +1936,8 @@ class TelethonReader:
             _finish_init(self._client, msg, entities)
             kept.append(_message_info(msg, chat.chat))
         # From the unfiltered answer: a MessageEmpty still takes a place in the page.
-        following = int(messages[-1].id) if len(messages) >= _PINNED_PAGE else None
-        return PinnedPage(tuple(kept), following)
+        following = _next_offset(response, messages, _PINNED_PAGE)
+        return PinnedPage(tuple(kept), following, _count_of(response), len(messages))
 
     async def mentions_page(
         self,
@@ -1816,7 +1974,7 @@ class TelethonReader:
         async with _translating():
             try:
                 response: Any = await self._client(request)
-            except errors.UnauthorizedError as exc:
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
         entities = {
             utils.get_peer_id(x): x
@@ -1835,12 +1993,12 @@ class TelethonReader:
             kept.append(info)
         # A MessageEmpty still takes a place in Telegram's page, so the page is full and
         # the offset come from the unfiltered answer, not from `raw` (review finding 3).
-        following = int(messages[-1].id) if len(messages) >= limit else None
+        following = _next_offset(response, messages, limit)
         # The answer of `messages.messages` holds every match and has no count.
         total: int | None = len(messages)
         if not isinstance(response, types.messages.Messages):
-            total = _real_int(getattr(response, "count", None))
-        return MentionsPage(tuple(kept), following, total)
+            total = _count_of(response)
+        return MentionsPage(tuple(kept), following, total, len(messages))
 
     def _hits_and_last(self, response: Any) -> tuple[tuple[Hit, ...], Any]:
         entities = {
@@ -1962,6 +2120,8 @@ class TelethonReader:
         hint = before.astimezone(datetime.UTC) if before is not None else None
         found: list[MessageInfo] = []
         offset_id = 0
+        total: int | None = None  # of the first answer (`Paging` has the same rule)
+        received = 0
         last: Any = None
         async with _translating():
             try:
@@ -2003,12 +2163,19 @@ class TelethonReader:
                             _finish_init(self._client, msg, entities)
                             info = _message_info(msg, chat.chat)
                             found.append(dataclasses.replace(info, tags=_tag_labels(msg, known)))
-                        if len(raw) < _TAG_PAGE:
+                        following = _next_offset(response, raw, _TAG_PAGE)
+                        total = _count_of(response) if total is None else total
+                        received += len(raw)
+                        if (
+                            following is None
+                            or (total is not None and received >= total and len(raw) < _TAG_PAGE)
+                            or (offset_id and following >= offset_id)
+                        ):
                             return MessagePage(tuple(found), False)
-                        offset_id = int(last.id)
-            except errors.UnauthorizedError as exc:
+                        offset_id = following
+            except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
-        # The page cap: a full last page, so more may exist.
+        # The page cap: more may exist.
         return MessagePage(tuple(found), True, getattr(last, "date", None))
 
 
@@ -2092,6 +2259,42 @@ def _explicit_mute(settings: object, now: datetime.datetime) -> bool | None:
     if settings.silent is not None:
         return bool(settings.silent)
     return None
+
+
+def _draft_info(raw: object) -> DraftInfo | None:
+    """The unsent draft of a raw dialog or topic (spec 060); every value passes a type guard.
+    A draft with no text and no attachment (for example only a chosen reply) is none."""
+    if not isinstance(raw, types.DraftMessage):
+        return None
+    text = raw.message if isinstance(raw.message, str) else ""
+    # A rich draft has its content outside `message`: it is something that was not sent too.
+    media = not isinstance(raw.media, types.InputMediaEmpty | None) or (
+        getattr(raw, "rich_message", None) is not None
+    )
+    if not text.strip() and not media:
+        return None
+    header = raw.reply_to
+    reply_to: int | None = None
+    topic_id: int | None = None if header is None else UNKNOWN_TOPIC
+    if isinstance(header, types.InputReplyToMessage):
+        topic = _real_int(header.top_msg_id)
+        topic_id = UNKNOWN_TOPIC if topic is None else topic
+        if header.reply_to_peer_id is None:  # else it is a number of another chat (spec 054)
+            reply_to = _real_int(header.reply_to_msg_id)
+        if reply_to == topic:  # a header that only names the topic is no reply
+            reply_to = None
+    date = raw.date if isinstance(raw.date, datetime.datetime) else None
+    return DraftInfo(text, date, _entity_links(raw), reply_to, topic_id, media)
+
+
+def _topic_draft(topic: Any) -> DraftInfo | None:
+    """The unsent draft of a forum topic; a reply header that only names the topic is none."""
+    draft = _draft_info(getattr(topic, "draft", None))
+    if draft is None:
+        return None
+    number = int(topic.id)
+    reply_to = None if draft.reply_to == number else draft.reply_to
+    return dataclasses.replace(draft, topic_id=number, reply_to=reply_to)
 
 
 def _unread_state(dialog: Any, now: datetime.datetime) -> UnreadState:
@@ -2234,6 +2437,92 @@ def _marks(channel: Any) -> tuple[str, ...]:
     return tuple(flag for flag in ("verified", "scam", "fake") if getattr(channel, flag, None))
 
 
+def _chat_facts(response: Any, number: int, basic: bool) -> ChatFacts:
+    """The facts of a `messages.ChatFull` answer (spec 062). The members, admins, bots, join
+    requests and the invite link that arrive with them are not read."""
+    full = getattr(response, "full_chat", None)
+    wanted = types.ChatFull if basic else types.ChannelFull
+    if not isinstance(full, wanted):
+        raise TgError("UnknownAnswerType")
+    own = full.id
+    if number != (-own if basic else utils.get_peer_id(types.PeerChannel(own))):
+        raise TgError("UnknownAnswerType")
+    chats: dict[int, Any] = {chat.id: chat for chat in response.chats}
+    entity: Any = chats.get(own)
+    if not isinstance(entity, types.Chat | types.Channel) or getattr(entity, "min", False):
+        entity = None
+    members = getattr(entity, "participants_count", None) if basic else full.participants_count
+    linked_id = getattr(full, "linked_chat_id", None)
+    return ChatFacts(
+        about=full.about or "",
+        members=_real_int(members),
+        online=_real_int(getattr(full, "online_count", None)),
+        linked=_linked_chat(chats, linked_id, basic, number, entity) if linked_id else None,
+        slow_mode=_real_int(getattr(full, "slowmode_seconds", None)),
+        forum=_is_forum(entity),
+        join_request=getattr(entity, "join_request", None) is True,
+        hidden_history=getattr(full, "hidden_prehistory", None) is True,
+        protected=_is_protected(entity),
+        delete_after=_real_int(full.ttl_period),
+        paid_stars=_real_int(getattr(full, "send_paid_messages_stars", None)),
+        has_scheduled=full.has_scheduled is True,
+        marks=_marks(entity),
+    )
+
+
+def _linked_chat(
+    chats: dict[int, Any], linked_id: int, basic: bool, number: int, entity: Any
+) -> ChatInfo:
+    """The linked chat as the answer describes it. Without its entity it has no name, and its
+    kind is a guess from the chat that names it."""
+    marked = utils.get_peer_id(types.PeerChannel(linked_id))
+    linked: Any = chats.get(linked_id)
+    if isinstance(linked, types.Channel | types.ChannelForbidden):
+        return ChatInfo(
+            chat_id=marked,
+            kind=ChatKind.SUPERGROUP if linked.megagroup else ChatKind.CHANNEL,
+            name=linked.title or "",
+            username=_public_username(linked),
+            archived=False,
+            joined=False,
+            usernames=_active_usernames(linked),
+            forum=_is_forum(linked),
+        )
+    group = bool(getattr(entity, "megagroup", False))
+    kind = ChatKind.CHANNEL if group else ChatKind.SUPERGROUP
+    return ChatInfo(marked, kind, "", None, False, joined=False, kind_known=False)
+
+
+def _public_chats(response: Any) -> tuple[PublicChat, ...]:
+    """The groups and channels with a public @name of a `contacts.Found` answer, the personal
+    results first, each once. No peer is kept: a partial entity has no usable access hash."""
+    chats = {chat.id: chat for chat in response.chats}
+    found: dict[int, PublicChat] = {}
+    for peer in (*response.my_results, *response.results):
+        if not isinstance(peer, types.PeerChannel):
+            continue
+        entity = chats.get(peer.channel_id)
+        username = _public_username(entity)
+        if not isinstance(entity, types.Channel) or username is None:
+            continue
+        number = utils.get_peer_id(peer)
+        chat = ChatInfo(
+            chat_id=number,
+            kind=_chat_kind(entity),
+            name=entity.title or "",
+            username=username,
+            archived=False,
+            joined=False,
+            marks=_marks(entity),
+            protected=_is_protected(entity),
+            forum=_is_forum(entity),
+            usernames=_active_usernames(entity),
+        )
+        if number not in found:
+            found[number] = PublicChat(chat, _real_int(entity.participants_count))
+    return tuple(found.values())
+
+
 def _person_name(user: Any) -> str:
     return f"{user.first_name or ''} {user.last_name or ''}".strip()
 
@@ -2341,6 +2630,23 @@ def _next_topics(
     top = int(last.top_message)
     following = TopicsCursor(dates.get(top), top, int(last.id))
     return None if following == cursor else following
+
+
+def _count_of(response: Any) -> int | None:
+    """Telegram's count of all matches of a search; a `messages.messages` answer has none."""
+    return _real_int(getattr(response, "count", None))
+
+
+def _next_offset(response: Any, raw: list[Any], asked: int) -> int | None:
+    """The offset number of the next page of a search in one chat. A `messages.messages`
+    answer is the whole result. A page shorter than `asked` may still go on while it is
+    shorter than the count (`Paging` stops the loop when the count is reached)."""
+    if not raw or isinstance(response, types.messages.Messages):
+        return None
+    count = _count_of(response)
+    if len(raw) < asked and (count is None or len(raw) >= count):
+        return None
+    return int(raw[-1].id)
 
 
 def _general_refused(topic: int, exc: errors.RPCError) -> bool:
@@ -2579,7 +2885,7 @@ async def _collect(stream: Any, max_bytes: int) -> bytes | None:
             if len(data) + len(chunk) > max_bytes:
                 return None
             data.extend(chunk)
-    except errors.UnauthorizedError as exc:
+    except _ENDED as exc:
         raise SessionEnded("SessionEnded") from exc
     finally:
         await stream.close()
@@ -2674,6 +2980,12 @@ class _MediaKind(enum.Enum):
     LOCATION = enum.auto()
     CONTACT = enum.auto()
     FILE = enum.auto()
+    CHECKLIST = enum.auto()
+    STORY = enum.auto()
+    PAID = enum.auto()
+    GIVEAWAY = enum.auto()
+    GIVEAWAY_RESULTS = enum.auto()
+    DICE = enum.auto()
     OTHER = enum.auto()
 
 
@@ -2681,6 +2993,16 @@ _SPEECH: dict[_MediaKind, Literal["voice", "round"]] = {
     _MediaKind.VOICE_MESSAGE: "voice",
     _MediaKind.VIDEO_MESSAGE: "round",
 }
+
+
+# Spec 061: a label and nothing else; no channel, price, prize or winner is read.
+_LABEL_ONLY = (
+    (types.MessageMediaStory, _MediaKind.STORY),
+    (types.MessageMediaPaidMedia, _MediaKind.PAID),
+    (types.MessageMediaGiveaway, _MediaKind.GIVEAWAY),
+    (types.MessageMediaGiveawayResults, _MediaKind.GIVEAWAY_RESULTS),
+    (types.MessageMediaDice, _MediaKind.DICE),
+)
 
 
 def _media_kind(msg: Any) -> _MediaKind:
@@ -2692,6 +3014,12 @@ def _media_kind(msg: Any) -> _MediaKind:
     # A web page preview is not media, and Telethon's photo/document would return its parts.
     if msg.media is None or isinstance(msg.media, types.MessageMediaWebPage):
         return _MediaKind.NONE
+    # Spec 061: by the class of the media, before the Telethon properties below.
+    if isinstance(msg.media, types.MessageMediaToDo):
+        return _MediaKind.CHECKLIST
+    for media_class, kind in _LABEL_ONLY:
+        if isinstance(msg.media, media_class):
+            return kind
     if msg.sticker:
         return _MediaKind.STICKER
     if msg.gif:
@@ -2822,6 +3150,17 @@ def _event_info(msg: Any) -> EventInfo | None:
             return EventInfo(EventKind.CREATED_FROM_GROUP)
         case types.MessageActionContactSignUp():
             return EventInfo(EventKind.JOINED_TELEGRAM)
+        case types.MessageActionTodoCompletions() if action.completed or action.incompleted:
+            return EventInfo(
+                EventKind.CHECKLIST_MARKED,
+                done=tuple(action.completed),
+                undone=tuple(action.incompleted),
+            )
+        case types.MessageActionTodoAppendTasks() if action.list:
+            added = tuple((item.id, _title_text(item.title)) for item in action.list[:5])
+            return EventInfo(
+                EventKind.CHECKLIST_ADDED, added=added, others=max(0, len(action.list) - 5)
+            )
         case _:
             return None
 
@@ -2864,8 +3203,57 @@ def _media_label(msg: Any) -> str | None:
             # Spec 047: the word says that `voice_text` fits; the name stays where it was.
             word = "audio" if _is_audio_file(msg, _MediaKind.FILE) else "file"
             return file_label(word, name=name, size=_file_part(msg, "size"))
+        case _MediaKind.CHECKLIST:
+            return f"[checklist: {_title_text(msg.media.todo.title)}]"
+        case _MediaKind.STORY:
+            return "[story]"
+        case _MediaKind.PAID:
+            return "[paid media]"
+        case _MediaKind.GIVEAWAY:
+            return "[giveaway]"
+        case _MediaKind.GIVEAWAY_RESULTS:
+            return "[giveaway results]"
+        case _MediaKind.DICE:
+            return "[dice]"
         case _MediaKind.OTHER:
             return "[media]"
+
+
+def _checklist_info(msg: Any) -> ChecklistInfo | None:
+    """A checklist as plain values (spec 061). An item is done when its number is among the
+    completions. `completed_by` is never read."""
+    if _media_kind(msg) is not _MediaKind.CHECKLIST:
+        return None
+    done = {completion.id for completion in msg.media.completions or ()}
+    return ChecklistInfo(
+        tuple(
+            ChecklistItem(item.id, _title_text(item.title), item.id in done)
+            for item in msg.media.todo.list
+        )
+    )
+
+
+def _checklist_links(msg: Any) -> tuple[Link, ...]:
+    """The addresses hidden under words in a checklist or in added items (spec 061); the
+    hidden-chat rule then treats them like every other link."""
+    texts: list[Any] = []
+    if isinstance(msg.media, types.MessageMediaToDo):
+        texts = [msg.media.todo.title, *(item.title for item in msg.media.todo.list)]
+    elif isinstance(msg.action, types.MessageActionTodoAppendTasks):
+        texts = [item.title for item in msg.action.list]
+    return tuple(
+        dataclasses.replace(link, end=None)
+        for title in texts
+        for link in _links_in(
+            getattr(title, "text", ""),
+            [
+                entity
+                for entity in getattr(title, "entities", None) or ()
+                if isinstance(entity, types.MessageEntityTextUrl)
+            ],
+        )
+        if link.hidden
+    )
 
 
 def _location_label(msg: Any) -> str:
@@ -2976,15 +3364,19 @@ def _utf16_slice(text: str, offset: int, length: int) -> str:
 def _entity_links(msg: Any) -> tuple[Link, ...]:
     """The addresses of a message's text or caption: hidden ones (under other words) and
     visible ones (spec 040)."""
+    return _links_in(msg.message or "", getattr(msg, "entities", None) or ())
+
+
+def _links_in(text: str, entities: Sequence[Any]) -> tuple[Link, ...]:
     found: list[Link] = []
-    for entity in getattr(msg, "entities", None) or ():
+    for entity in entities:
         if not isinstance(
             entity,
             types.MessageEntityTextUrl | types.MessageEntityUrl | types.MessageEntityEmail,
         ):
             continue
-        words = _utf16_slice(msg.message or "", entity.offset, entity.length)
-        end = len(_utf16_slice(msg.message or "", 0, entity.offset + entity.length))
+        words = _utf16_slice(text, entity.offset, entity.length)
+        end = len(_utf16_slice(text, 0, entity.offset + entity.length))
         if isinstance(entity, types.MessageEntityTextUrl):
             hidden = not is_visible(words, entity.url)
             found.append(Link(entity.url, words, hidden=hidden, end=end))
@@ -3014,11 +3406,31 @@ def _with_rich(info: MessageInfo, msg: Any) -> MessageInfo:
     )
 
 
+def _not_negative(value: Any) -> int | None:
+    number = _real_int(value)
+    return None if number is None or number < 0 else number
+
+
+def _post_facts(msg: Any) -> tuple[datetime.datetime | None, int | None, int | None]:
+    """When the message was edited, how often a channel post was viewed and forwarded
+    (spec 061). Read only from what came with the message: never `getMessagesViews`, which can
+    raise the counter. Nothing for a service message."""
+    if isinstance(msg, types.MessageService):
+        return None, None, None
+    edited = msg.edit_date
+    if not isinstance(edited, datetime.datetime) or msg.edit_hide is True:
+        edited = None
+    if msg.post is not True:
+        return edited, None, None
+    return edited, _not_negative(msg.views), _not_negative(msg.forwards)
+
+
 def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
     name, username = _sender(msg)
     event = _event_info(msg)
     count, group = _comment_facts(msg)
     facts = _reaction_facts(msg)
+    edited, views, forwards = _post_facts(msg)
     info = MessageInfo(
         id=msg.id,
         date=msg.date,
@@ -3039,10 +3451,15 @@ def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
         event=event,
         contact=_shared_contact(msg),
         poll=_poll_info(msg),
+        checklist=_checklist_info(msg),
         service=isinstance(msg, types.MessageService),
         plain=msg.message or "",
-        links=_entity_links(msg),
+        links=(*_entity_links(msg), *_checklist_links(msg)),
         out=bool(msg.out),
+        edited=edited,
+        views=views,
+        forwards=forwards,
+        album=_real_int(msg.grouped_id),
     )
     return _with_rich(info, msg)
 

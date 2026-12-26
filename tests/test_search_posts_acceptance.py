@@ -200,6 +200,7 @@ async def test_the_tool_list_offers_search_public_posts_as_a_fifth_read_only_act
     # was an exact six-name set
     assert set(tools) >= {
         "find_chats",
+        "list_chats",  # changed on purpose by spec 060
         "read_messages",
         "search_chat",
         "search_all_chats",

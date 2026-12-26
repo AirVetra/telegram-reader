@@ -16,12 +16,14 @@ from tg_reader.telegram.models import (
     AfterChunk,
     AttachmentFacts,
     CallInfo,
+    ChatFacts,
     ChatInfo,
     ChatKind,
     CommentsPage,
     CommonChatsPage,
     Content,
     ContentPage,
+    DraftInfo,
     GlobalPage,
     GroupSuccessors,
     Me,
@@ -36,11 +38,13 @@ from tg_reader.telegram.models import (
     PollVotesPage,
     PostsCursor,
     PostsPage,
+    PublicChat,
     QrToken,
     ReactionEntry,
     ReactionFacts,
     ReactionListPage,
     SavedTag,
+    ScheduledItem,
     SearchCursor,
     TopicInfo,
     TopicsCursor,
@@ -129,6 +133,7 @@ class FakeTopic:
     unread: int | None = 0  # spec 037; None: Telegram gave no counts
     mentions: int | None = 0
     hidden: bool = False
+    draft: DraftInfo | None = None  # spec 060
 
 
 def of_content(message: MessageInfo, content: Content) -> bool:
@@ -239,6 +244,10 @@ class FakeTelegram:
         self.poll_voters: dict[tuple[int, int], list[tuple[bytes, PollVote]]] = {}
         # Spec 038: reaction facts by (chat number, message number); no entry is no message.
         self.reactions: dict[tuple[int, int], ReactionFacts] = {}
+        # Spec 062: the facts of a group or channel by chat number.
+        self.chat_facts_by: dict[int, ChatFacts] = {}
+        self.public_chats: tuple[PublicChat, ...] = ()  # spec 062: the answer of any words
+        self.scheduled: dict[int, tuple[ScheduledItem, ...]] = {}  # spec 062, by chat number
         # Spec 038: the people of each message, in Telegram's order, paged by a number offset.
         self.reaction_lists: dict[tuple[int, int], list[ReactionEntry]] = {}
 
@@ -533,7 +542,7 @@ class FakeTelegram:
         facts: tuple[AttachmentFacts, ...] = ()
         if content in (Content.FILES, Content.VOICE):  # the facts of `attachment_facts`
             facts = tuple(self._facts_of(chat.chat.chat_id, m) for m in kept)
-        return ContentPage(kept, following, oldest, facts)
+        return ContentPage(kept, following, oldest, facts, received=len(page))
 
     async def search_global_page(
         self,
@@ -620,6 +629,7 @@ class FakeTelegram:
                 table[n].unread,
                 table[n].mentions,
                 table[n].hidden,
+                table[n].draft,
             )
             for n in live
         )
@@ -662,6 +672,18 @@ class FakeTelegram:
         page = found[:100]
         return TopicSearchPage(tuple(page), page[-1].id if len(found) > 100 else None)
 
+    async def chat_facts(self, chat: Readable) -> ChatFacts:
+        self._record("chat_facts", chat.chat.chat_id)
+        return self.chat_facts_by.get(chat.chat.chat_id, ChatFacts())
+
+    async def search_public_chats(self, words: str) -> tuple[PublicChat, ...]:
+        self._record("search_public_chats", words)
+        return self.public_chats
+
+    async def scheduled_messages(self, chat: Readable) -> tuple[ScheduledItem, ...]:
+        self._record("scheduled_messages", chat.chat.chat_id)
+        return self.scheduled.get(chat.chat.chat_id, ())
+
     async def pinned_page(self, chat: Readable, *, offset_id: int) -> PinnedPage:
         """Pages of 100 pinned messages, newest first, older than `offset_id` (spec 037)."""
         self._record("pinned_page", chat.chat.chat_id, offset_id)
@@ -691,7 +713,8 @@ class FakeTelegram:
         page = [m for m in hits if offset_id == 0 or m.id < offset_id][:limit]
         total = sum(1 for m in hits if min_date is None or m.date >= min_date)
         following = page[-1].id if len(page) >= limit else None
-        return MentionsPage(tuple(m for m in page if chat.allows(m)), following, total)
+        kept = tuple(m for m in page if chat.allows(m))
+        return MentionsPage(kept, following, total, len(page))
 
     def export_peers(self) -> dict[int, object]:
         return {c.chat_id: f"peer-{c.chat_id}" for c in self.dialogs}

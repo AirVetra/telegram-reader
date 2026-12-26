@@ -202,7 +202,7 @@ async def test_read_replies_labels_answered_message_and_replies(tmp_path: Path) 
     fake.messages[FORUM.chat_id] = [
         msg(12, 2, reply_to=10, reply_top=2),
         msg(11, 2, reply_to=10, reply_top=2),
-        msg(10, 2, reply_top=2),
+        msg(10, 2),
     ]
     result = await service.read_replies(
         FORUM.chat_id, 10, 10, None, lambda _c: fake, FloodWaiter(no_sleep), list_file(tmp_path)

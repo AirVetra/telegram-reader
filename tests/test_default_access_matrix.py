@@ -44,7 +44,7 @@ from default_access_world import CHAT_NOT_OPEN, CREDS, TEST_CHANNEL, call
 from fakes import FakeFile, FakeTelegram
 from mcp.server.mcpserver import MCPServer
 
-from tg_reader import access, digest, errors, secrets_store, service, waiting
+from tg_reader import access, digest, errors, link_input, secrets_store, service, waiting
 from tg_reader.access import FolderRule
 from tg_reader.server import build_server
 from tg_reader.telegram.models import (
@@ -53,6 +53,7 @@ from tg_reader.telegram.models import (
     AttachmentFacts,
     ChatInfo,
     ChatKind,
+    DraftInfo,
     GlobalPage,
     Hit,
     MessageInfo,
@@ -96,7 +97,11 @@ BORIS = ChatInfo(
     unread=unread(1, 40, mute=True, last_out=False),
 )
 CLIENT_X = ChatInfo(-1001, ChatKind.GROUP, "Client Project X", None, False, unread=unread(2, 20))
-OLD_CHATS = (ANNA, BORIS, CLIENT_X)
+OLD_CHATS = (
+    replace(ANNA, draft=DraftInfo("see you", at(2), (), None, None, False)),  # spec 060
+    BORIS,
+    CLIENT_X,
+)
 
 # The three new chats of "New Client Y": newest last messages, so a leak would lead every list.
 Y_PERSON = ChatInfo(
@@ -129,7 +134,11 @@ Y_SENT = ChatInfo(
     False,
     unread=UnreadState(0, 0, False, at(4), None, last_out=True, last_id=9, outbox_read_max=9),
 )
-Y_CHATS = (Y_PERSON, Y_GROUP, Y_CHANNEL, Y_SENT)
+# Spec 060: every new chat has an unsent draft with the canary, so `list_chats` would show it.
+Y_CHATS = tuple(
+    replace(chat, draft=DraftInfo(f"draft {CANARY}", at(1), (), None, None, False))
+    for chat in (Y_PERSON, Y_GROUP, Y_CHANNEL, Y_SENT)
+)
 # Spec 024 (changed on purpose): Saved Messages and its tags, the same in both worlds.
 SAVED = ChatInfo(7, ChatKind.SAVED_MESSAGES, "Test User", None, False)
 SAVED_TAGS = (
@@ -381,11 +390,38 @@ ROWS: tuple[Row, ...] = (
         "read_messages",
         {"chat": CLIENT_X.chat_id, "pinned_only": True},
     ),
+    # Spec 062: facts about a new chat, and a person, who has none.
+    Row("facts_channel_by_name", "chat_info", {"chat": "@new_client_y_news"}, refused=True),
+    Row("facts_group_by_number", "chat_info", {"chat": Y_GROUP.chat_id}, refused=True),
+    Row("facts_of_a_person", "chat_info", {"chat": ANNA.chat_id}),
+    Row("public_chats_by_words", "search_public_chats", {"words": "News"}),
+    Row("reminders", "scheduled_messages"),
+    Row("scheduled_in_new_group", "scheduled_messages", {"chat": Y_GROUP.chat_id}, refused=True),
     # read_messages (path 1 of tech spec 2.7; forward and sender lines, path 11)
     Row("read_person_by_number", "read_messages", {"chat": Y_PERSON.chat_id}, refused=True),
     Row("read_group_by_number", "read_messages", {"chat": Y_GROUP.chat_id}, refused=True),
     Row("read_channel_by_name", "read_messages", {"chat": "@new_client_y_news"}, refused=True),
     Row("read_forward_in_anna", "read_messages", {"chat": ANNA.chat_id}),
+    # Spec 061: the most viewed posts of a closed channel.
+    Row(
+        "top_posts_new_channel",
+        "read_period",
+        {"chat": "@new_client_y_news", "most_viewed": 3},
+        refused=True,
+    ),
+    # Spec 061: a message link as `chat` answers as the @name does.
+    Row(
+        "read_channel_by_link",
+        "read_messages",
+        {"chat": "https://t.me/new_client_y_news/2"},
+        refused=True,
+    ),
+    Row(
+        "around_channel_by_link",
+        "read_around",
+        {"chat": "t.me/new_client_y_news/2"},
+        refused=True,
+    ),
     Row("read_sender_in_client_x", "read_messages", {"chat": CLIENT_X.chat_id}),
     # read_around (spec 017; changed on purpose by spec 017): a read by number in the closed
     # group, and windows over the forward from (in "Anna Test") and the message by "New Client Y"
@@ -459,6 +495,14 @@ ROWS: tuple[Row, ...] = (
     Row("find_by_person_name", "find_chats", {"text": "@new_client_y"}),
     Row("find_by_short_text", "find_chats", {"text": "Test"}),
     # unread_chats (path 7)
+    # list_chats (spec 060): the new chats have the newest messages.
+    Row("list_default", "list_chats"),
+    Row("list_limit_1", "list_chats", {"limit": 1}),
+    Row("list_channels_muted", "list_chats", {"chat_type": "channels", "muted": True}),
+    Row("list_archived", "list_chats", {"archived": True}),
+    Row("list_drafts", "list_chats", {"only_drafts": True, "draft_text": True}),
+    Row("list_draft_text_limit_1", "list_chats", {"draft_text": True, "limit": 1}),
+    Row("list_later_part", "list_chats", {"next_part": "9999999999.0.9999999999"}),
     Row("unread_default", "unread_chats"),
     Row("unread_with_muted", "unread_chats", {"include_muted": True}),
     Row("unread_with_muted_limit_1", "unread_chats", {"include_muted": True, "limit": 1}),
@@ -747,6 +791,12 @@ ROWS: tuple[Row, ...] = (
     Row("voice_search_in_anna", "search_in_voice", {"chat": ANNA.chat_id, "words": "milk"}),
     # list_topics (spec 018; changed on purpose by spec 018): the closed group by number.
     Row("topics_group_by_number", "list_topics", {"chat": Y_GROUP.chat_id}, refused=True),
+    Row(
+        "topics_draft_text_group_by_number",
+        "list_topics",
+        {"chat": Y_GROUP.chat_id, "draft_text": True},
+        refused=True,
+    ),
     # spec 037 (changed on purpose by spec 037): `unread_only` on the closed group.
     Row(
         "topics_unread_group_by_number",
@@ -855,6 +905,8 @@ def without_echo(text: str, args: dict[str, object]) -> str:
 
 def not_found_texts(row: Row) -> set[str]:
     target = row.args.get("sender", row.args.get("chat"))
+    if linked := link_input.parse(str(target)):  # spec 061: the text names what the link names
+        target = linked.chat
     return {errors.chat_not_found(str(target)), errors.sender_not_found(str(target))}
 
 
@@ -1044,7 +1096,9 @@ def test_read_only_allowlist_has_no_new_entry() -> None:
     fails here."""
     import test_read_only
 
-    assert {"send_code_request", "send_code", "forward"} == test_read_only._ALLOWED
+    # Changed on purpose by spec 061: the two data fields of a message.
+    expected = {"send_code_request", "send_code", "forward", "edit_date", "edit_hide"}
+    assert expected == test_read_only._ALLOWED
     assert len(test_read_only._WRITE_WORDS) == 32
     assert test_read_only._WRITE_PREFIXES == (
         "set",
@@ -1174,6 +1228,8 @@ def _topic_rows() -> list[object]:
         ("read_around", {"chat": forum, "message": 29}, True),
         ("read_replies", {"chat": forum, "message": 30}, False),
         ("list_topics", {"chat": forum}, False),
+        ("list_topics", {"chat": forum, "draft_text": True}, False),
+        ("list_chats", {"only_drafts": True, "draft_text": True}, False),
         ("find_chats", {"text": "Family"}, False),
         ("unread_chats", {}, False),
         ("unanswered_chats", {}, False),

@@ -97,6 +97,7 @@ def main() -> None:
         CallResult,
         ChatInfo,
         ChatKind,
+        DraftInfo,
         GlobalPage,
         Hit,
         MessageInfo,
@@ -1258,6 +1259,31 @@ def main() -> None:
             for n in range(25)
         ]  # fmt: skip
 
+    # Spec 060 stdio scene: a short chat list with two drafts; -702 is put on the temporary
+    # exclusion list by the driver. Synthetic names only.
+    if os.environ.get("TG_FAKE_LIST_SCENE") == "1":
+
+        def _drafted(chat: ChatInfo, text: str) -> ChatInfo:
+            draft = DraftInfo(text, _utc(2026, 6, 10, 8, 40), (), None, None, False)
+            return replace(chat, draft=draft)
+
+        fake.dialogs = [
+            _drafted(
+                unread_chat(701, ChatKind.PERSON, "Anna Test", count=0,
+                            last=_utc(2026, 6, 10, 9, 5)),
+                "Hi Anna, about Friday: I can come at six.",
+            ),
+            _drafted(
+                unread_chat(-702, ChatKind.GROUP, "Hidden Test", count=1,
+                            last=_utc(2026, 6, 10, 9, 0)),
+                "zqsecret",
+            ),
+            unread_chat(-703, ChatKind.CHANNEL, "City News Test", count=12,
+                        last=_utc(2026, 6, 10, 8, 30)),
+            unread_chat(-704, ChatKind.GROUP, "Family Group Test", count=3,
+                        last=_utc(2026, 6, 9, 21, 10)),
+        ]  # fmt: skip
+
     # Never read a real excluded-chats.txt: use the test's temporary list, or an
     # empty one in a new temporary folder, next to an empty opened-chats.txt (a missing file of
     # either fails closed).
@@ -1304,7 +1330,7 @@ def main() -> None:
         Path(log_dir) if log_dir else Path(tempfile.mkdtemp()),
         actions=frozenset(
             {
-                "find_chats", "read_messages", "search_chat", "search_all_chats",
+                "find_chats", "list_chats", "read_messages", "search_chat", "search_all_chats",
                 "search_public_posts", "unread_chats", "read_around", "read_replies",
                 "unanswered_chats", "sent_chats",
                 "saved_tags", "saved_by_tag", "chat_folders", "folder_chats",
@@ -1319,6 +1345,9 @@ def main() -> None:
                 "folder_digest",  # spec 034
                 "search_in_files",  # spec 052
                 "search_in_voice",  # spec 057
+                "scheduled_messages",  # spec 062
+                "search_public_chats",  # spec 062
+                "chat_info",  # spec 062
             }
         ),
     )  # fmt: skip

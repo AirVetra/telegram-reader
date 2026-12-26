@@ -233,6 +233,10 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
     "search_chat": {"chat": ANNA_SCENE.chat_id, "words": "milk"},
     "search_all_chats": {"words": "milk"},
     "search_public_posts": {"hashtag": "golden"},
+    "list_chats": {},
+    "scheduled_messages": {},  # spec 062
+    "search_public_chats": {"words": "x"},  # spec 062
+    "chat_info": {"chat": -1},  # spec 062
     "unread_chats": {},
     "unanswered_chats": {},
     "sent_chats": {},

@@ -1,6 +1,6 @@
 [project]
 name = "telegram-reader"
-version = "1.12.0"
+version = "1.13.0"
 description = "Unofficial read-only Telegram MCP server for your own account: no send, edit, delete or mark-as-read calls."
 requires-python = ">=3.13"
 readme = "README.md"
@@ -20,6 +20,9 @@ classifiers = [
 ]
 dependencies = [
     "av>=19,<20; sys_platform != 'darwin' or platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version)",
+    # Only `mcp` needs it (through pyjwt). Version 49 stopped publishing packages for
+    # Intel Macs, and building it needs Rust and OpenSSL.
+    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "keyring>=25.7.0",
     "mcp>=2.3,<3",
     "numpy>=2.5,<3; sys_platform != 'darwin' or platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version)",
@@ -50,6 +53,11 @@ Issues = "https://github.com/AirVetra/telegram-reader/issues"
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]
 build-backend = "uv_build"
+
+# For uv.lock only, not published: without the split `uv lock` gives every system the old
+# `cryptography` that only Intel Macs need.
+[tool.uv]
+environments = ["sys_platform == 'darwin' and platform_machine == 'x86_64'", "sys_platform != 'darwin' or platform_machine != 'x86_64'"]
 
 [tool.uv.build-backend]
 module-name = "tg_reader"

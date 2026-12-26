@@ -158,6 +158,19 @@ async def test_unauthorized_becomes_session_ended(method: str) -> None:
 
 @pytest.mark.parametrize("method", ["up_to", "after"])
 @pytest.mark.parametrize(
+    "kept", [errors.SessionPasswordNeededError, errors.ActiveUserRequiredError]
+)
+async def test_another_401_does_not_end_the_sign_in(
+    method: str, kept: type[errors.UnauthorizedError]
+) -> None:
+    """A `SessionEnded` removes the stored sign-in, so only a sign-in that ended may raise it."""
+    with pytest.raises(TgError) as info:
+        await _call(_failing_reader(kept(request=None)), method)
+    assert not isinstance(info.value, SessionEnded)
+
+
+@pytest.mark.parametrize("method", ["up_to", "after"])
+@pytest.mark.parametrize(
     ("raised", "name"),
     [
         (errors.MsgIdInvalidError(request=None), "MsgIdInvalid"),

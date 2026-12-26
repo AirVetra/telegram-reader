@@ -89,6 +89,8 @@ class EventKind(StrEnum):
     UPGRADED_TO_SUPERGROUP = "upgraded to a supergroup"
     CREATED_FROM_GROUP = "created from a group"
     JOINED_TELEGRAM = "joined Telegram"
+    CHECKLIST_MARKED = "checklist items marked"
+    CHECKLIST_ADDED = "checklist items added"
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +111,27 @@ class EventInfo:
     others: int = 0  # people beyond the five
     title: str | None = None
     duration: int | None = None
+    # Spec 061, checklist events: item numbers only, with the texts of the added items. No
+    # field for a person: who marked an item is never read.
+    done: tuple[int, ...] = ()
+    undone: tuple[int, ...] = ()
+    added: tuple[tuple[int, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ChecklistItem:
+    """One item of a checklist (spec 061). `number` is Telegram's own item number."""
+
+    number: int
+    text: str
+    done: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ChecklistInfo:
+    """The items of a checklist; its title is in the media label."""
+
+    items: tuple[ChecklistItem, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +187,19 @@ class NotifyDefaults:
     channels: bool
 
 
+@dataclass(frozen=True, slots=True)
+class DraftInfo:
+    """Text the owner typed in a chat or topic and did not send (spec 060). The text and the
+    links are not in the printed form, so no log or error holds them."""
+
+    text: str = field(repr=False)
+    date: datetime.datetime | None
+    links: tuple["Link", ...] = field(repr=False)
+    reply_to: int | None  # a message number of this chat
+    topic_id: int | None  # None: no reply header; UNKNOWN_TOPIC: a header without a number
+    media: bool  # it holds something else than plain text
+
+
 @dataclass(frozen=True)
 class ChatInfo:
     chat_id: int
@@ -184,6 +220,36 @@ class ChatInfo:
     forum: bool = False  # supergroup only: topics are turned on (spec 018)
     usernames: tuple[str, ...] = ()  # every active @name of the chat (spec 054)
     forbidden: bool = False  # a basic group the owner has no access to (spec 055)
+    # spec 060: never in the printed form, and no part of what makes two chats equal
+    draft: DraftInfo | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class ChatFacts:
+    """The facts of one group or channel (spec 062). There is no field for members, admins,
+    bots, join requests or the invite link: the reader drops them."""
+
+    about: str = ""
+    members: int | None = None  # subscribers of a channel
+    online: int | None = None
+    linked: ChatInfo | None = None  # the discussion group, or the channel of a supergroup
+    slow_mode: int | None = None  # seconds
+    forum: bool = False
+    join_request: bool = False
+    hidden_history: bool = False
+    protected: bool = False
+    delete_after: int | None = None  # seconds
+    paid_stars: int | None = None
+    has_scheduled: bool = False
+    marks: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PublicChat:
+    """A public group or channel found by words (spec 062)."""
+
+    chat: ChatInfo
+    members: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +350,25 @@ class MessageInfo:
     # The owner sent it (Telegram's own mark); never printed: it decides the side of a message in
     # a one-to-one chat (spec 058).
     out: bool = False
+    # Spec 061: facts that come with the message. `edited` is `None` when Telegram hides the
+    # mark; `views` and `forwards` only for channel posts. `album` groups the items of one post
+    # and is never printed.
+    edited: datetime.datetime | None = None
+    views: int | None = None
+    forwards: int | None = None
+    album: int | None = None
+    # Spec 061: the checklist the message carries.
+    checklist: "ChecklistInfo | None" = None
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledItem:
+    """A message that waits in a schedule (spec 062). Its number belongs to the schedule."""
+
+    message: MessageInfo
+    when_online: bool = False  # sent when the person comes online, so it has no time
+    processing: bool = False  # a video that Telegram still converts
+    repeat: int | None = None  # seconds between two sends
 
 
 @dataclass(frozen=True)
@@ -447,6 +532,7 @@ class TopicInfo:
     unread: int | None = 0
     mentions: int | None = 0
     hidden: bool = False  # only General can be hidden
+    draft: DraftInfo | None = field(default=None, repr=False, compare=False)  # spec 060
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,6 +555,8 @@ class TopicsPage:
 class TopicSearchPage:
     messages: tuple[MessageInfo, ...]
     next_offset_id: int | None  # None: no more pages
+    total: int | None = None  # Telegram's count of all matches; None: the answer had none
+    received: int = 0  # messages of this answer, also the empty and the dropped ones
 
 
 class Content(StrEnum):
@@ -489,6 +577,8 @@ class ContentPage:
     oldest: datetime.datetime | None  # date of the oldest message of the page, kept or not
     # Spec 052: of a page of files, one per message of `messages`, in the same order.
     facts: tuple[AttachmentFacts, ...] = ()
+    total: int | None = None  # Telegram's count of all matches; None: the answer had none
+    received: int = 0  # messages of this answer, also the empty and the dropped ones
 
 
 @dataclass(frozen=True, slots=True)
@@ -497,6 +587,8 @@ class PinnedPage:
 
     messages: tuple[MessageInfo, ...]
     next_offset_id: int | None  # None: no more pages
+    total: int | None = None  # Telegram's count of all matches; None: the answer had none
+    received: int = 0  # messages of this answer, also the empty and the dropped ones
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,6 +598,34 @@ class MentionsPage:
     messages: tuple[MessageInfo, ...]
     next_offset_id: int | None  # None: no more pages
     total: int | None = None  # Telegram's count of all matches, also those of other pages
+    received: int = 0  # messages of this answer, also the empty and the dropped ones
+
+
+@dataclass
+class Paging:
+    """When a search over pages of one chat has given everything. Telegram may give a page
+    shorter than asked before the end, and its count may be too low (`inexact`). So the count
+    of the first answer ends a search only after a short page: else go on while the page is
+    not empty and the next offset number is lower than the last one."""
+
+    offset: int = 0  # the offset number of the request just answered
+    total: int | None = None
+    received: int = 0
+
+    def step(
+        self, following: int | None, received: int, total: int | None, asked: int = 100
+    ) -> int | None:
+        """The offset number of the next request, or None when there is nothing more."""
+        if self.total is None:
+            self.total = total
+        self.received += received
+        reached = self.total is not None and self.received >= self.total
+        if following is None or (reached and received < asked):
+            return None
+        if self.offset and following >= self.offset:
+            return None
+        self.offset = following
+        return following
 
 
 # The topic number of a message whose reply header says "a topic message" and does not tell the

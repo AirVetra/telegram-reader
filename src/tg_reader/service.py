@@ -94,6 +94,7 @@ from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import (
     HIDDEN_FORWARD,
     HIDDEN_SENDER,
+    UNKNOWN_TOPIC,
     ActivityItem,
     AfterChunk,
     AttachmentFacts,
@@ -102,10 +103,12 @@ from tg_reader.telegram.models import (
     ChatInfo,
     ChatKind,
     Content,
+    DraftInfo,
     Me,
     MessageInfo,
     MessagePage,
     NotifyDefaults,
+    Paging,
     Person,
     PollVote,
     PostsCursor,
@@ -114,6 +117,7 @@ from tg_reader.telegram.models import (
     TopicInfo,
     TopicLabel,
     TopicsCursor,
+    in_excluded_topic,
     message_link,
     topic_of,
 )
@@ -310,10 +314,11 @@ async def refresh_context(ctx: Context) -> Context:
     checker = await follow_upgrades(
         ctx.client, refresher.waiter, ctx.access.with_upgrades(upgraded), chats, lookup
     )
-    entry = CachedChats(chats, ctx.client.export_peers(), upgraded, lookup)
-    refresher.cache.put(refresher.session, entry)
     fresh_gate = replace(gate, account_ids=frozenset(chat.chat_id for chat in chats))
     fresh_access = checker.with_gate(fresh_gate)
+    peers = ctx.client.export_peers()
+    entry = CachedChats(_kept_chats(fresh_access, chats), peers, upgraded, lookup)
+    refresher.cache.put(refresher.session, entry)
     refresher.fresh = replace(ctx, access=fresh_access, chats=chats, lookup=lookup)
     return refresher.fresh
 
@@ -363,8 +368,11 @@ async def sign_in_check(client: TelegramPort, waiter: FloodWaiter) -> Me:
     A sign-in that was ended elsewhere raises `SignInInvalid`; the caller's
     `clearing_ended_session` removes it from the store.
     """
-    await client.connect()
-    me = await waiter.call(client.get_me)
+    try:
+        await waiter.call(client.connect)
+        me = await waiter.call(client.get_me)
+    except SessionEnded as exc:
+        raise SignInInvalid("SignInInvalid") from exc
     if me is None:
         raise SignInInvalid("SignInInvalid")
     return me
@@ -623,8 +631,41 @@ def reject_stored_keys(rejected: Credentials | None) -> str:
     return errors.API_KEYS_STORED_REJECTED if kept is None else errors.API_KEYS_REJECTED_NEWER_KEPT
 
 
+def shown_draft(access: Access, chat: ChatInfo) -> DraftInfo | None:
+    """The draft of `chat` that may be shown (spec 060), else None: none for an excluded or
+    closed chat; in a group with an excluded topic none of that topic or of an unknown one.
+    The only place where the draft of a chat is read."""
+    draft = chat.draft
+    if draft is None:
+        return None
+    readable = access.try_check(chat)
+    if readable is None or in_excluded_topic(draft.topic_id, readable.skip_topics):
+        return None
+    return draft
+
+
+def _kept_chats(access: Access, chats: list[ChatInfo]) -> list[ChatInfo]:
+    """The chat list as it is kept for 60 seconds: with no draft that may not be shown."""
+
+    def kept(chat: ChatInfo) -> ChatInfo:
+        if chat.draft is None:
+            return chat
+        try:
+            draft = shown_draft(access, chat)
+        except TgError:
+            draft = None  # a list problem: the call fails with its own text; keep no draft
+        return replace(chat, draft=draft)
+
+    return [kept(chat) for chat in chats]
+
+
 def _entry(ctx: Context, client: TelegramPort) -> CachedChats:
-    return CachedChats(ctx.chats, client.export_peers(), client.upgraded_groups(), ctx.lookup)
+    return CachedChats(
+        _kept_chats(ctx.access, ctx.chats),
+        client.export_peers(),
+        client.upgraded_groups(),
+        ctx.lookup,
+    )
 
 
 @contextlib.asynccontextmanager
@@ -1028,6 +1069,24 @@ def _comments_hidden(access: Access, by_number: dict[int, ChatInfo], group: int)
     return _chat_hidden(access, by_number, (chat,)) or bool(access.listed_topics(group))
 
 
+def draft_message(
+    access: Access, by_number: dict[int, ChatInfo], chat_id: int, draft: DraftInfo
+) -> MessageInfo:
+    """A draft as a message, so its links pass the same hiding rules as message text."""
+    message = MessageInfo(
+        id=0,
+        date=draft.date or datetime.datetime.fromtimestamp(0, datetime.UTC),
+        sender_name="",
+        sender_username=None,
+        text=draft.text,
+        media_label="[media]" if draft.media and not draft.text.strip() else None,
+        reply_to=draft.reply_to,
+        links=draft.links,
+    )
+    (message,) = hide_excluded_names(access, by_number, chat_id, [message])
+    return message
+
+
 def hide_excluded_names(
     access: Access,
     by_number: dict[int, ChatInfo],
@@ -1253,6 +1312,7 @@ async def _pinned_messages(
     as General, and Telegram may have left the topic off a pin of the excluded one."""
     found: list[MessageInfo] = []
     offset_id = before_message or 0
+    paging = Paging(offset_id)
     for _ in range(MAX_PINNED_PAGES):
         page = await _reader_call(
             chat,
@@ -1271,9 +1331,10 @@ async def _pinned_messages(
             if len(found) == limit:
                 return MessagePage(tuple(found), True)
             found.append(message)
-        if page.next_offset_id is None:
+        following = paging.step(page.next_offset_id, page.received, page.total)
+        if following is None:
             return MessagePage(tuple(found), False)
-        offset_id = page.next_offset_id
+        offset_id = following
     # The cap stopped the loop: the next part starts at the oldest message looked at.
     return MessagePage(tuple(found), True, scanned_to=offset_id)
 
@@ -1568,7 +1629,7 @@ def validate_replies(limit: int | float) -> int:
     return _whole_count(limit, 1, MAX_REPLIES, errors.ASK_REPLIES)
 
 
-_THREAD_REFUSED = frozenset({"MsgIdInvalid", "PeerIdInvalid"})
+_THREAD_REFUSED = frozenset({"MsgIdInvalid", "PeerIdInvalid", "TopicIdInvalid"})
 
 
 def _replies_thread(kind: ChatKind, answered: MessageInfo) -> int | None:
@@ -1583,6 +1644,11 @@ def _replies_thread(kind: ChatKind, answered: MessageInfo) -> int | None:
         return answered.reply_top
     if answered.reply_to is not None:
         return answered.reply_to
+    # A plain message of a forum topic: its replies are part of the topic's thread.
+    if answered.topic_id == UNKNOWN_TOPIC:
+        return None
+    if answered.topic_id is not None and answered.topic_id > 0:
+        return answered.topic_id
     return answered.id
 
 
@@ -3344,6 +3410,10 @@ class TopicsResult:
     unread_only: bool = False
     capped: bool = False
     not_joined: bool = False
+    # Spec 060, only with `draft_text`: topic number -> when it was typed and the draft.
+    drafts: dict[int, tuple[datetime.datetime | None, MessageInfo]] = field(
+        default_factory=dict, repr=False
+    )
 
 
 def validate_topics_limit(limit: int | float) -> int:
@@ -3380,6 +3450,7 @@ async def list_topics(
     cache: ChatListCache | None = None,
     note: ChatNote | None = None,
     unread_only: bool = False,
+    draft_text: bool = False,
 ) -> TopicsResult:
     """The live topics of one forum group that is not excluded, newest last message first."""
     count = validate_topics_limit(limit)
@@ -3413,7 +3484,17 @@ async def list_topics(
     shown = tuple(topics[:count])
     # A full last page still gives a cursor, so only the total says that topics were not checked.
     capped = cursor is not None and page.total > MAX_TOPIC_PAGES * 100
-    return TopicsResult(shown, len(topics) - len(shown), unread_only=unread_only, capped=capped)
+    drafts = {}
+    if draft_text:  # the excluded topics are gone, so their drafts are never read
+        by_number = {c.chat_id: c for c in ctx.chats}
+        chat_id = readable.chat.chat_id
+        for topic in shown:
+            if (draft := topic.draft) is not None:
+                message = draft_message(ctx.access, by_number, chat_id, draft)
+                drafts[topic.number] = (draft.date, message)
+    return TopicsResult(
+        shown, len(topics) - len(shown), unread_only=unread_only, capped=capped, drafts=drafts
+    )
 
 
 # --- One topic of a forum group (spec 018, tech spec 2.6 "Topic input") --------
@@ -3543,6 +3624,7 @@ async def _search_content(
     def inside() -> bool:
         return start is not None and (oldest is None or oldest >= start)
 
+    paging = Paging()
     for number in range(MAX_SCANNED // PAGE_SIZE):
         if number > 0 and (firm_stop() if inside() else should_stop()):
             break
@@ -3577,9 +3659,10 @@ async def _search_content(
                 return MessagePage(tuple(found), True, not_shown_at=second if split else None)
             found.append(message)
         oldest = page.oldest or oldest
-        if page.next_offset_id is None:
+        following = paging.step(page.next_offset_id, page.received, page.total)
+        if following is None:
             return MessagePage(tuple(found), False)
-        offset_id = page.next_offset_id
+        offset_id = following
     # The time or the page cap stopped the loop: the next part starts before what was read.
     if inside():  # reading that second again would end here again
         return MessagePage(tuple(found), True, start, not_looked_at=start)
@@ -3611,6 +3694,7 @@ async def _search_topic(
     offset_id = 0
     scanned = 0
     last_seen: datetime.datetime | None = None
+    paging = Paging()
     for _ in range(MAX_SCANNED // PAGE_SIZE):
         try:
             page = await _reader_call(
@@ -3645,9 +3729,10 @@ async def _search_topic(
                 found.append(message)
             if should_stop is not None and (should_stop() or scanned >= MAX_SCANNED):
                 return MessagePage(tuple(found), True, message.date)
-        if page.next_offset_id is None:
+        following = paging.step(page.next_offset_id, page.received, page.total)
+        if following is None:
             return MessagePage(tuple(found), False)
-        offset_id = page.next_offset_id
+        offset_id = following
     # The cap stopped the loop: the next part starts at the oldest message looked at, and
     # never later than `before`.
     if last_seen is not None and query.before_at is not None:

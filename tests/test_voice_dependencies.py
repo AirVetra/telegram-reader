@@ -81,3 +81,56 @@ def test_a_computer_without_the_packages_says_so_without_a_question(
     monkeypatch.setattr(voice_model, "extra_installed", lambda: False)
     assert voice_model.LocalEngine().problem() == errors.VOICE_UNAVAILABLE
     assert errors.VOICE_UNAVAILABLE == "Voice text is not available on this computer."
+
+
+@pytest.mark.parametrize(
+    ("platform", "machine", "limited"),
+    [("darwin", "x86_64", True), ("darwin", "arm64", False), ("linux", "x86_64", False)],
+)
+def test_an_intel_mac_gets_a_cryptography_with_a_ready_package(
+    platform: str, machine: str, limited: bool
+) -> None:
+    """cryptography 49 stopped publishing packages for Intel Macs, and building it needs Rust."""
+    requirement = requirements()["cryptography"]
+    assert requirement.marker is not None
+    environment = {"sys_platform": platform, "platform_machine": machine}
+    assert requirement.marker.evaluate(environment) is limited
+    assert requirement.specifier.contains("48.0.1")
+    assert not requirement.specifier.contains("49.0.0")
+
+
+def test_the_lock_holds_a_cryptography_with_an_intel_mac_package() -> None:
+    lock = tomllib.loads((REPO / "uv.lock").read_text(encoding="utf-8"))
+    wheels = [
+        wheel["url"].rsplit("/", 1)[1]
+        for package in lock["package"]
+        if package["name"] == "cryptography" and int(package["version"].split(".")[0]) < 49
+        for wheel in package["wheels"]
+    ]
+    assert any("macosx" in name and ("universal2" in name or "x86_64" in name) for name in wheels)
+    # Only Intel Macs get the old version: the lock keeps a newer one for every other system.
+    assert any(
+        int(package["version"].split(".")[0]) >= 49
+        for package in lock["package"]
+        if package["name"] == "cryptography"
+    )
+
+
+def test_readme_says_what_an_intel_mac_gets() -> None:
+    readme = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
+    assert "On an Intel Mac the install uses a `cryptography` version below 49" in readme
+
+
+@pytest.mark.parametrize(
+    ("page", "heading"),
+    [
+        ("README.md", "## Install from PyPI"),
+        ("docs/windows.md", "## Install"),
+        ("docs/linux.md", "## Install"),
+    ],
+)
+def test_the_install_part_says_where_the_app_keys_come_from(page: str, heading: str) -> None:
+    text = (REPO / page).read_text(encoding="utf-8")
+    part = text.split(f"\n{heading}\n", 1)[1].split("\n## ", 1)[0]
+    before = part.split("uvx telegram-reader login", 1)[0]
+    assert "(https://my.telegram.org)" in before

@@ -160,6 +160,56 @@ def test_docx_tab_break_content_control_and_hyperlink() -> None:
     assert ex.read_docx(files.docx(body)).text == "a\tb\nc\nd\nin control\nlink words"
 
 
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        (
+            "<w:p><w:r><w:t>30</w:t><w:noBreakHyphen/><w:t>45 days, tel. 555</w:t>"
+            "<w:noBreakHyphen/><w:t>0100</w:t></w:r></w:p>",
+            "30-45 days, tel. 555-0100",
+        ),
+        (
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>555</w:t><w:noBreakHyphen/><w:t>0100</w:t>"
+            "</w:r></w:p></w:tc></w:tr></w:tbl>",
+            "555-0100",
+        ),
+    ],
+)
+def test_docx_non_breaking_hyphen_is_a_hyphen(body: str, text: str) -> None:
+    assert ex.read_docx(files.docx(body)).text == text
+
+
+def _control(text: str) -> str:
+    return f"<w:sdt><w:sdtContent>{files.para(text)}</w:sdtContent></w:sdt>"
+
+
+def test_docx_content_control_inside_a_table_cell_is_read() -> None:
+    one = f"<w:tbl><w:tr><w:tc>{files.para('Total')}</w:tc><w:tc>{_control('1,250 EUR')}</w:tc>"
+    two = f"<w:tr><w:tc>{_control('Tax')}</w:tc><w:tc>{_control('250 EUR')}</w:tc></w:tr></w:tbl>"
+    body = one + "</w:tr>" + two
+    assert ex.read_docx(files.docx(body)).text == "Total | 1,250 EUR\nTax | 250 EUR"
+
+
+def test_docx_moved_text_is_read_only_at_its_new_place() -> None:
+    """The shape Word writes for a tracked move: range marks, the mark of a moved paragraph in
+    its properties, and the wrapper around the runs."""
+    by = 'w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"'
+    old = (
+        f'<w:moveFromRangeStart {by} w:name="move1"/>'
+        f"<w:p><w:pPr><w:rPr><w:moveFrom {by}/></w:rPr></w:pPr><w:moveFrom {by}>"
+        "<w:r><w:t>Clause A.</w:t><w:tab/><w:br/><w:cr/><w:noBreakHyphen/></w:r>"
+        '</w:moveFrom></w:p><w:moveFromRangeEnd w:id="1"/>'
+    )
+    new = (
+        f'<w:moveToRangeStart {by} w:name="move1"/>'
+        f"<w:p><w:pPr><w:rPr><w:moveTo {by}/></w:rPr></w:pPr><w:moveTo {by}>"
+        '<w:r><w:t>Clause A.</w:t></w:r></w:moveTo></w:p><w:moveToRangeEnd w:id="1"/>'
+    )
+    body = files.para("Intro.") + old + files.para("Clause B.") + new + files.para("End.")
+    text = ex.read_docx(files.docx(body)).text
+    assert text == "Intro.\n\nClause B.\nClause A.\nEnd."
+
+
 def test_docx_without_text_is_no_text() -> None:
     with pytest.raises(ex.NoText):
         ex.read_docx(files.docx("<w:p/>"))

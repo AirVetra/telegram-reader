@@ -241,9 +241,10 @@ FAILED = "The download did not finish. Start the download again."
     ],
 )
 def test_a_failure_has_a_clear_state_and_a_new_start_works(
-    folder: Path, error: Exception, reason: str
+    folder: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, reason: str
 ) -> None:
     """The files that were complete stay and are not fetched again."""
+    monkeypatch.setattr(voice_model.platforms, "system", lambda: "linux")
     second = voice_model.NAMES[1]
 
     class Broken(Gate):
@@ -455,7 +456,7 @@ def test_a_file_that_stays_held_ends_after_about_two_seconds_with_a_true_text(
     assert not any(folder.iterdir())
     said: list[str] = []
     assert voice_model.setup(folder, plain(), said.append) == 1
-    assert said[-1] == "The download did not finish. Run tg-reader voice setup again."
+    assert said[-1] == NOT_WRITABLE
 
 
 def test_another_error_of_the_rename_is_not_tried_again(
@@ -472,3 +473,65 @@ def test_another_error_of_the_rename_is_not_tried_again(
     downloader.start()
     assert finish(downloader).reason == FAILED
     assert pauses == []
+
+
+RUN_AGAIN = "The download did not finish. Run tg-reader voice setup again."
+CERTIFICATES = (
+    " With Python from python.org on a Mac, run Install Certificates.command in the Python "
+    "folder in Applications, then try again."
+)
+
+
+def refused(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://x", code, "no", http.client.HTTPMessage(), None)
+
+
+@pytest.mark.parametrize(
+    ("error", "said_last"),
+    [
+        (ssl.SSLCertVerificationError(1, "verify failed"), NOT_CHECKED),
+        (urllib.error.URLError(ssl.SSLCertVerificationError(1, "verify failed")), NOT_CHECKED),
+        (PermissionError(errno.EACCES, "denied"), NOT_WRITABLE),
+        (OSError(errno.ENOSPC, "full"), "There is not enough free space: about 104 MB are needed."),
+        (refused(403), "The server refused the download. Start the download again later."),
+        (ConnectionResetError(), RUN_AGAIN),
+        (http.client.IncompleteRead(b""), RUN_AGAIN),
+        (OSError(errno.EIO, "input/output error"), RUN_AGAIN),
+    ],
+)
+def test_voice_setup_names_the_cause_of_a_failure(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, said_last: str
+) -> None:
+    monkeypatch.setattr(voice_model.platforms, "system", lambda: "linux")
+
+    class Broken(Gate):
+        @contextmanager
+        def __call__(self, url: str) -> Iterator[io.BytesIO]:
+            raise error
+            yield io.BytesIO()
+
+    said: list[str] = []
+    assert voice_model.setup(folder, Broken(), said.append) == 1
+    assert said[-1] == said_last
+
+
+@pytest.mark.parametrize(
+    ("system", "added"), [("macos", CERTIFICATES), ("windows", ""), ("linux", "")]
+)
+def test_the_certificate_text_names_the_step_of_a_python_org_python(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, system: str, added: str
+) -> None:
+    monkeypatch.setattr(voice_model.platforms, "system", lambda: system)
+
+    class Broken(Gate):
+        @contextmanager
+        def __call__(self, url: str) -> Iterator[io.BytesIO]:
+            raise ssl.SSLCertVerificationError(1, "verify failed")
+            yield io.BytesIO()
+
+    downloader = voice_model.Downloader(folder, Broken())
+    downloader.start()
+    assert finish(downloader).reason == NOT_CHECKED + added
+    said: list[str] = []
+    assert voice_model.setup(folder, Broken(), said.append) == 1
+    assert said[-1] == NOT_CHECKED + added

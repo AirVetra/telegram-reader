@@ -61,6 +61,7 @@ from tg_reader.telegram.models import (
     Me,
     MessageInfo,
     NotifyDefaults,
+    Paging,
     topic_of,
 )
 from tg_reader.waits import FloodWaiter
@@ -597,8 +598,8 @@ async def _collect_group_mentions(
     found: list[MessageInfo] = []
     seen: set[int] = set()
     offset = 0
-    total: int | None = None  # of all matches: a later page may count only from its start
-    for number in range(MAX_MENTION_PAGES_PER_GROUP):
+    paging = Paging()
+    for _ in range(MAX_MENTION_PAGES_PER_GROUP):
         page = await waiter.call(
             functools.partial(
                 ctx.client.mentions_page,
@@ -610,8 +611,6 @@ async def _collect_group_mentions(
                 owner_username=me.username,
             )
         )
-        if number == 0:
-            total = page.total
         older = False
         for message in page.messages:
             if message.id in seen:
@@ -626,12 +625,13 @@ async def _collect_group_mentions(
             if _of_excluded_topic(ctx.access, chat, message):
                 continue
             found.append(message)
-        if older or page.next_offset_id is None:
+        following = paging.step(page.next_offset_id, page.received, page.total, MENTION_PAGE)
+        if older or following is None:
             break
-        offset = page.next_offset_id
+        offset = following
     else:
-        looked_at = MENTION_PAGE * MAX_MENTION_PAGES_PER_GROUP
-        return found, total is None or total > looked_at
+        # `paging.total` is the count of the first page: a later one may count from its start.
+        return found, paging.total is None or paging.total > paging.received
     return found, False
 
 

@@ -250,3 +250,45 @@ async def test_many_hostile_links_and_many_chats_are_read_fast() -> None:
 
     assert time.process_time() - began < 1.5
     assert "here" in answer
+
+
+# A person or bot excluded by number.
+PERSON = 777000111
+PERSON_FORMS = [
+    f"android-app://org.thunderdog.challegram/tg/user?id={PERSON}",
+    f"ios-app://686449807/tg/user?id={PERSON}",
+    f"ios-app://686449807/tg/openmessage?user_id={PERSON}",
+    f"https://example.com/?text=web.telegram.org/k/#{PERSON}",
+    f"tg://passport?bot_id={PERSON}",
+    f"tg://resolve?domain=telegrampassport&bot_id={PERSON}",
+]
+
+
+@pytest.mark.parametrize("address", PERSON_FORMS)
+async def test_the_number_of_an_excluded_person_is_a_hidden_chat(address: str) -> None:
+    answer = await _read(_world(address, lines=f"{PERSON} excluded person\n"))
+
+    assert HIDDEN_LINE in answer.split("\n")
+    assert str(PERSON) not in answer
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "ios-app://686449807/tg/user?id=777000222",
+        f"https://example.com/telegram#{PERSON}",  # "#N" counts only after the web app's host
+        f"https://example.com/telegram?msg_id={PERSON}",
+    ],
+)
+async def test_another_number_stays_shown(address: str) -> None:
+    answer = await _read(_world(address, lines=f"{PERSON} excluded person\n"))
+
+    assert f"Hidden link: {address} (under: here)" in answer.split("\n")
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["web.telegram.org/#", "web.telegram.org/a/#", "web.telegram.org/z#", "web.telegram.org/k/%23"],
+)
+def test_a_person_number_after_a_web_app_address(written: str) -> None:
+    assert PERSON in loose_reading(f"https://example.com/?u={written}{PERSON}")[1]
