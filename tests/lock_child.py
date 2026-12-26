@@ -3,9 +3,10 @@ command, a fake Telegram, an in-memory keyring.
 
 Arguments: the events file, the seconds the connection stays open (-1: until the file `release`
 exists next to the events file), and optionally the wait limit for the lock. The events file
-gets a line "ready <pid>" before the call, "<open|close> <pid>" per connection and one "busy
-<pid>" when a try finds the lock held. With `TG_TEST_BATCH` set, three calls are always queued
-until the `release` file exists. The lists
+gets a line "ready <name>" before the call, "<open|close> <name>" per connection and one "busy
+<name>" when a try finds the lock held. The name comes from `TG_TEST_CHILD`, because on Windows
+`python.exe` may be a launcher, and the test sees the process number of the launcher only.
+With `TG_TEST_BATCH` set, three calls are always queued until the `release` file exists. The lists
 folder comes from `TG_READER_LISTS_FOLDER`, the call log folder and the lock folder from the
 test's environment. It never touches the real Keychain or the network.
 """
@@ -54,7 +55,7 @@ def main() -> None:
 
     def record(word: str) -> None:
         with events.open("a", encoding="utf-8") as handle:
-            handle.write(f"{word} {os.getpid()}\n")
+            handle.write(f"{word} {os.environ['TG_TEST_CHILD']}\n")
 
     class Recording(FakeTelegram):
         async def connect(self) -> None:

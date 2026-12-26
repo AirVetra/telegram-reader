@@ -10,6 +10,7 @@ import sys
 import time
 import tomllib
 import types
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -47,18 +48,25 @@ def child_env(tmp_path: Path) -> dict[str, str]:
     }
 
 
-def start(env: dict[str, str], events: Path, *args: str) -> "subprocess.Popen[str]":
-    return subprocess.Popen(  # noqa: S603 - our own test file
+class Child(subprocess.Popen[str]):
+    name = ""  # what it writes in the events file
+
+
+def start(env: dict[str, str], events: Path, *args: str) -> Child:
+    name = uuid.uuid4().hex
+    process = Child(
         [sys.executable, str(CHILD), str(events), *args],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
-        env=env,
+        env={**env, "TG_TEST_CHILD": name},
     )
+    process.name = name
+    return process
 
 
-def finish(process: "subprocess.Popen[str]") -> tuple[str, str]:
+def finish(process: Child) -> tuple[str, str]:
     out, err = process.communicate(timeout=60)
     assert process.returncode == 0, err
     return out, err
@@ -76,8 +84,8 @@ def words(events: Path) -> list[str]:
     return [word for word in (line.split()[0] for line in lines(events)) if word in CONNECTIONS]
 
 
-def wait_for(events: Path, word: str, process: "subprocess.Popen[str]", *or_words: str) -> None:
-    wanted = {f"{w} {process.pid}" for w in (word, *or_words)}
+def wait_for(events: Path, word: str, process: Child, *or_words: str) -> None:
+    wanted = {f"{w} {process.name}" for w in (word, *or_words)}
     deadline = time.monotonic() + 60
     while not wanted & set(lines(events)):
         assert process.poll() is None, process.communicate()[1]
@@ -116,8 +124,8 @@ def test_a_process_with_queued_calls_lets_another_one_in(
     finish(batch)
     assert out.strip() != errors.ANOTHER_CALL_RUNNING
     log = lines(events)
-    ready, opened = log.index(f"ready {single.pid}"), log.index(f"open {single.pid}")
-    assert log[ready:opened].count(f"open {batch.pid}") <= 10  # of a batch that goes on
+    ready, opened = log.index(f"ready {single.name}"), log.index(f"open {single.name}")
+    assert log[ready:opened].count(f"open {batch.name}") <= 10  # of a batch that goes on
 
 
 def test_a_call_that_cannot_wait_longer_answers_with_the_busy_text(
