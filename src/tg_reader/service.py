@@ -19,6 +19,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Iterable,
     Iterator,
     Mapping,
@@ -4800,6 +4801,69 @@ async def _message_facts(
     return found
 
 
+class _Reading[T]:
+    """One background task that reads the downloaded files one at a time, in the order given,
+    while the next download goes on (spec 064)."""
+
+    def __init__(self, read: Callable[[T], Awaitable[None]]) -> None:
+        self._read = read
+        self._queue: asyncio.Queue[T | None] = asyncio.Queue()
+        self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while (item := await self._queue.get()) is not None:
+            await self._read(item)
+            del item  # the file is not held while the next one is awaited
+
+    def put(self, item: T) -> None:
+        self._queue.put_nowait(item)
+
+    async def during[R](self, download: Coroutine[Any, Any, R]) -> R:
+        """The result of `download`. If the reading fails meanwhile, the download is stopped
+        and that error is raised."""
+        job = asyncio.create_task(download)
+        try:
+            await asyncio.wait({job, self._task}, return_when=asyncio.FIRST_COMPLETED)
+            if not job.done():
+                self._task.result()  # it ends early only with an error
+            return await job
+        finally:
+            await _stopped(job)
+
+    async def finish(self) -> None:
+        """Wait until everything given was read; raises what the reading raised."""
+        self._queue.put_nowait(None)
+        # Not `await self._task`: a cancel would reach it again while it cleans up.
+        await asyncio.wait({self._task})
+        self._task.result()
+
+    async def stop(self) -> None:
+        await _stopped(self._task)
+
+
+async def _stopped(task: asyncio.Task[Any]) -> None:
+    """Cancel `task` if it still runs and wait for its end. It is cancelled once, so its own
+    clean-up (the end of a helper process) can finish, also in a cancelled anyio scope."""
+    if not task.done():
+        task.cancel()
+        with anyio.CancelScope(shield=True):
+            await asyncio.wait({task})
+    if not task.cancelled():
+        task.exception()  # seen: the caller raises its own error
+
+
+@contextlib.asynccontextmanager
+async def _reading[T](read: Callable[[T], Awaitable[None]]) -> AsyncIterator[_Reading[T]]:
+    """A `_Reading` for the body. After the body, everything given is read; after an error of
+    the body or of the reading, no task is left."""
+    reading = _Reading(read)
+    try:
+        yield reading
+        await reading.finish()
+    finally:
+        await reading.stop()
+
+
 async def attachment_text(
     chat: str | int,
     messages: list[int | float] | None,
@@ -4818,26 +4882,74 @@ async def attachment_text(
     closed (functional 2.1 to 2.3). The numbers and `start` are checked before any connection;
     the access check comes before any request for a message. The facts of every message come
     first: a message of an excluded topic refuses the whole call before any download. A file is
-    fetched only when `classify` says it is readable."""
+    fetched only when `classify` says it is readable.
+
+    The files are downloaded one after another and read in a background task, which starts
+    with the first file; after the last download the connection and its lock are released and
+    the reading goes on (spec 064). The files are held in memory only, each until it was read.
+    `budget` covers downloads and reading together."""
     query = validate_attachment_request(messages, start)
     missing: list[int] = []
-    async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
+    outcomes: dict[int, AttachmentItem] = {}
+    found: dict[int, AttachmentFacts] = {}
+    started: float | None = None
+    waited_at_start = 0.0
+
+    def remaining() -> float:
+        """Seconds left of the budget: time spent, not counting the waits Telegram asked. Never
+        more than the budget: during a wait the whole wait is counted already."""
+        assert started is not None  # noqa: S101 - set before the first fetch
+        return min(budget, budget - (clock() - started - (waiter.waited - waited_at_start)))
+
+    async def read(item: tuple[int, attachments.Kind, bytes]) -> None:
+        number, kind, data = item
+        facts = found[number]
+        if remaining() <= 0:
+            outcomes[number] = AttachmentItem(facts.message, notice=errors.NOT_READ_TIME)
+            return
+        try:
+            extracted = await _read_file(kind, data, query.start or 1, extractor, remaining())
+        except TimeoutError:
+            outcomes[number] = AttachmentItem(facts.message, notice=errors.NOT_READ_TIME)
+            return
+        except (
+            attachment_extract.NoText,
+            attachment_extract.PasswordProtected,
+            attachment_extract.Damaged,
+            attachment_extract.TooBigOpened,
+            attachment_extract.NoLimits,
+        ) as exc:
+            outcomes[number] = AttachmentItem(facts.message, notice=_extract_notice(kind, exc))
+            return
+        window = _window_of(extracted, query.start or 1)
+        if window is None:
+            total = len(extracted.text) if extracted.total is None else extracted.total
+            notice = errors.start_after_end(total)
+            outcomes[number] = AttachmentItem(facts.message, notice=notice)
+            return
+        size = facts.size if facts.size is not None else len(data)
+        part = AttachmentPart(
+            kind,
+            size,
+            extracted.pages,
+            window.shown,
+            window.first,
+            window.last,
+            window.total,
+            window.more,
+        )
+        outcomes[number] = AttachmentItem(facts.message, part=part)
+
+    async with (
+        _reading(read) as reading,
+        call_context(client_factory, waiter, exclusion_path, cache) as ctx,
+    ):
         target = await resolve_chat(ctx, waiter, chat)
         if note is not None:
             note.chat = target.chat_id
         ctx = current(ctx)
         readable = ctx.access.check(target)
-        found = await _message_facts(ctx, waiter, chat, readable, query.numbers, missing)
-
-        outcomes: dict[int, AttachmentItem] = {}
-        started: float | None = None
-        waited_at_start = 0.0
-
-        def remaining() -> float:
-            """Seconds left of the budget: time spent, not counting the waits Telegram asked."""
-            assert started is not None  # noqa: S101 - set before the first fetch
-            return budget - (clock() - started - (waiter.waited - waited_at_start))
-
+        found.update(await _message_facts(ctx, waiter, chat, readable, query.numbers, missing))
         for number, facts in found.items():
             verdict = attachments.classify(facts, target.protected)
             if isinstance(verdict, attachments.Notice):
@@ -4856,57 +4968,29 @@ async def attachment_text(
                     )
 
             try:
-                data = await _reader_call(chat, waiter, attempt)
-                if data is None:  # larger than Telegram said
-                    outcomes[number] = AttachmentItem(facts.message, notice=errors.TOO_BIG)
-                    continue
-                extracted = await _read_file(
-                    verdict.kind, data, query.start or 1, extractor, remaining()
-                )
+                data = await reading.during(_reader_call(chat, waiter, attempt))
             except TimeoutError:
                 outcomes[number] = AttachmentItem(facts.message, notice=errors.NOT_READ_TIME)
                 continue
             except (SignInInvalid, LongWait):
                 raise
-            except (
-                attachment_extract.NoText,
-                attachment_extract.PasswordProtected,
-                attachment_extract.Damaged,
-                attachment_extract.TooBigOpened,
-                attachment_extract.NoLimits,
-            ) as exc:
-                notice = _extract_notice(verdict.kind, exc)
-                outcomes[number] = AttachmentItem(facts.message, notice=notice)
-                continue
             except TgError:
-                outcomes[number] = AttachmentItem(facts.message, notice=errors.FILE_NOT_DELIVERED)
-                continue
-            window = _window_of(extracted, query.start or 1)
-            if window is None:
-                total = len(extracted.text) if extracted.total is None else extracted.total
-                notice = errors.start_after_end(total)
+                notice = errors.FILE_NOT_DELIVERED
                 outcomes[number] = AttachmentItem(facts.message, notice=notice)
                 continue
-            size = facts.size if facts.size is not None else len(data)
-            part = AttachmentPart(
-                verdict.kind,
-                size,
-                extracted.pages,
-                window.shown,
-                window.first,
-                window.last,
-                window.total,
-                window.more,
-            )
-            outcomes[number] = AttachmentItem(facts.message, part=part)
+            if data is None:  # larger than Telegram said
+                outcomes[number] = AttachmentItem(facts.message, notice=errors.TOO_BIG)
+                continue
+            reading.put((number, verdict.kind, data))
+            del data  # the queue alone holds it, so it is freed once read
         by_number = {c.chat_id: c for c in ctx.chats}
-        order = [n for n in query.numbers if n in outcomes]
+        order = [n for n in query.numbers if n in found]
         hidden = hide_excluded_names(
-            ctx.access, by_number, target.chat_id, [outcomes[n].message for n in order]
+            ctx.access, by_number, target.chat_id, [found[n].message for n in order]
         )
-        items = tuple(
-            replace(outcomes[n], message=message) for n, message in zip(order, hidden, strict=True)
-        )
+    items = tuple(
+        replace(outcomes[n], message=message) for n, message in zip(order, hidden, strict=True)
+    )
     return AttachmentResult(items, tuple(missing))
 
 
@@ -5079,58 +5163,88 @@ async def voice_text(
     """The words of 1 to 3 voice messages, round videos or audio files of a chat that is not
     excluded and not closed (spec 044, functional 2.2 to 2.4; spec 047). Order: the numbers,
     the chat and its access, the engine, the facts of every message (an excluded topic refuses
-    the call before any fetch), then one message at a time: fetch and recognise."""
+    the call before any fetch), then the recordings are fetched one after another, newest first,
+    and recognised in a background task, which starts with the first one; after the last fetch
+    the connection and its lock are released and the recognition goes on (spec 064). They are
+    held in memory only, each until it was read. `budget` covers fetches and recognition
+    together, and a recording with no time left is answered as not read."""
     query, chosen = validate_voice_request(messages, track)
     missing: list[int] = []
-    async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
-        target = await resolve_chat(ctx, waiter, chat)
-        if note is not None:
-            note.chat = target.chat_id
-        ctx = current(ctx)
-        readable = ctx.access.check(target)
-        problem = engine.problem()
-        if problem is not None:
-            raise VoiceUnavailable(problem)
-        found: list[AttachmentFacts] = []
-        for number in query.numbers:
-            facts = None
-            if number <= MAX_MESSAGE_NUMBER:
-                facts = await _reader_call(
-                    chat,
-                    waiter,
-                    functools.partial(ctx.client.attachment_facts, readable, message=number),
-                )
-            if facts is None:
-                missing.append(number)
-                continue
-            if not readable.allows(facts.message):
-                raise TopicExcluded("TopicExcluded")
-            found.append(facts)
+    found: list[AttachmentFacts] = []
+    outcomes: dict[int, VoiceItem] = {}  # by place in `found`
+    session: voice.Session | None = None
+    started: float | None = None
+    waited_at_start = 0.0
 
-        items: list[VoiceItem] = []
-        started: float | None = None
-        waited_at_start = 0.0
+    def remaining() -> float:
+        """Seconds left of the budget: time spent, not counting the waits Telegram asked. Never
+        more than the budget: during a wait the whole wait is counted already."""
+        assert started is not None  # noqa: S101 - set before the first fetch
+        return min(budget, budget - (clock() - started - (waiter.waited - waited_at_start)))
 
-        def remaining() -> float:
-            """Seconds left of the budget: time spent, not counting the waits Telegram asked."""
-            assert started is not None  # noqa: S101 - set before the first fetch
-            return budget - (clock() - started - (waiter.waited - waited_at_start))
-
-        session = engine.session()
+    async def read(item: tuple[int, bytes]) -> None:
+        place, data = item
+        facts = found[place]
+        assert session is not None  # noqa: S101 - made before the first fetch
+        if remaining() <= 0:
+            outcomes[place] = VoiceItem(facts.message, notice=errors.NOT_READ_TIME)
+            return
         try:
-            for facts in found:
+            outcomes[place] = await _read_sound(
+                facts.message,
+                session,
+                data,
+                remaining,
+                audio_file=facts.speech == "audio",
+                track=chosen,
+            )
+        except TimeoutError:
+            outcomes[place] = VoiceItem(facts.message, notice=errors.NOT_READ_TIME)
+        except _ENGINE_FAILURES as failure:
+            outcomes[place] = VoiceItem(facts.message, notice=_engine_notice(failure))
+
+    try:
+        async with (
+            _reading(read) as reading,
+            call_context(client_factory, waiter, exclusion_path, cache) as ctx,
+        ):
+            target = await resolve_chat(ctx, waiter, chat)
+            if note is not None:
+                note.chat = target.chat_id
+            ctx = current(ctx)
+            readable = ctx.access.check(target)
+            problem = engine.problem()
+            if problem is not None:
+                raise VoiceUnavailable(problem)
+            for number in query.numbers:
+                facts = None
+                if number <= MAX_MESSAGE_NUMBER:
+                    facts = await _reader_call(
+                        chat,
+                        waiter,
+                        functools.partial(ctx.client.attachment_facts, readable, message=number),
+                    )
+                if facts is None:
+                    missing.append(number)
+                    continue
+                if not readable.allows(facts.message):
+                    raise TopicExcluded("TopicExcluded")
+                found.append(facts)
+
+            session = engine.session()
+            for place, facts in enumerate(found):
                 notice = voice.classify(facts, target.protected)
-                audio_file = facts.speech == "audio"
                 # A voice message or round video has one sound track: no fetch for another.
-                if notice is None and not audio_file and isinstance(chosen, int) and chosen > 1:
+                one_track = facts.speech != "audio"
+                if notice is None and one_track and isinstance(chosen, int) and chosen > 1:
                     notice = errors.no_such_track(chosen, 1)
                 if notice is not None:
-                    items.append(VoiceItem(facts.message, notice=notice))
+                    outcomes[place] = VoiceItem(facts.message, notice=notice)
                     continue
                 if started is None:
                     started, waited_at_start = clock(), waiter.waited
                 if remaining() <= 0:
-                    items.append(VoiceItem(facts.message, notice=errors.NOT_READ_TIME))
+                    outcomes[place] = VoiceItem(facts.message, notice=errors.NOT_READ_TIME)
                     continue
 
                 async def attempt(number: int = facts.message.id) -> bytes | None:
@@ -5140,39 +5254,29 @@ async def voice_text(
                         )
 
                 try:
-                    data = await _reader_call(chat, waiter, attempt)
-                    if data is None:  # larger than Telegram said
-                        notice = errors.VOICE_TOO_LARGE
-                    else:
-                        items.append(
-                            await _read_sound(
-                                facts.message,
-                                session,
-                                data,
-                                remaining,
-                                audio_file=audio_file,
-                                track=chosen,
-                            )
-                        )
-                        continue
+                    data = await reading.during(_reader_call(chat, waiter, attempt))
                 except TimeoutError:
                     notice = errors.NOT_READ_TIME
                 except (SignInInvalid, LongWait):
                     raise
-                except _ENGINE_FAILURES as failure:
-                    notice = _engine_notice(failure)
                 except TgError:
                     notice = errors.FILE_NOT_DELIVERED
-                items.append(VoiceItem(facts.message, notice=notice))
-        finally:
-            await session.close()
-        by_number = {c.chat_id: c for c in ctx.chats}
-        hidden = hide_excluded_names(
-            ctx.access, by_number, target.chat_id, [item.message for item in items]
-        )
-        shown = tuple(
-            replace(item, message=message) for item, message in zip(items, hidden, strict=True)
-        )
+                else:
+                    if data is not None:
+                        reading.put((place, data))
+                        del data  # the queue alone holds it, so it is freed once read
+                        continue
+                    notice = errors.VOICE_TOO_LARGE  # larger than Telegram said
+                outcomes[place] = VoiceItem(facts.message, notice=notice)
+            by_number = {c.chat_id: c for c in ctx.chats}
+            hidden = hide_excluded_names(
+                ctx.access, by_number, target.chat_id, [facts.message for facts in found]
+            )
+    finally:
+        if session is not None:
+            with anyio.CancelScope(shield=True):  # also a cancelled call waits for the helper
+                await session.close()
+    shown = tuple(replace(outcomes[place], message=message) for place, message in enumerate(hidden))
     return VoiceResult(shown, tuple(missing))
 
 

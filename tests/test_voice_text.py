@@ -198,7 +198,9 @@ async def test_time_runs_out(fake, engine, tmp_path: Path) -> None:  # type: ign
     assert "    only this part" in middle
     assert f"  {errors.stopped_after('0:30', '1:05')}" in middle.splitlines()
     assert f"  {errors.NOT_READ_TIME}" in oldest.splitlines()
-    assert fetches(fake) == [59, 58]
+    # Spec 064: every recording is downloaded before recognition, so 57 is fetched although no
+    # time is left for it later. Its line is the same as before.
+    assert fetches(fake) == [59, 58, 57]
 
 
 async def test_a_message_with_no_piece_done_is_not_read(fake, engine, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
