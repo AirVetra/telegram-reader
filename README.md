@@ -399,6 +399,35 @@ never private text from your chats. Telegram compares them with names and @names
 descriptions or posts, and it chooses the results, so the list may not be complete.
 People, bots, and excluded and closed chats are left out.
 
+### Searching posts of public channels
+
+`search_public_posts` finds posts of public channels, also ones you have not joined. Give
+exactly one of `hashtag` (one hashtag) and, from version 1.14.0, `words` (1 to 100
+characters on one line). Telegram decides which posts match and in which order. There is
+no filter by date, language or channel.
+
+A search by words has rules of its own:
+
+- It needs Telegram Premium. A search by hashtag works without it.
+- Telegram gives a number of free searches a day. The reader asks for that number before
+  each new search. With none left it searches nothing, and says when the next one is
+  available, if Telegram gives the time.
+- It never pays with Telegram Stars.
+- The answer ends with the number of free searches left, when Telegram gave it. "Before this
+  search" means that the number is from before the search.
+- A next part is normally free. When it could count as a new search, the reader asks
+  Telegram first and goes on only when Telegram says that it is free.
+- When the connection is lost during a search, or no answer comes in 20 seconds, the reader
+  does not send the search again by itself. When this happens on the first page, the answer
+  says that it is not known whether a free search was used. When it happens on a later page,
+  the posts found are shown with the reason and a mark for the next part.
+- The reader starts no new page after 15 seconds of searching. A page that started just
+  before can take up to 20 seconds more, then the time to close the connection. Waits that
+  Telegram asks for come on top.
+
+The words go to Telegram, as when you type them in the app, so use no private text from
+your chats. They are not written to the call log. The mark for the next part holds them.
+
 ### Scheduled messages and reminders
 
 `scheduled_messages` shows the messages that wait to be sent in one chat, soonest first,
@@ -857,7 +886,8 @@ mentions, "Could not check: \<n> groups.", the line about topics not checked, th
 new messages, the line "Went on from continue_from", the line that Telegram asks to wait,
 "Not checked yet: \<n> groups." Messages are shortened when
 needed and responses are capped at about 40,000 characters. Public-post search
-is limited to hashtag searches and never joins a channel.
+takes one hashtag or words, and never joins a channel or pays (see "Searching posts of
+public channels").
 
 `people_counts` counts at most 10,000 messages, newest first, for at most 2 minutes.
 When nothing was counted by then, because the newest messages are all in an excluded

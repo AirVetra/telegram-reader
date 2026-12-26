@@ -64,16 +64,18 @@ def test_stdout_is_only_json_rpc_and_the_wait_notice_is_on_stderr() -> None:
         _send(proc, {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": unread})
         with_muted = {"name": "unread_chats", "arguments": {"include_muted": True}}
         _send(proc, {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": with_muted})
+        by_words = {"name": "search_public_posts", "arguments": {"words": "tram line"}}
+        _send(proc, {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": by_words})
 
         deadline = time.monotonic() + DEADLINE
-        while len(stdout) < 6 and time.monotonic() < deadline:  # stdin stays open
+        while len(stdout) < 7 and time.monotonic() < deadline:  # stdin stays open
             try:
                 line = out_lines.get(timeout=0.2)
             except queue.Empty:
                 continue
             assert line is not None, f"server exited early; stderr: {stderr}"
             stdout.append(line)
-        assert len(stdout) == 6, f"got {stdout!r}"
+        assert len(stdout) == 7, f"got {stdout!r}"
     finally:
         proc.kill()
         proc.wait(timeout=5)
@@ -85,6 +87,12 @@ def test_stdout_is_only_json_rpc_and_the_wait_notice_is_on_stderr() -> None:
     messages = [json.loads(line) for line in stdout]  # a stray print fails here
     assert all(m["jsonrpc"] == "2.0" for m in messages)
     by_id = {m["id"]: m for m in messages}
+
+    words_result = by_id[7]["result"]  # spec 065
+    assert not words_result.get("isError")
+    words_text = words_result["content"][0]["text"]
+    assert "a post found by words" in words_text
+    assert words_text.endswith("Free word searches left today before this search: 3 of 10.")
 
     tools = by_id[2]["result"]["tools"]
     # changed on purpose by spec 017: the exact tool set is pinned by tests/test_server.py;

@@ -85,6 +85,8 @@ from tg_reader.errors import (
     SenderNotPerson,
     SessionEnded,
     SignInInvalid,
+    SignInNotRecognised,
+    SignInRefused,
     TgError,
     TopicExcluded,
     TopicNameNotUnique,
@@ -115,7 +117,10 @@ from tg_reader.telegram.models import (
     Paging,
     Person,
     PollVote,
+    PostHit,
     PostsCursor,
+    PostsPage,
+    PostsQuota,
     SavedTag,
     SearchCursor,
     TopicInfo,
@@ -140,6 +145,15 @@ MAX_PINNED_PAGES = 5  # pages of 100 pinned messages one call looks at (spec 037
 MAX_SEARCH_LIMIT = 50
 MAX_SCANNED = 3000  # messages one filtered search looks at
 MAX_ALL_SEARCH_LIMIT = 50
+MAX_POST_WORDS_LENGTH = 100  # spec 065
+# Spec 065: a search by words asks for the posts still wanted, so that a page is used up and
+# the next part is a further page. A further page asks for at least this many, so that hidden
+# posts do not turn into many requests of a few posts.
+LATER_WORD_PAGE = 20
+# A first request by words asks for no more than this: 15 posts of up to about 2,500
+# characters fit in one answer, so the size limit rarely leaves a part that needs the first
+# request again.
+FIRST_WORD_PAGE = 15
 MAX_UNREAD_LIMIT = 100
 TELEGRAM_SERVICE_USER = 777000  # Telegram's own account: login codes and notices (spec 019)
 MAX_HOURS = 8760
@@ -3801,7 +3815,10 @@ def _no_seal(_: PostsResume) -> str:
 
 @dataclass(frozen=True)
 class SearchPostsResult:
-    """`shown`: only posts that passed `Access.try_check`. `tag`: "#" plus the hashtag as given.
+    """`shown`: only posts that passed `Access.try_check`. `tag`: "#" plus the hashtag as given,
+    or "" for a search by words (`by_words`; its texts never repeat the words). `free`: the free
+    word searches left, the daily number and whether they are from before the search, only as
+    Telegram gave them; `stopped`: why a later page was not read (spec 065).
 
     `more`: the loop stopped early (limit, time limit or page cap), never a guess from unchecked
     hits. `continue_from`: where a next part starts. `seal` turns a position into the mark text.
@@ -3814,13 +3831,18 @@ class SearchPostsResult:
     continue_from: PostsResume | None = None
     seal: Callable[[PostsResume], str] = _no_seal
     next_part_given: bool = False
+    by_words: bool = False
+    free: tuple[int, int, bool] | None = None
+    stopped: str | None = None
 
 
-def _parse_next_part(tag: str, next_part: str | None) -> marks.ParsedMark | None:
+def _parse_next_part(
+    tag: str, next_part: str | None, *, words: bool = False
+) -> marks.ParsedMark | None:
     if next_part is None:
         return None
     try:
-        return marks.parse(next_part, tag)
+        return marks.parse(next_part, tag, words=words)
     except marks.MarkOtherSearch as exc:
         raise InvalidInput(errors.MARK_OTHER_SEARCH) from exc
     except marks.MarkInvalid as exc:
@@ -3828,13 +3850,18 @@ def _parse_next_part(tag: str, next_part: str | None) -> marks.ParsedMark | None
 
 
 def validate_public_posts(
-    hashtag: str, limit: int, next_part: str | None = None
+    hashtag: str | None, limit: int, next_part: str | None = None, words: str | None = None
 ) -> tuple[str, int]:
-    """Check the arguments before any connection (tech spec 2.5).
+    """Check the arguments before any connection (tech spec 2.5; spec 065).
 
-    Returns the hashtag without "#" (as given, NFC) and the limit (above 50 is read as 50).
-    The mark is checked last, without the session key (its seal is checked after sign-in).
+    Exactly one of `hashtag` and `words`. Returns that one (the hashtag without "#", as given,
+    NFC; the words trimmed, NFC) and the limit (above 50 is read as 50). The mark is checked
+    last, without the session key (its seal is checked after sign-in).
     """
+    if hashtag is None and words is not None:
+        return _validate_post_words(words, limit, next_part)
+    if hashtag is None or words is not None:
+        raise InvalidInput(errors.POSTS_HASHTAG_OR_WORDS)
     text = unicodedata.normalize("NFC", hashtag.strip())
     if not text:
         raise InvalidInput(errors.GIVE_ONE_HASHTAG)
@@ -3849,6 +3876,20 @@ def validate_public_posts(
     return tag, min(limit, MAX_ALL_SEARCH_LIMIT)
 
 
+def _validate_post_words(words: str, limit: int, next_part: str | None) -> tuple[str, int]:
+    text = unicodedata.normalize("NFC", words.strip())
+    if (
+        not 1 <= len(text) <= MAX_POST_WORDS_LENGTH
+        or len(text.splitlines()) > 1
+        or any(unicodedata.category(c) == "Cs" for c in text)  # cannot be sent
+    ):
+        raise InvalidInput(errors.POSTS_WORDS)
+    if limit < 1:
+        raise InvalidInput(errors.ASK_FOR_ONE_RESULT)
+    _parse_next_part(text, next_part, words=True)
+    return text, min(limit, MAX_ALL_SEARCH_LIMIT)
+
+
 def _cursor_from_mark(data: marks.MarkData) -> PostsCursor | None:
     if data.peer_channel_id is None:
         if data.rate == 0 and data.offset_id == 0:
@@ -3859,14 +3900,62 @@ def _cursor_from_mark(data: marks.MarkData) -> PostsCursor | None:
     return PostsCursor(data.rate, peer, data.offset_id)
 
 
-def _mark_from_resume(tag: str, resume: PostsResume) -> marks.MarkData:
+def _mark_from_resume(tag: str, resume: PostsResume, words: bool = False) -> marks.MarkData:
     cursor = resume.start
     if cursor is None:
-        return marks.MarkData(tag, 0, 0, resume.skip)
+        return marks.MarkData(tag, 0, 0, resume.skip, words=words)
     ids = peer_ids(cursor.peer)
     if ids is not None:
-        return marks.MarkData(tag, cursor.rate, cursor.offset_id, resume.skip, *ids)
-    return marks.MarkData(tag, cursor.rate, cursor.offset_id, resume.skip)
+        return marks.MarkData(tag, cursor.rate, cursor.offset_id, resume.skip, *ids, words=words)
+    return marks.MarkData(tag, cursor.rate, cursor.offset_id, resume.skip, words=words)
+
+
+async def _free_word_search(ctx: Context, words: str, *, repeat: bool) -> tuple[int, int, bool]:
+    """The question before a first request of a word search (spec 065). Returns the numbers
+    Telegram gave, marked as from before the search; raises `InvalidInput` when the search must
+    not be sent. `repeat`: a next part that needs the first request again, sent only when
+    Telegram says that it is free.
+    """
+    quota = await ctx.client.posts_quota(words)
+    if quota is None:
+        raise InvalidInput(errors.POSTS_QUOTA_UNCLEAR)
+    if not quota.free:
+        if repeat:
+            raise InvalidInput(errors.repeat_would_count(quota.remains, quota.total_daily))
+        if quota.remains == 0:
+            when = quota.next_free_at
+            text = None if when is None else when.astimezone().strftime("%Y-%m-%d %H:%M")
+            raise InvalidInput(errors.no_free_word_searches(text))
+    return quota.remains, quota.total_daily, True
+
+
+# Errors of the sign-in or of the API keys: never turned into a note under the posts found, so
+# their usual handling runs (such as removing rejected keys).
+_SIGN_IN_ERRORS = (SignInInvalid, SignInNotRecognised, SignInRefused, ApiKeysRejected)
+
+
+class _MayCountAsSearch(Exception):  # handled here only, so not an error of the product
+    """A request of a word search that was not sent: Telegram does not call it free."""
+
+    def __init__(self, quota: PostsQuota | None) -> None:
+        super().__init__()
+        self.quota = quota
+
+
+async def _later_word_page(
+    ctx: Context, words: str, *, cursor: PostsCursor, limit: int
+) -> tuple[PostsPage, PostsQuota | None]:
+    """A request with a position (spec 065). A position that names no channel (a partial channel,
+    or a page of only empty messages) may not count as a further page, so it is sent only after
+    Telegram says that the search is free. Returns the page and the answer of that question.
+    """
+    quota = None
+    if peer_ids(cursor.peer) is None:
+        quota = await ctx.client.posts_quota(words)
+        if quota is None or not quota.free:
+            raise _MayCountAsSearch(quota)
+    page = await ctx.client.search_posts_words_page(words, cursor=cursor, limit=limit)
+    return page, quota
 
 
 def _gate_closed(checker: Access, chat: ChatInfo, joined: set[int]) -> bool:
@@ -3875,8 +3964,51 @@ def _gate_closed(checker: Access, chat: ChatInfo, joined: set[int]) -> bool:
     return checker.is_closed(chat) and not checker.is_excluded(chat)
 
 
+def _word_page_size(start: PostsCursor | None, skip: int, missing: int) -> int:
+    """The posts to ask for in a search by words. A first request (no cursor) asks for what is
+    missing and no more; `skip` posts of the page were consumed by the earlier answer."""
+    size = skip + missing
+    if start is None:
+        return min(size, FIRST_WORD_PAGE)
+    return min(max(size, LATER_WORD_PAGE), PAGE_SIZE)
+
+
+def _no_open_post(ctx: Context, hits: Iterable[PostHit], joined: set[int]) -> bool:
+    """True when none of `hits` could be shown: excluded or closed."""
+    for hit in hits:
+        readable = ctx.access.try_check(replace(hit.chat, joined=hit.chat.chat_id in joined))
+        if readable is not None and readable.allows(hit.message):
+            return False
+    return True
+
+
+async def _more_after_closed(
+    ctx: Context,
+    waiter: FloodWaiter,
+    words: str,
+    cursor: PostsCursor,
+    joined: set[int],
+) -> bool:
+    """Spec 065, review mode: the closing lines must not show posts of closed chats, also
+    when they are just beyond a small page. One further page (no free search) says whether
+    anything but closed posts follows; when it cannot say, there may be more.
+    """
+    try:
+        page, _ = await waiter.call(
+            functools.partial(_later_word_page, ctx, words, cursor=cursor, limit=PAGE_SIZE)
+        )
+    except SessionEnded as exc:
+        raise SignInInvalid("SignInInvalid") from exc
+    except _SIGN_IN_ERRORS:
+        raise
+    except (TgError, _MayCountAsSearch):
+        return True  # the posts found stay; the next part can look again
+    closed = all(_gate_closed(ctx.access, hit.chat, joined) for hit in page.hits)
+    return not (closed and (page.exhausted or page.next_cursor in (None, cursor)))
+
+
 async def search_public_posts(
-    hashtag: str,
+    hashtag: str | None,
     limit: int,
     client_factory: ClientFactory,
     waiter: FloodWaiter,
@@ -3884,16 +4016,26 @@ async def search_public_posts(
     cache: ChatListCache | None = None,
     clock: Callable[[], float] = time.monotonic,
     next_part: str | None = None,
+    words: str | None = None,
 ) -> SearchPostsResult:
-    """Public posts with one hashtag, reduced to readable chats (tech spec 2.6).
+    """Public posts with one hashtag or with `words`, reduced to readable chats (tech spec 2.6).
+
+    A search by words (spec 065) asks Telegram for the free searches left before each request
+    with no cursor, also before a repeat after a wait: a new search, or a next part that must
+    repeat the first request, which is sent only when Telegram says it is free. The question
+    counts in the 15 s. A next part is usually a further page and does not ask: the first
+    request asks for no more than `FIRST_WORD_PAGE` posts, so the size limit does not cut it,
+    and a mark whose page was used up points to the next page. An error on a later page keeps
+    the posts found and gives a next part for that page.
 
     A hit from an excluded chat is dropped here and takes no place. The loop reads pages of 100
     until it has `limit` posts, Telegram has no more, 15 s of searching passed (waits not
     counted) or 30 pages were read. The first page is always requested. `next_part` resumes at
     the page start of an earlier answer and ignores the hits of that page already consumed.
     """
-    tag, wanted = validate_public_posts(hashtag, limit, next_part)
-    parsed = _parse_next_part(tag, next_part)
+    tag, wanted = validate_public_posts(hashtag, limit, next_part, words)
+    by_words = words is not None
+    parsed = _parse_next_part(tag, next_part, words=by_words)
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         session = load_signed_in().session or ""
         start_cursor: PostsCursor | None = None
@@ -3907,10 +4049,26 @@ async def search_public_posts(
             to_skip = data.skip
 
         def seal(resume: PostsResume) -> str:
-            return marks.seal(_mark_from_resume(tag, resume), session)
+            return marks.seal(_mark_from_resume(tag, resume, by_words), session)
 
         started = clock()
         waited_at_start = waiter.waited
+        free: tuple[int, int, bool] | None = None
+        stopped: str | None = None
+
+        async def first_word_page(size: int) -> PostsPage:
+            # Asked again each time the request is sent, so also after a wait.
+            nonlocal free
+            free = await _free_word_search(ctx, tag, repeat=parsed is not None)
+            return await ctx.client.search_posts_words_page(tag, cursor=None, limit=size)
+
+        async def next_word_page(cursor: PostsCursor, size: int) -> PostsPage:
+            nonlocal free
+            page, quota = await _later_word_page(ctx, tag, cursor=cursor, limit=size)
+            if quota is not None and free is None:  # nothing newer than the question
+                free = (quota.remains, quota.total_daily, True)
+            return page
+
         joined = {chat.chat_id for chat in ctx.chats}
         by_number = {chat.chat_id: chat for chat in ctx.chats}
         shown: list[PostShown] = []
@@ -3923,22 +4081,58 @@ async def search_public_posts(
                 spent = clock() - started - (waiter.waited - waited_at_start)
                 if pages >= MAX_PAGES or spent >= SEARCH_BUDGET:
                     more = True
-                    continue_from = PostsResume(start_cursor, 0)
+                    continue_from = PostsResume(start_cursor, to_skip)
                     break
             try:
-                page = await waiter.call(
-                    functools.partial(
-                        ctx.client.search_posts_page, tag, cursor=start_cursor, limit=PAGE_SIZE
+                missing = wanted - len(shown)
+                size = _word_page_size(start_cursor, to_skip, missing) if by_words else PAGE_SIZE
+                if not by_words:
+                    request = functools.partial(
+                        ctx.client.search_posts_page, tag, cursor=start_cursor, limit=size
                     )
-                )
+                elif start_cursor is None:  # it may use a free search
+                    request = functools.partial(first_word_page, size)
+                else:
+                    request = functools.partial(next_word_page, start_cursor, size)
+                page = await waiter.call(request)
             except errors.NextPartExpired:
                 if pages == 0 and parsed is not None:
                     raise  # the given mark is the cause: say so
+                if by_words and pages > 0:
+                    stopped = errors.STOPPED_EXPIRED  # no mark: that position is gone
                 break  # a later page was refused: keep what was found, nothing more
             except SessionEnded as exc:
                 raise SignInInvalid("SignInInvalid") from exc
+            except _SIGN_IN_ERRORS:
+                raise
+            except _MayCountAsSearch as exc:
+                quota = exc.quota
+                if pages == 0:  # a next part from a mark
+                    if quota is None:
+                        raise InvalidInput(errors.POSTS_QUOTA_UNCLEAR) from exc
+                    text = errors.position_would_count(quota.remains, quota.total_daily)
+                    raise InvalidInput(text) from exc
+                if quota is not None:
+                    free = (quota.remains, quota.total_daily, False)
+                stopped = errors.STOPPED_MAY_COUNT
+                break
+            except TgError as exc:
+                if not by_words or pages == 0:
+                    raise
+                stopped = errors.stopped_early(exc)
+                more = True
+                continue_from = PostsResume(start_cursor, to_skip)
+                break
             pages += 1
-            skip = to_skip if pages == 1 else 0
+            if by_words and page.quota is not None:  # the answer's numbers are the newest
+                free = (page.quota.remains, page.quota.total_daily, False)
+            skip = to_skip
+            # By words a page may come shorter than what was consumed: skip the rest later.
+            to_skip = max(0, skip - len(page.hits)) if by_words else 0
+            ends = page.exhausted or page.next_cursor is None
+            if by_words:
+                ends = ends or page.next_cursor == start_cursor
+            held = len(shown)
             fresh = 0
             reached = False
             for index, hit in enumerate(page.hits):
@@ -3976,22 +4170,49 @@ async def search_public_posts(
                         _gate_closed(ctx.access, rest.chat, joined)
                         for rest in page.hits[index + 1 :]
                     )
-                    more = not (last_of_page and (page.exhausted or page.next_cursor is None))
+                    more = not (last_of_page and ends)
                     continue_from = resume
                     break
+            # Spec 065: a page with nothing more to show is used up, so the mark points to
+            # the next page and the next part does not repeat this request.
+            if by_words and len(shown) > held and not ends:
+                last = shown[-1]
+                if _no_open_post(ctx, page.hits[last.resume.skip :], joined):
+                    following = PostsResume(page.next_cursor, 0)
+                    shown[-1] = replace(last, resume=following)
+                    if reached:
+                        continue_from = following
+            if reached and by_words and more and last_of_page and not ends:
+                gate = ctx.access.gate
+                spent = clock() - started - (waiter.waited - waited_at_start)
+                in_time = pages < MAX_PAGES and spent < SEARCH_BUDGET
+                reviewed = gate is not None and gate.mode == "review"
+                if reviewed and in_time and page.next_cursor is not None:
+                    more = await _more_after_closed(ctx, waiter, tag, page.next_cursor, joined)
             if reached:
                 break
             no_more = (
                 page.exhausted
-                or not page.hits
-                or page.next_cursor is None  # a page of only empty messages: never page 1 again
+                or page.next_cursor is None  # never page 1 again
                 or page.next_cursor == start_cursor
-                or fresh == 0
+                # By words a page with no post can have posts behind it (spec 065).
+                or (not page.hits and not by_words)
+                or (fresh == 0 and (bool(page.hits) or not by_words))
             )
             if no_more:
                 break
             start_cursor = page.next_cursor
-    return SearchPostsResult(tuple(shown), "#" + tag, more, continue_from, seal, parsed is not None)
+    return SearchPostsResult(
+        tuple(shown),
+        "" if by_words else "#" + tag,
+        more,
+        continue_from,
+        seal,
+        parsed is not None,
+        by_words,
+        free,
+        stopped,
+    )
 
 
 @dataclass(frozen=True)

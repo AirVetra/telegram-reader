@@ -38,6 +38,7 @@ from tg_reader.telegram.models import (
     PollVotesPage,
     PostsCursor,
     PostsPage,
+    PostsQuota,
     PublicChat,
     QrToken,
     ReactionEntry,
@@ -188,6 +189,10 @@ class FakeTelegram:
         # Hashtag-post pages by the cursor that asks for them (None = the first page).
         self.posts_pages: dict[PostsCursor | None, PostsPage] = {}
         self.on_posts_page: Callable[[], None] | None = None
+        # Spec 065: the answer to the question about free word searches (None: unclear), and
+        # an action to run when it is asked (for example advance a fake clock).
+        self.quota: PostsQuota | None = PostsQuota(10, 10, False, None)
+        self.on_posts_quota: Callable[[], None] | None = None
         # Chats shared with a sender: sender number -> chat numbers, in Telegram's order.
         self.common_chats: dict[int, list[int]] = {}
         self.session_count = 1
@@ -583,6 +588,24 @@ class FakeTelegram:
         self, hashtag: str, *, cursor: PostsCursor | None, limit: int
     ) -> PostsPage:
         self._record("search_posts_page", hashtag, cursor, limit)
+        if self.on_posts_page is not None:
+            self.on_posts_page()
+        want = _cursor_signature(cursor)
+        for key, page in self.posts_pages.items():
+            if _cursor_signature(key) == want:
+                return page
+        return PostsPage((), None, True)
+
+    async def posts_quota(self, words: str) -> PostsQuota | None:
+        self._record("posts_quota", words)
+        if self.on_posts_quota is not None:
+            self.on_posts_quota()
+        return self.quota
+
+    async def search_posts_words_page(
+        self, words: str, *, cursor: PostsCursor | None, limit: int
+    ) -> PostsPage:
+        self._record("search_posts_words_page", words, cursor, limit)
         if self.on_posts_page is not None:
             self.on_posts_page()
         want = _cursor_signature(cursor)

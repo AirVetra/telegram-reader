@@ -24,6 +24,10 @@ def _data(**kw: object) -> MarkData:
     return MarkData(**{**base, **kw})  # type: ignore[arg-type]
 
 
+def _raw(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
 def _open(text: str, tag: str = "starship", session: str = SESSION) -> MarkData:
     return marks.unseal(marks.parse(text, tag), session)
 
@@ -147,3 +151,34 @@ def test_no_chat_number_or_access_hash_in_the_mark() -> None:
 def test_marks_differ_per_call_but_both_open() -> None:
     a, b = marks.seal(_data(), SESSION), marks.seal(_data(), SESSION)
     assert a != b and _open(a) == _open(b)
+
+
+# --- spec 065: marks of a search by words ------------------------------------
+
+
+def test_a_word_mark_round_trips_and_keeps_a_leading_hash() -> None:
+    text = marks.seal(_data(tag="#News", words=True), SESSION)
+    data = marks.unseal(marks.parse(text, "#news", words=True), SESSION)
+    assert (data.words, data.tag, data.rate, data.skip) == (True, "#news", 77, 3)
+    with pytest.raises(MarkOtherSearch):
+        marks.parse(text, "news", words=True)
+
+
+@pytest.mark.parametrize("words", [True, False])
+def test_a_mark_of_the_other_kind_is_another_search(words: bool) -> None:
+    text = marks.seal(_data(tag="news", words=words), SESSION)
+    with pytest.raises(MarkOtherSearch):
+        marks.parse(text, "news", words=not words)
+
+
+def test_the_kind_of_a_mark_cannot_be_rewritten() -> None:
+    raw = bytearray(_raw(marks.seal(_data(tag="news"), SESSION)))
+    raw[0] = 2
+    forged = base64.urlsafe_b64encode(bytes(raw)).rstrip(b"=").decode()
+    with pytest.raises(MarkInvalid):
+        marks.unseal(marks.parse(forged, "news", words=True), SESSION)
+
+
+def test_words_are_compared_after_nfc_and_case_folding() -> None:
+    text = marks.seal(_data(tag="Straße Café", words=True), SESSION)
+    marks.parse(text, "  STRASSE CAFE\u0301 ".strip(), words=True)

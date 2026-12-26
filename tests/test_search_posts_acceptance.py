@@ -66,7 +66,9 @@ SEARCH_CALLS = {
 
 NOT_ONE_HASHTAG = (
     "Give one hashtag to search for, for example #AI. "
-    "Public posts cannot be searched by words, because that needs Telegram Premium."
+    # Changed on purpose by spec 065: was "Public posts cannot be searched by words, because
+    # that needs Telegram Premium."
+    "To search public posts by words, use the words input instead."
 )
 NOT_SIGNED_IN = (
     "Telegram Reader is not signed in. "
@@ -217,10 +219,11 @@ async def test_the_tool_list_offers_search_public_posts_as_a_fifth_read_only_act
     description = tool.description or ""
     assert "Public Telegram channels" in description
     assert "one hashtag" in description
-    assert "cannot search by words" in description
+    assert "or with words" in description  # changed on purpose by spec 065
     assert "never joins a channel and never pays" in description
     assert "never marks as read" in description
-    assert set(tool.input_schema["properties"]) == {"hashtag", "limit", "next_part"}
+    # changed on purpose by spec 065: gains `words`
+    assert set(tool.input_schema["properties"]) == {"hashtag", "words", "limit", "next_part"}
 
 
 def test_the_connection_allow_rule_covers_the_new_tool_with_no_new_setup() -> None:

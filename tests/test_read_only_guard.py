@@ -63,7 +63,9 @@ REQUESTS = {
     "GetDialogFiltersRequest": "spec 002: the owner's folders (exclusion by folder)",
     "ResolveUsernameRequest": "spec 002: a public @name; specs 010/011: a sender by @name",
     "SearchGlobalRequest": "spec 003: search in all chats",
-    "SearchPostsRequest": "spec 004: public posts by one hashtag (hashtag only, never Stars)",
+    "SearchPostsRequest": "spec 004: public posts by one hashtag; spec 065: or by words "
+    "(never both, never Stars)",
+    "CheckSearchPostsFloodRequest": "spec 065: the free word searches left, a read",
     "GetNotifySettingsRequest": "spec 006: the three mute defaults",
     "GetCommonChatsRequest": "spec 014: shared groups",
     "GetForumTopicsByIDRequest": "spec 018: forum topic names",
@@ -92,6 +94,7 @@ QUALIFIED_REQUESTS = {
     ("account", "GetAuthorizationsRequest"),
     ("account", "GetNotifySettingsRequest"),
     ("channels", "SearchPostsRequest"),
+    ("channels", "CheckSearchPostsFloodRequest"),
     ("channels", "GetFullChannelRequest"),
     ("contacts", "ResolveUsernameRequest"),
     ("contacts", "SearchRequest"),
@@ -169,6 +172,8 @@ CALLED_ATTRIBUTES = {
     "_hits_and_last",
     "_loaded",  # spec 050: reads the message that attachment_facts kept
     "_messages_skipping_topics",
+    "_posts_page",  # spec 065: reads the answer of either public post search
+    "_posts_response",  # spec 065: sends it
     "_signed_in_me",
     "_topic_messages",
     "allows",
@@ -207,10 +212,13 @@ CALLED_ATTRIBUTES = {
     "astimezone",
     "auto",
     "casefold",  # spec 031: the @name comparison of the mention search
+    "cancelling",  # spec 065: is this task itself being cancelled
     "compile",
+    "current_task",  # spec 065
     "decode",  # spec 031: UTF-16 entity offsets
     "encode",  # spec 031: UTF-16 entity offsets
     "extend",
+    "fromtimestamp",  # spec 065: the time of the next free search
     "get",
     "getLogger",
     "mac_ver",
@@ -279,18 +287,48 @@ def _src_files() -> list[Path]:
 # --- checks ------------------------------------------------------------------------------
 
 
-def test_the_client_is_only_used_as_a_method_call_or_a_direct_request() -> None:
-    """Closes gap 1: every `self._client` must be `.<allowed method>`, a direct call
-    `self._client(request)`, the one assignment in `__init__`, or the argument of `_finish_init`."""
-    tree = _tree(READER)
+# Spec 065: the one function that may touch two private settings of the client, so that a
+# search by words is never sent twice. What it may do with them is pinned in `test_read_only.py`.
+SEND_ONCE_FUNCTION = "search_posts_words_page"
+SEND_ONCE_SETTINGS = ("_request_retries", "_sender")
+# What may be reached through `_sender`, only in that function.
+SENDER_SETTINGS = ("_auto_reconnect", "_reconnecting", "_user_connected")
+
+
+def _other_client_uses(tree: ast.Module) -> list[tuple[int, str]]:
+    """Every `self._client` that is not `.<allowed method>`, a direct call
+    `self._client(request)`, the one assignment in `__init__`, the argument of `_finish_init`,
+    or one of the two settings (or the check that it exists) in the send-once function."""
     parents = _parents(tree)
+    send_once = {
+        inner
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == SEND_ONCE_FUNCTION
+        for inner in ast.walk(node)
+    }
     bad: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Attribute) and node.attr == "_client"):
             continue
         parent = parents[node]
+        # Only the exact `self._client`: another name for `self` would pass the other checks.
+        if not (isinstance(node.value, ast.Name) and node.value.id == "self"):
+            bad.append((node.lineno, ast.unparse(parent)))
+            continue
         match parent:
+            case ast.Attribute(attr="_sender") if node in send_once:
+                above = parents[parent]
+                if isinstance(above, ast.Attribute) and above.attr in SENDER_SETTINGS:
+                    continue
+                if isinstance(above, ast.Call) and ast.unparse(above.func) == "hasattr":
+                    continue
             case ast.Attribute(attr=name) if name in CLIENT_METHODS:
+                continue
+            case ast.Attribute(attr="_request_retries") if node in send_once:
+                continue
+            case ast.Call(func=ast.Name(id="hasattr"), args=[first, ast.Constant(value=name)]) if (
+                first is node and name in SEND_ONCE_SETTINGS and node in send_once
+            ):
                 continue
             case ast.Call(func=func) if func is node:
                 continue
@@ -299,7 +337,39 @@ def test_the_client_is_only_used_as_a_method_call_or_a_direct_request() -> None:
             case ast.Call(func=ast.Name(id="_finish_init")):
                 continue
         bad.append((node.lineno, ast.unparse(parent)))
-    assert bad == []
+    return bad
+
+
+def test_the_client_is_only_used_as_a_method_call_or_a_direct_request() -> None:
+    """Closes gap 1."""
+    assert _other_client_uses(_tree(READER)) == []
+
+
+def test_the_send_once_settings_of_the_client_are_refused_elsewhere() -> None:
+    body = (
+        "async def {name}(self):\n"
+        "    hasattr(self._client, '_sender')\n"
+        "    self._client._request_retries = 0\n"
+        "    self._client._sender._auto_reconnect = False\n"
+    )
+    assert _other_client_uses(ast.parse(body.format(name=SEND_ONCE_FUNCTION))) == []
+    assert len(_other_client_uses(ast.parse(body.format(name="search_posts_page")))) == 3
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "self._client._sender.send(request)",
+        "self._client._sender._send_queue.append(request)",
+        "sender = self._client._sender",
+        "me = self; me._client._request_retries = 9",
+        "me = self; await me._client(request)",
+        "other._client.disconnect()",
+    ],
+)
+def test_the_send_once_function_reaches_nothing_else(line: str) -> None:
+    source = f"async def {SEND_ONCE_FUNCTION}(self):\n    {line}\n"
+    assert _other_client_uses(ast.parse(source)) != []
 
 
 def test_the_client_never_escapes_reader_py() -> None:

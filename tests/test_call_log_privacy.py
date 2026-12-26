@@ -86,6 +86,8 @@ async def run_every_action(server: object, fake: object) -> None:
             {"words": "zebracanary", "sender": "@boris_test", "before": "2019-03-04"},
         ),
         ("search_public_posts", {"hashtag": "plantedtag"}),
+        ("search_public_posts", {"words": "zebracanary"}),  # spec 065
+        ("search_public_posts", {"words": "zebracanary", "next_part": "zebracanary"}),
         ("unread_chats", {"since": "2019-03-04"}),
         ("unanswered_chats", {"since": "2019-03-04"}),
         ("unanswered_chats", {}),
@@ -143,7 +145,7 @@ async def test_log_holds_no_planted_text(tmp_path: Path, caplog: pytest.LogCaptu
     await run_every_action(server, fake)
 
     lines = read_log(folder)
-    assert len(lines) == 22  # changed on purpose by spec 034 (folder_digest) and 061 (three rows)
+    assert len(lines) == 24  # changed on purpose by specs 034, 061 and 065 (two word searches)
     assert all(LINE_PATTERN.match(text) for text in lines), lines
     haystacks = {
         "the log file": (folder / "calls.log").read_text(encoding="utf-8"),

@@ -797,8 +797,41 @@ def not_a_poll(message: int) -> str:
 
 GIVE_ONE_HASHTAG_NO_WORDS = (
     "Give one hashtag to search for, for example #AI. "
-    "Public posts cannot be searched by words, because that needs Telegram Premium."
+    "To search public posts by words, use the words input instead."
 )
+# Spec 065, search of public posts by words. None of these texts holds the words.
+POSTS_HASHTAG_OR_WORDS = (
+    "Give either one hashtag (the hashtag input) or words to search for (the words input), "
+    "not both."
+)
+POSTS_WORDS = (
+    "Give words of 1 to 100 characters on one line in the words input, "
+    "or one hashtag in the hashtag input instead."
+)
+POSTS_WORDS_NEED_PREMIUM = (
+    "Telegram allows the search of public posts by words only with Telegram Premium. "
+    "Nothing was searched. A search by hashtag works without it."
+)
+POSTS_QUOTA_UNCLEAR = (
+    "Telegram did not say clearly whether a free word search is left, so nothing was searched "
+    "and nothing was paid. A search by hashtag still works."
+)
+POSTS_WORDS_CANNOT_SEND_ONCE = (
+    "This version of the Telegram library cannot be kept from sending a search a second time, "
+    "so nothing was searched. A search by hashtag still works."
+)
+# The `error_name` of an `Offline` during a search by words: it has its own text in a tool.
+LOST_IN_SEARCH = "LostInSearch"
+SEARCH_NOT_SENT = "SearchNotSent"
+MCP_SEARCH_NOT_SENT = (
+    "The connection to Telegram was lost before the search. Nothing was searched, so no free "
+    "search was used."
+)
+MCP_LOST_IN_SEARCH = (
+    "The connection was lost during the search. It is not known whether a free search was used."
+)
+NO_PUBLIC_POSTS_FOR_WORDS = "No public posts with these words were found."
+NO_MORE_PUBLIC_POSTS_FOR_WORDS = "No more public posts with these words were found."
 
 
 def more_results_before(moment: str) -> str:
@@ -953,6 +986,68 @@ def no_public_posts_in_time(tag: str, mark: str) -> str:
 
 def no_more_public_posts(tag: str) -> str:
     return f"No more public posts with {tag} were found."
+
+
+def no_public_posts_for_words_in_time(mark: str) -> str:
+    return f'No public posts with these words found in time; ask for the next part with "{mark}".'
+
+
+def no_free_word_searches(next_one: str | None) -> str:
+    when = "" if next_one is None else f"; the next one is available at {next_one}"
+    return (
+        f"No free word searches are left today{when}. Nothing was searched and nothing was "
+        "paid. A search by hashtag still works."
+    )
+
+
+def free_word_searches_left(remains: int, total: int, before: bool = False) -> str:
+    """The numbers Telegram gave; `before`: from the question, so before the search."""
+    when = " before this search" if before else ""
+    return f"Free word searches left today{when}: {remains} of {total}."
+
+
+def repeat_would_count(remains: int, total: int) -> str:
+    """A next part that needs the first search again, when Telegram says it is not free."""
+    return (
+        "Showing this part needs the first search again, and Telegram would count it as "
+        "another free search, so nothing was searched. "
+        f"{free_word_searches_left(remains, total)} If you want to see more, start a new "
+        "search with a smaller limit."
+    )
+
+
+STOPPED_EXPIRED = (
+    "Stopped early: Telegram no longer accepts the position of the next page. More posts may exist."
+)
+STOPPED_MAY_COUNT = (
+    "Stopped early: Telegram may count the next page as another free search, so it was not "
+    "requested. More posts may exist."
+)
+NO_PUBLIC_POSTS_FOR_WORDS_SO_FAR = "No public posts with these words were found so far."
+
+
+def position_would_count(remains: int, total: int) -> str:
+    """A next part whose position names no channel, when Telegram says it is not free."""
+    return (
+        "Showing this part needs a request that Telegram may count as another free search, so "
+        f"nothing was searched. {free_word_searches_left(remains, total)} If you want to see "
+        "more, start a new search."
+    )
+
+
+def stopped_early(exc: "TgError") -> str:
+    """Why a search by words ended after its first page (spec 065)."""
+    if isinstance(exc, NotAnswering):
+        why = "Telegram did not answer for the next page."
+    elif isinstance(exc, Offline):
+        why = "the connection to Telegram failed at the next page."
+    elif isinstance(exc, PaidSearchRefused):
+        why = "Telegram asks for Telegram Stars for the next page, and Telegram Reader never pays."
+    elif isinstance(exc, LongWait):
+        why = f"Telegram asks to wait {exc.time_text} before the next page."
+    else:
+        why = "Telegram refused the next page."
+    return f"Stopped early: {why}"
 
 
 # --- Error types -----------------------------------------------------------
@@ -1458,6 +1553,10 @@ def mcp_message_for(error: TgError) -> str:
         return opened_problem(error.line, error.reason)
     if isinstance(error, RecordProblem):
         return record_problem(error.reason)
+    if isinstance(error, Offline) and error.error_name == LOST_IN_SEARCH:
+        return MCP_LOST_IN_SEARCH
+    if isinstance(error, Offline) and error.error_name == SEARCH_NOT_SENT:
+        return MCP_SEARCH_NOT_SENT
     if isinstance(error, LongWait):
         return mcp_wait_long(error.time_text)
     if isinstance(error, NoSafeStore):

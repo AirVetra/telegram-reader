@@ -17,10 +17,14 @@ from telethon.tl.custom import Message as CustomMessage
 from tg_reader import platforms
 from tg_reader.access import Access, FolderRule, Readable, parse
 from tg_reader.errors import (
+    LOST_IN_SEARCH,
+    POSTS_WORDS_CANNOT_SEND_ONCE,
+    POSTS_WORDS_NEED_PREMIUM,
     ApiKeysRejected,
     CodeExpired,
     CodeWrong,
     FloodWait,
+    InvalidInput,
     NextPartExpired,
     NotAnswering,
     Offline,
@@ -32,6 +36,7 @@ from tg_reader.errors import (
     SessionEnded,
     SignInLimited,
     TgError,
+    mcp_message_for,
 )
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import (
@@ -50,6 +55,7 @@ from tg_reader.telegram.models import (
     Person,
     PostsCursor,
     PostsPage,
+    PostsQuota,
     QrToken,
     SearchCursor,
     UnreadState,
@@ -1405,6 +1411,8 @@ def _global_client(response: object) -> MagicMock:
     client = MagicMock()
     client._mb_entity_cache.get.return_value = None  # no cached peer: no input peer is known
     client.side_effect = AsyncMock(return_value=response)
+    client._sender._reconnecting = False
+    client._sender._user_connected = True
     return client
 
 
@@ -1887,6 +1895,293 @@ async def test_posts_page_search_flood_guard(
     else:
         page, _ = await _posts(response)
         assert [h.message.id for h in page.hits] == [30]
+
+
+# --- spec 065: public posts by words ---------------------------------------
+
+
+def _flood(**kw: object) -> types.SearchPostsFlood:
+    fields: dict[str, object] = {"total_daily": 10, "remains": 9, "stars_amount": 10, **kw}
+    return types.SearchPostsFlood(**fields)  # type: ignore[arg-type]
+
+
+async def _quota(response: object) -> object:
+    client = _global_client(response)
+    quota = await TelethonReader(client).posts_quota("tram line")
+    assert client.side_effect.await_count == 1
+    request = client.side_effect.await_args.args[0]
+    assert isinstance(request, functions.channels.CheckSearchPostsFloodRequest)
+    assert request.query == "tram line"
+    return quota
+
+
+async def test_the_question_gives_the_numbers_and_the_time() -> None:
+    assert await _quota(_flood()) == PostsQuota(10, 9, False, None)
+    moment = int(T0.timestamp())
+    assert await _quota(_flood(remains=0, query_is_free=True, wait_till=moment)) == PostsQuota(
+        10, 0, True, T0
+    )
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        _flood(remains=None),
+        _flood(remains=-1),
+        _flood(remains="3"),
+        _flood(remains=True),
+        _flood(total_daily=None),
+        _flood(total_daily=-1),
+        _flood(query_is_free="yes"),
+        _flood(query_is_free=1),
+        _flood(wait_till=-5),
+        _flood(wait_till="soon"),
+        None,
+        True,
+        MagicMock(),
+    ],
+)
+async def test_an_unclear_answer_to_the_question_is_none(response: object) -> None:
+    assert await _quota(response) is None
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        errors.PremiumAccountRequiredError(request=None),
+        errors.RPCError(request=None, message="PREMIUM_ACCOUNT_REQUIRED", code=403),
+    ],
+)
+async def test_words_without_premium_is_its_own_text(raised: Exception) -> None:
+    for name in ("posts_quota", "search_posts_words_page"):
+        client = _global_client(None)
+        client.side_effect = AsyncMock(side_effect=raised)
+        method = getattr(TelethonReader(client), name)
+        args = ("tram",)
+        kwargs = {} if name == "posts_quota" else {"cursor": None, "limit": 100}
+        with pytest.raises(InvalidInput) as info:
+            await method(*args, **kwargs)
+        assert info.value.text == POSTS_WORDS_NEED_PREMIUM
+        assert "tram" not in info.value.text
+
+
+async def _words_page(
+    response: object, cursor: PostsCursor | None = None
+) -> tuple[PostsPage, functions.channels.SearchPostsRequest]:
+    client = _global_client(response)
+    reader = TelethonReader(client)
+    page = await reader.search_posts_words_page("tram line", cursor=cursor, limit=100)
+    assert client.side_effect.await_count == 1
+    return page, client.side_effect.await_args.args[0]
+
+
+async def test_a_word_page_sends_the_words_and_never_a_hashtag_or_payment() -> None:
+    cursor = PostsCursor(rate=9, peer=types.InputPeerChannel(5, 1), offset_id=77)
+    _, request = await _words_page(_posts_slice([]), cursor)
+    assert request.query == "tram line"
+    assert request.hashtag is None
+    assert request.allow_paid_stars is None
+    assert (request.offset_rate, request.offset_id, request.limit) == (9, 77, 100)
+
+
+async def test_a_word_page_carries_the_numbers_of_its_answer() -> None:
+    response = _posts_slice([_raw(30)])
+    response.search_flood = _flood(remains=4)
+    page, _ = await _words_page(response)
+    assert page.quota == PostsQuota(10, 4, False, None)
+    page, _ = await _words_page(_posts_slice([_raw(30)]))
+    assert page.quota is None
+
+
+async def test_an_empty_word_page_with_the_last_free_search_used_is_not_a_refusal() -> None:
+    # The same answer refuses a hashtag search (above). For words it is what the last free
+    # search, or a free next page, looks like when nothing matches.
+    response = _posts_slice([])
+    response.search_flood = _flood(remains=0)
+    page, _ = await _words_page(response)
+    assert page.hits == () and page.quota == PostsQuota(10, 0, False, None)
+
+
+async def test_a_page_of_empty_messages_keeps_the_way_on_for_words_only() -> None:
+    response = _posts_slice([_empty(9), _empty(5)])
+    page, _ = await _words_page(response)
+    assert page.hits == ()
+    assert page.next_cursor == PostsCursor(42, types.InputPeerEmpty(), 5)
+    # A hashtag search is as before: no cursor, so it ends here.
+    assert (await _posts(response))[0].next_cursor is None
+    # Without a rate there is nothing to page on.
+    assert (await _words_page(_posts_slice([_empty(5)], next_rate=None)))[0].next_cursor is None
+
+
+async def test_a_word_page_payment_refusal_is_paid_search_refused() -> None:
+    client = _global_client(None)
+    client.side_effect = AsyncMock(
+        side_effect=errors.RPCError(request=None, message="PAYMENT_REQUIRED", code=402)
+    )
+    with pytest.raises(PaidSearchRefused):
+        await TelethonReader(client).search_posts_words_page("tram", cursor=None, limit=100)
+
+
+# --- spec 065: a search by words is handed to Telegram once -----------------
+# On the real Telethon client and sender, with no network: the client is never connected.
+
+_REQUEST_RETRIES = 5  # Telethon's default, which the reader does not change
+
+
+def _real_reader() -> tuple[TelethonReader, Any]:
+    reader = connect_client(Credentials(api_id=1, api_hash="h" * 32, session=""))
+    assert isinstance(reader, TelethonReader)
+    return reader, reader._client
+
+
+def _settings(client: Any) -> tuple[int, bool]:
+    return client._request_retries, client._sender._auto_reconnect
+
+
+def _connected_sender(client: Any) -> Any:
+    """The real sender as it is while connected: `send` queues, and a reconnect succeeds."""
+    sender = client._sender
+
+    async def connected() -> None:
+        return None
+
+    class Connection:
+        async def disconnect(self) -> None:
+            return None
+
+    sender._connect = connected
+    sender._connection = Connection()
+    sender._user_connected = True
+    return sender
+
+
+def _name(request: Any) -> str:
+    """The request's class; the reader's client wraps each one to get no updates."""
+    if isinstance(request, functions.InvokeWithoutUpdatesRequest):
+        request = request.query
+    return type(request).__name__
+
+
+def _queued_searches(sender: Any) -> list[str]:
+    names = [_name(state.request) for state in sender._send_queue._deque]
+    return [name for name in names if name == "SearchPostsRequest"]
+
+
+async def _on_the_wire(sender: Any) -> None:
+    """What the send loop does: the queued request is now sent and waits for its answer."""
+    for _ in range(100):
+        if sender._send_queue._deque:
+            break
+        await asyncio.sleep(0)
+    sender._pending_state[1] = sender._send_queue._deque.popleft()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ConnectionError("lost"), asyncio.IncompleteReadError(b"", 4), OSError("lost"), None],
+    ids=["connection", "closed by the server", "os", "no answer to a ping"],
+)
+async def test_a_drop_sends_a_word_search_exactly_once(error: Exception | None) -> None:
+    reader, client = _real_reader()
+    sender = _connected_sender(client)
+    call = asyncio.ensure_future(reader.search_posts_words_page("tram", cursor=None, limit=100))
+    await _on_the_wire(sender)
+    sender._start_reconnect(error)
+    with pytest.raises(Offline) as info:
+        await asyncio.wait_for(call, 5)
+    assert info.value.error_name == LOST_IN_SEARCH
+    assert mcp_message_for(info.value) == (
+        "The connection was lost during the search. It is not known whether a free search was used."
+    )
+    assert _queued_searches(sender) == []  # not queued again
+    assert _settings(client) == (_REQUEST_RETRIES, True)
+
+
+async def test_a_drop_would_send_it_again_with_the_settings_of_every_other_request() -> None:
+    """The control of the test above: the library does send a pending request again."""
+    reader, client = _real_reader()
+    sender = _connected_sender(client)
+    call = asyncio.ensure_future(reader.search_posts_page("tram", cursor=None, limit=100))
+    await _on_the_wire(sender)
+    sender._start_reconnect(ConnectionError("lost"))
+    await sender._reconnect_task
+    assert _queued_searches(sender) == ["SearchPostsRequest"]
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+
+async def test_a_cancel_of_the_call_stays_a_cancel_and_restores_the_settings() -> None:
+    reader, client = _real_reader()
+    sender = _connected_sender(client)
+    call = asyncio.ensure_future(reader.search_posts_words_page("tram", cursor=None, limit=100))
+    await _on_the_wire(sender)
+    assert _settings(client) == (0, False)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert _settings(client) == (_REQUEST_RETRIES, True)
+
+
+def _failing_sender(client: Any, seen: list[tuple[str, tuple[int, bool]]]) -> None:
+    """Every request is answered with a server error."""
+
+    def send(request: Any, ordered: bool = False) -> asyncio.Future[object]:
+        seen.append((_name(request), _settings(client)))
+        future: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+        future.set_exception(errors.RpcCallFailError(request))
+        return future
+
+    client._sender.send = send
+
+
+async def test_a_server_error_sends_a_word_search_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda _s: real_sleep(0))  # Telethon waits 2 s
+    reader, client = _real_reader()
+    seen: list[tuple[str, tuple[int, bool]]] = []
+    _failing_sender(client, seen)
+    client._sender._user_connected = True
+    with pytest.raises(NotAnswering):
+        await reader.search_posts_words_page("tram", cursor=None, limit=100)
+    assert seen == [("SearchPostsRequest", (0, False))]
+    assert _settings(client) == (_REQUEST_RETRIES, True)
+
+    # The question about free searches and a hashtag search keep the settings of today.
+    for name, call in (
+        ("CheckSearchPostsFloodRequest", lambda: reader.posts_quota("tram")),
+        ("SearchPostsRequest", lambda: reader.search_posts_page("ai", cursor=None, limit=100)),
+    ):
+        seen.clear()
+        with pytest.raises(NotAnswering):
+            await call()
+        assert seen == [(name, (_REQUEST_RETRIES, True))] * (_REQUEST_RETRIES + 1)
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        SimpleNamespace(_sender=SimpleNamespace(_auto_reconnect=True)),
+        SimpleNamespace(_request_retries=5),
+        SimpleNamespace(_request_retries=5, _sender=SimpleNamespace()),
+        SimpleNamespace(
+            _request_retries=5,
+            _sender=SimpleNamespace(_auto_reconnect=True, _user_connected=True),
+        ),
+        SimpleNamespace(
+            _request_retries=5,
+            _sender=SimpleNamespace(_auto_reconnect=True, _reconnecting=False),
+        ),
+    ],
+    ids=["no retries", "no sender", "no auto reconnect", "no reconnecting", "no connected"],
+)
+async def test_a_library_without_a_setting_gets_no_word_search(client: Any) -> None:
+    # `client` cannot be called, so a request would fail this test with a TypeError.
+    with pytest.raises(InvalidInput) as info:
+        await TelethonReader(client).search_posts_words_page("tram", cursor=None, limit=100)
+    assert info.value.text == POSTS_WORDS_CANNOT_SEND_ONCE
 
 
 async def test_fake_search_posts_page_serves_pages_by_cursor_and_logs_calls() -> None:
