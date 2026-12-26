@@ -29,12 +29,15 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+import anyio
+
 from tg_reader import (
     access,
     analytics,
     attachment_child,
     attachment_extract,
     attachments,
+    connection_lock,
     errors,
     known_chats,
     marks,
@@ -683,7 +686,24 @@ async def call_context(
     other step still runs. An ended sign-in drops the entry. `read_folders` (the folder tools
     only): the folders are read on every call; a failure raises `FoldersUnreadable`.
     Raises our error types, including `ExclusionListProblem` for an unknown folder name.
+
+    The connection lock is held from before `connect` to after `disconnect` (spec 063); the
+    checks that need no Telegram answer before it.
     """
+    checked = _checks_before_connecting(exclusion_path)
+    async with connection_lock.held() as waited:
+        if waited:  # a sign-in or a list may have changed meanwhile
+            checked = _checks_before_connecting(exclusion_path)
+        async with _connected(
+            checked, client_factory, waiter, cache, read_folders=read_folders
+        ) as ctx:
+            yield ctx
+
+
+type _Checked = tuple[Credentials, ExclusionList, Path | None, OpenedList]
+
+
+def _checks_before_connecting(exclusion_path: Path | None) -> _Checked:
     creds = load_signed_in()
     exclusions = load_exclusions(exclusion_path)
     require_list_ok(exclusions)
@@ -691,6 +711,20 @@ async def call_context(
     opened = access.load_opened(access.opened_path(list_path))  # read on every call
     if opened.problem is not None and opened.problem.missing:
         raise opened.problem.error()  # no opened list file: refuse before any connection
+    return creds, exclusions, list_path, opened
+
+
+@contextlib.asynccontextmanager
+async def _connected(
+    checked: _Checked,
+    client_factory: ClientFactory,
+    waiter: FloodWaiter,
+    cache: ChatListCache | None,
+    *,
+    read_folders: bool,
+) -> AsyncIterator[Context]:
+    """The part of `call_context` that has a client."""
+    creds, exclusions, list_path, opened = checked
     session = creds.session or ""
     cached = cache.get(session) if cache is not None else None
     client = client_factory(creds)
@@ -749,8 +783,9 @@ async def call_context(
         exc.keys = creds.without_session()  # `reject_stored_keys` deletes only these
         raise
     finally:
-        with contextlib.suppress(TgError):  # must not hide the real outcome
-            await client.disconnect()
+        # Shielded: a cancelled call must not give up the connection lock while connected.
+        with anyio.CancelScope(shield=True), contextlib.suppress(TgError):
+            await client.disconnect()  # a failure must not hide the real outcome
 
 
 @dataclass(frozen=True)

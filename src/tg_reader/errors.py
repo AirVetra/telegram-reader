@@ -54,6 +54,11 @@ API_KEYS_REJECTED = (
     "and run the sign-in command again."
 )
 OFFLINE = "Could not reach Telegram. Check your internet connection and try again."
+# Spec 063: the same text in a command and in a tool.
+ANOTHER_CALL_RUNNING = (
+    "Another Telegram Reader call is running on this computer. Nothing was read. "
+    "Try again in a moment."
+)
 OFFLINE_SIGN_OUT = (
     "Could not reach Telegram. Nothing was removed. Try again when online, "
     "or end the session in Telegram under Settings → Devices."
@@ -1063,6 +1068,10 @@ class InvalidInput(TgError):
         self.text = text
 
 
+class AnotherCallRunning(TgError):
+    """Another Telegram Reader process holds the connection lock (spec 063)."""
+
+
 class NotInTerminal(TgError):
     """stdin or stdout is not a terminal."""
 
@@ -1322,6 +1331,7 @@ class NotVoted(TgError):
 
 
 _FIXED: dict[type[TgError], str] = {
+    AnotherCallRunning: ANOTHER_CALL_RUNNING,
     ChatExcluded: CHAT_EXCLUDED,
     ChatNotOpen: CHAT_NOT_OPEN,
     SenderNotOpen: PERSON_NOT_OPEN,
@@ -1386,6 +1396,7 @@ def message_for(error: TgError) -> str:
 
 
 _MCP_FIXED: dict[type[TgError], str] = {
+    AnotherCallRunning: ANOTHER_CALL_RUNNING,
     NotSignedIn: MCP_NOT_SIGNED_IN,
     SignInInvalid: MCP_SIGN_IN_INVALID,
     SignInNotRecognised: MCP_SIGN_IN_NOT_RECOGNISED,

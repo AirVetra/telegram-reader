@@ -7,9 +7,19 @@ is ever printed. No terminal check: Claude Code may run this command.
 import asyncio
 import contextlib
 from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
-from tg_reader import access, call_log, errors, known_chats, secrets_store, service
+from tg_reader import (
+    access,
+    call_log,
+    connection_lock,
+    errors,
+    known_chats,
+    secrets_store,
+    service,
+)
 from tg_reader.access import ExclusionList
 from tg_reader.commands.stored_keys import remove_rejected_stored_keys
 from tg_reader.errors import (
@@ -80,25 +90,44 @@ async def _excluded_line(
     return line, None if gate is None or gate.problem is None else gate.problem.message
 
 
+@dataclass(frozen=True)
+class _Inputs:
+    """What the check reads before it connects."""
+
+    creds: Credentials
+    exclusions: ExclusionList
+    record: Path | None
+
+
 async def _check(
-    creds: Credentials,
+    inputs: _Inputs,
+    reread: Callable[[], _Inputs | int],
     factory: ClientFactory,
     waiter: FloodWaiter,
-    exclusions: ExclusionList,
-    record: Path | None = None,
-) -> tuple[int, bool, str, str | None]:
+) -> tuple[int, bool, str, str | None] | int:
     """The session count, whether the account has Premium, the excluded line and the
-    review-day line; `SignInInvalid` if the sign-in has ended."""
-    client = factory(creds)
-    try:
-        with service.clearing_ended_session(creds.session):
-            me = await service.sign_in_check(client, waiter)
-            count = await waiter.call(lambda: client.count_sessions(creds.api_id))
-            line, review = await _excluded_line(client, me, exclusions, waiter, record)
-        return count, me.premium, line, review
-    finally:
-        with contextlib.suppress(TgError):  # must not hide the real outcome
-            await client.disconnect()
+    review-day line; `SignInInvalid` if the sign-in has ended. After a wait for the lock the
+    inputs are read again; an exit code if they now refuse (the text is printed)."""
+    async with connection_lock.held() as waited:  # spec 063: connect to disconnect
+        if waited:
+            again = reread()
+            if isinstance(again, int):
+                return again
+            inputs = again
+        creds, exclusions, record = inputs.creds, inputs.exclusions, inputs.record
+        client = factory(creds)
+        try:
+            with service.clearing_ended_session(creds.session):
+                me = await service.sign_in_check(client, waiter)
+                count = await waiter.call(lambda: client.count_sessions(creds.api_id))
+                line, review = await _excluded_line(client, me, exclusions, waiter, record)
+            return count, me.premium, line, review
+        except ApiKeysRejected as exc:
+            exc.keys = creds.without_session()  # the keys that were used
+            raise
+        finally:
+            with contextlib.suppress(TgError):  # must not hide the real outcome
+                await client.disconnect()
 
 
 def _mode_lines(exclusion_path: Path | None) -> list[str]:
@@ -140,17 +169,8 @@ def _call_log_line(folder: Path | None) -> str:
     return errors.STATUS_CALL_LOG_NOT_WRITABLE
 
 
-def run(
-    client_factory: ClientFactory = connect_client,
-    sleep: Sleep = asyncio.sleep,
-    *,
-    exclusion_path: Path | None = None,
-    call_log_folder: Path | None = None,
-) -> int:
-    """Exit 0 whenever a status was printed, also with a broken list or unreadable folders
-    (status is a check and gives its answer); 1 when it cannot answer, also when the
-    exclusion list or the opened list file is missing (signed in only: without a sign-in
-    nothing reaches Telegram)."""
+def _inputs(exclusion_path: Path | None, call_log_folder: Path | None) -> _Inputs | int:
+    """Read the sign-in and the lists; an exit code when the answer needs no network."""
     try:
         creds = secrets_store.load()
     except secrets_store.STORE_ERRORS as exc:
@@ -165,19 +185,29 @@ def run(
     if missing is not None:  # a list file is missing: refuse before any network call
         print(missing)
         return EXIT_FAILED
+    return _Inputs(creds, exclusions, _review_record_path(exclusion_path))
+
+
+def run(
+    client_factory: ClientFactory = connect_client,
+    sleep: Sleep = asyncio.sleep,
+    *,
+    exclusion_path: Path | None = None,
+    call_log_folder: Path | None = None,
+) -> int:
+    """Exit 0 whenever a status was printed, also with a broken list or unreadable folders
+    (status is a check and gives its answer); 1 when it cannot answer, also when the
+    exclusion list or the opened list file is missing (signed in only: without a sign-in
+    nothing reaches Telegram)."""
+    read = partial(_inputs, exclusion_path, call_log_folder)
+    inputs = read()
+    if isinstance(inputs, int):
+        return inputs
     try:
         # Ctrl-C: KeyboardInterrupt propagates and cli.main exits 130 without text.
-        count, premium, excluded_line, review_line = asyncio.run(
-            _check(
-                creds,
-                client_factory,
-                FloodWaiter(sleep),
-                exclusions,
-                _review_record_path(exclusion_path),
-            )
-        )
-    except ApiKeysRejected:
-        remove_rejected_stored_keys(creds)
+        answer = asyncio.run(_check(inputs, read, client_factory, FloodWaiter(sleep)))
+    except ApiKeysRejected as exc:
+        remove_rejected_stored_keys(exc.keys or inputs.creds)
         return EXIT_FAILED
     except SignInInvalid:  # `_check` already cleared the session
         try:
@@ -207,6 +237,9 @@ def run(
     except TgError as exc:  # offline, a long wait or another Telegram error
         print(message_for(exc))
         return EXIT_FAILED
+    if isinstance(answer, int):
+        return answer
+    count, premium, excluded_line, review_line = answer
     _print_status(signed_in=True, keys=True)
     print(errors.status_sessions(count))
     print(errors.STATUS_PREMIUM_YES if premium else errors.STATUS_PREMIUM_NO)

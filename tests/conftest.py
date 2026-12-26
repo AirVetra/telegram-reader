@@ -2,7 +2,9 @@ import gc
 import itertools
 import logging
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -17,7 +19,7 @@ import keyring.errors
 import pytest
 import tool_schema_cache
 
-from tg_reader import access, call_log, platforms, secrets_store
+from tg_reader import access, call_log, connection_lock, platforms, secrets_store
 
 # Spec 036: file modes, `resource` and the like exist on Unix only.
 unix_only = pytest.mark.skipif(sys.platform == "win32", reason="Unix only")
@@ -69,10 +71,17 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ[secrets_store.TEST_MODE_ENV] = "1"
     secrets_store.forbid_real_keychain()
     keyring.set_keyring(SESSION_BACKEND)
+    # The connection lock of the whole run, for what runs outside a test (spec 063). The
+    # fixture `no_real_connection_lock` gives each test its own folder.
+    os.environ[connection_lock.TEST_FOLDER_ENV] = tempfile.mkdtemp(prefix="tg-reader-test-lock-")
     # No test downloads anything (spec 046). Set for the whole run and never undone, so that a
     # download thread that outlives its test cannot reach the network either.
     urllib.request.OpenerDirector.open = _no_network  # type: ignore[method-assign]
     tool_schema_cache.install()
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    shutil.rmtree(os.environ.get(connection_lock.TEST_FOLDER_ENV, ""), ignore_errors=True)
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
@@ -182,3 +191,20 @@ def no_real_call_log(
     monkeypatch.setattr(call_log, "default_folder", lambda: folder)
     # The guard fails loudly if the patch ever stops reaching the module attribute.
     assert call_log.default_folder().parent.parent == tmp_path_factory.getbasetemp()
+
+
+@pytest.fixture(autouse=True)
+def no_real_connection_lock(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """No test and no child process of a test touches the real connection lock (spec 063).
+    The gap between two calls of one process would add 0.1 s to thousands of tests, so only the
+    tests of the lock itself have it."""
+    if request.module.__name__ != "test_connection_lock":
+        monkeypatch.setattr(connection_lock, "GAP_SECONDS", 0.0)
+    folder = _own_folder(tmp_path_factory, "connection-lock")
+    monkeypatch.setenv(connection_lock.TEST_FOLDER_ENV, str(folder))
+    # The guard fails loudly if the variable ever stops reaching the path.
+    assert connection_lock.default_path().parent == folder

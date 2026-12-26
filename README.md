@@ -267,6 +267,21 @@ and the same sign-in. Do this once.
 The app uses the same sign-in as Claude Code. Never run `tg-reader login` again
 for the app: there is no second login.
 
+### Several apps and sessions at once
+
+Each app and each Claude Code session starts its own reader, and all of them use the one
+sign-in. From version 1.13.1 they take turns on this computer: only one is connected to
+Telegram at a time, because Telegram can end a sign-in that is used from two connections
+at once.
+
+When its turn to connect comes, a call waits up to 45 seconds for the other readers and
+then answers: "Another Telegram Reader call is running on this computer. Nothing was read.
+Try again in a moment." Calls that queue inside one reader each count their own 45 seconds,
+so the last one can answer much later.
+
+Versions 1.13.0 and earlier do not take turns. After you update, quit and open again every
+app and session that uses the reader.
+
 ### Cowork
 
 A Cowork task that runs on your computer can use the reader: it starts the same

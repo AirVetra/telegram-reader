@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 
-from tg_reader import errors, platforms, secrets_store
+from tg_reader import connection_lock, errors, platforms, secrets_store
 from tg_reader.commands.stored_keys import remove_rejected_stored_keys
 from tg_reader.errors import (
     ApiKeysRejected,
@@ -120,15 +120,16 @@ async def _check_stored(creds: Credentials, factory: ClientFactory, waiter: Floo
     Offline raises `Offline` from connect/get_me; the item is kept and `run` stops.
     Rejected stored keys raise `ApiKeysRejected`; `_flow` handles that.
     """
-    client = factory(creds)
-    try:
-        await waiter.call(client.connect)
-        me = await waiter.call(client.get_me)
-    except SessionEnded:
-        return False
-    finally:
-        with contextlib.suppress(TgError):  # must not hide the real outcome
-            await client.disconnect()
+    async with connection_lock.held():  # the stored sign-in (spec 063)
+        client = factory(creds)
+        try:
+            await waiter.call(client.connect)
+            me = await waiter.call(client.get_me)
+        except SessionEnded:
+            return False
+        finally:
+            with contextlib.suppress(TgError):  # must not hide the real outcome
+                await client.disconnect()
     if me is not None:
         print(errors.already_signed_in(me.full_name))
         return True
@@ -267,6 +268,7 @@ async def _sign_in_with(
     waiter = state.waiter
     client = factory(Credentials(api_id=api_id, api_hash=api_hash, session=""))
     may_have_session = False  # a session may exist on Telegram's side but is not stored
+    stored_lock = contextlib.AsyncExitStack()
     try:
         await client.connect()
         may_have_session = True
@@ -275,6 +277,9 @@ async def _sign_in_with(
         me = await _ask_code(term, client, waiter, phone, code_hash)
         if me is None:  # a two-step password is needed
             me = await _ask_password(term, client, waiter)
+        # From the save on, this connection uses the stored sign-in, so it takes the lock
+        # (spec 063). Not required: a busy lock must not undo a sign-in that worked.
+        await stored_lock.enter_async_context(connection_lock.held(required=False))
         secrets_store.save(
             Credentials(api_id=api_id, api_hash=api_hash, session=client.export_session())
         )
@@ -290,6 +295,7 @@ async def _sign_in_with(
         # Ignored on purpose: a failed disconnect must not hide the real result or message.
         with contextlib.suppress(Exception):
             await client.disconnect()
+        await stored_lock.aclose()
 
 
 async def _qr_sign_in(term: Terminal, state: _State, api_id: int, api_hash: str) -> None:
@@ -297,12 +303,16 @@ async def _qr_sign_in(term: Terminal, state: _State, api_id: int, api_hash: str)
     waiter = state.waiter
     client = state.qr_factory(Credentials(api_id=api_id, api_hash=api_hash, session=""))
     may_have_session = False
+    stored_lock = contextlib.AsyncExitStack()
     try:
         await client.connect()
         may_have_session = True
         me = await _scan_qr(client, state)
         if me is None:  # a two-step password is needed
             me = await _ask_password(term, client, waiter)
+        # From the save on, this connection uses the stored sign-in, so it takes the lock
+        # (spec 063). Not required: a busy lock must not undo a sign-in that worked.
+        await stored_lock.enter_async_context(connection_lock.held(required=False))
         secrets_store.save(
             Credentials(api_id=api_id, api_hash=api_hash, session=client.export_session())
         )
@@ -316,6 +326,7 @@ async def _qr_sign_in(term: Terminal, state: _State, api_id: int, api_hash: str)
     finally:
         with contextlib.suppress(Exception):
             await client.disconnect()
+        await stored_lock.aclose()
 
 
 async def _scan_qr(client: TelegramPort, state: _State) -> Me | None:
