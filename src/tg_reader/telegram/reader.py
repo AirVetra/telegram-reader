@@ -18,10 +18,6 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, Protocol
 
-from telethon import TelegramClient, errors, utils
-from telethon.sessions import StringSession
-from telethon.tl import functions, types
-
 from tg_reader.access import FolderRule, Readable
 from tg_reader.errors import (
     LOST_IN_SEARCH,
@@ -134,6 +130,12 @@ from tg_reader.telegram.models import (
     topic_of,
 )
 from tg_reader.telegram.rich import render_rich
+from tg_reader.telegram.without_pillow import without_pillow
+
+with without_pillow():  # spec 066: the server process does not load `pillow`
+    from telethon import TelegramClient, errors, utils
+    from telethon.sessions import StringSession
+    from telethon.tl import functions, types
 
 _log = logging.getLogger(__name__)
 

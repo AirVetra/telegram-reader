@@ -14,15 +14,6 @@ from io import BytesIO
 from typing import IO
 from xml.etree import ElementTree
 
-from pypdf import PdfReader
-from pypdf.errors import (
-    DependencyError,
-    FileNotDecryptedError,
-    LimitReachedError,
-    PyPdfError,
-    WrongPasswordError,
-)
-
 from tg_reader.attachments import MAX_EXPANDED_BYTES, WINDOW, Kind, normalize_text
 from tg_reader.text_match import Passage
 
@@ -63,6 +54,26 @@ class Extracted:
     pages: int | None = None
     total: int | None = None
     marks: tuple[tuple[int, int], ...] = field(default=(), compare=False)
+    # PDF only (spec 066): the pages with no text, as ranges (first, last), and how many
+    # more such pages there are after the last range given.
+    empty: tuple[tuple[int, int], ...] = ()
+    empty_more: int = 0
+
+
+MAX_EMPTY_RANGES = 20
+
+
+def _ranges(numbers: list[int]) -> tuple[tuple[tuple[int, int], ...], int]:
+    """`numbers` (rising) as at most `MAX_EMPTY_RANGES` ranges, and the count of the rest."""
+    ranges: list[tuple[int, int]] = []
+    for at, number in enumerate(numbers):
+        if ranges and ranges[-1][1] == number - 1:
+            ranges[-1] = (ranges[-1][0], number)
+        elif len(ranges) < MAX_EMPTY_RANGES:
+            ranges.append((number, number))
+        else:
+            return tuple(ranges), len(numbers) - at
+    return tuple(ranges), 0
 
 
 @dataclass(frozen=True)
@@ -98,11 +109,23 @@ def _trim_breaks(text: str) -> str:
 def read_pdf(data: bytes) -> Extracted:
     """Text of each page after `[page N]`, pages joined by one line break. Locked, damaged and
     too big files raise their exception; a file with no text on any page raises `NoText`."""
+    # Imported here, in the reader process: `pypdf` loads `pillow` when it is installed, and
+    # the server process must load neither (spec 066).
+    from pypdf import PdfReader
+    from pypdf.errors import (
+        DependencyError,
+        FileNotDecryptedError,
+        LimitReachedError,
+        PyPdfError,
+        WrongPasswordError,
+    )
+
     parts: list[str] = []
     marks: list[tuple[int, int]] = []
     place = 0
     has_text = False
     size = 0
+    empty: list[int] = []
     try:
         reader = PdfReader(BytesIO(data))
         if reader.is_encrypted and not reader.decrypt(""):
@@ -110,7 +133,10 @@ def read_pdf(data: bytes) -> Extracted:
         pages = len(reader.pages)
         for number, page in enumerate(reader.pages, start=1):
             page_text = _trim_breaks(page.extract_text())
-            has_text = has_text or bool(page_text.strip(" \t\r\n\f\v"))
+            if page_text.strip(" \t\r\n\f\v"):
+                has_text = True
+            else:
+                empty.append(number)
             mark = f"[page {number}]"
             part = mark + (f"\n{page_text}" if page_text else "")
             size += len(part) + 1
@@ -129,7 +155,9 @@ def read_pdf(data: bytes) -> Extracted:
         raise Damaged from exc
     if not has_text:
         raise NoText
-    return Extracted("\n".join(parts).strip("\n"), pages, marks=tuple(marks))
+    ranges, more = _ranges(empty)
+    text = "\n".join(parts).strip("\n")
+    return Extracted(text, pages, marks=tuple(marks), empty=ranges, empty_more=more)
 
 
 _OLE_SIGNATURE = bytes.fromhex("D0CF11E0A1B11AE1")

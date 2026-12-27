@@ -276,7 +276,7 @@ async def test_2_2_fourth_scan_has_no_text(server: MCPServer) -> None:
     assert text.split("\n")[2:] == [
         "#73  2026-12-18 09:25  Anna Test",
         "  [file: scan.pdf]",
-        f"  {errors.NO_TEXT}",
+        f"  {errors.NO_TEXT_PDF}",  # changed on purpose by spec 066
         link(73),
     ]
 
