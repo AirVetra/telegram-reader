@@ -327,7 +327,8 @@ computer:
 When an app connects, the reader also sends it a short text that says which tool answers
 which question, and its version.
 
-The command line also provides `status`, `dialogs`, `calls`, `voice`, and `logout`.
+The command line also provides `status`, `dialogs`, `calls`, `voice`, `logout`, and
+`uninstall` (see "Remove the reader").
 
 ### Places and shared contacts
 
@@ -948,6 +949,90 @@ For a PDF with text on some pages only, the answer names the pages with no text;
 If one of the requested messages is in an excluded topic of a group, the whole request
 is refused and no file is downloaded. Versions 1.6.0 and earlier did not check the topic
 here: update to 1.6.1 if you exclude single topics.
+
+## Remove the reader
+
+Do this before you remove the program. Removing the program alone leaves the sign-in, the
+speech model (about 672 MB), the call log and your chat lists on the computer.
+
+Close the apps that use the reader (Claude desktop app, Claude Code). Then run this in your
+own terminal. The command is new in version 1.16.0; `@latest` makes sure that you have it:
+
+```text
+uvx telegram-reader@latest uninstall
+```
+
+From a copy of the source code: `uv run tg-reader uninstall`.
+
+The command shows what it found, with places and sizes, and asks before it deletes. It asks
+about your chat lists separately: they stay unless you type yes. It ends the sign-in on
+Telegram first, like `logout --all`, and deletes the files after that. If the sign-out fails,
+for example without internet, no file is deleted and you can run it again.
+`uninstall --dry-run` only shows the list.
+
+- It needs a terminal window that you type into. Started by an AI app or another program, it
+  changes nothing.
+- It deletes only files that the reader made, by their names. It does not follow links, and
+  it removes a folder only when the folder is empty.
+- It stops while another reader or a model download runs. A server of version 1.15.0 or
+  older that sits idle is not seen, so close the apps first.
+- If you set `TG_READER_LISTS_FOLDER` only in the settings of an app, set it in the terminal
+  too. Without it the command does not find your lists.
+- On Linux, if only an app sets `XDG_DATA_HOME`, set it in the terminal too.
+- On Windows, a reader started by the Claude app from the Microsoft Store writes its log to a
+  private folder of that app. The command looks there too. See the
+  [Windows guide](https://github.com/AirVetra/telegram-reader/blob/main/docs/windows.md).
+
+What is left to do by hand:
+
+1. Claude Code: `claude mcp remove --scope user telegram-reader`.
+2. Claude desktop app: Settings, Developer, Edit Config. Delete the `telegram-reader` entry
+   and restart the app.
+3. The program: `uv tool uninstall telegram-reader` or `pip uninstall telegram-reader`. With
+   `uvx` there is nothing to uninstall.
+4. The package cache of uv: `uv cache clean telegram-reader`.
+
+If the program is already gone, end the session in Telegram under Settings, Devices. Then
+delete these by hand:
+
+| | macOS | Windows | Linux |
+|---|---|---|---|
+| Sign-in and app keys | Keychain Access: `Telegram Reader` | Credential Manager: `Telegram Reader`, and `default@Telegram Reader` if present | your keyring app: `Telegram Reader` |
+| Speech model | `~/Library/Application Support/tg-reader` | `%LOCALAPPDATA%\tg-reader` | `~/.local/share/tg-reader` (`$XDG_DATA_HOME/tg-reader` if you set it) |
+| Call log | `~/Library/Logs/tg-reader` | `%LOCALAPPDATA%\tg-reader\Logs` | `~/.local/state/tg-reader` |
+| Lock files | in the two folders above | `%USERPROFILE%\.tg-reader` | `~/.local/share/tg-reader` |
+
+On Windows with the Claude app from the Microsoft Store, also delete `Local\tg-reader` in
+`%LOCALAPPDATA%\Packages\AnthropicPBC.Claude_...\LocalCache` (older installs: `Claude_...`).
+If your lists folder is under `%LOCALAPPDATA%` or `%APPDATA%`, a private copy can be there
+too, under `Local` or `Roaming`.
+
+Your chat lists are in your lists folder. Delete them only if you want to.
+
+To also block the command in Claude Code, add these rules to `permissions.deny` in your
+personal `~/.claude/settings.json`. They block `--dry-run` too; you can still run both
+yourself.
+
+```json
+{
+  "permissions": {
+    "deny": [
+      "Bash(*tg-reader uninstall*)",
+      "PowerShell(*tg-reader uninstall*)",
+      "Bash(*telegram-reader uninstall*)",
+      "PowerShell(*telegram-reader uninstall*)",
+      "Bash(*tg_reader uninstall*)",
+      "PowerShell(*tg_reader uninstall*)",
+      "Bash(*tg-reader.exe uninstall*)",
+      "PowerShell(*tg-reader.exe uninstall*)",
+      "Bash(*telegram-reader.exe uninstall*)",
+      "PowerShell(*telegram-reader.exe uninstall*)",
+      "Bash(*telegram-reader@* uninstall*)",
+      "PowerShell(*telegram-reader@* uninstall*)"
+    ]
+  }
+}
+```
 
 ## Tests and development
 

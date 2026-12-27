@@ -1,12 +1,13 @@
-"""Command line entry point: `tg-reader login | logout | dialogs | status | serve | voice`."""
+"""Command line entry point: `tg-reader login | logout | dialogs | status | serve | voice |
+uninstall`."""
 
 import argparse
 import io
 import sys
 from collections.abc import Callable
 
-from tg_reader import errors, platforms, safe_log, secrets_store, voice_model
-from tg_reader.commands import calls, dialogs, login, logout, serve, status
+from tg_reader import connection_lock, errors, platforms, safe_log, secrets_store, voice_model
+from tg_reader.commands import calls, dialogs, login, logout, serve, status, uninstall
 from tg_reader.terminal import Terminal
 
 EXIT_OK = 0
@@ -17,7 +18,7 @@ EXIT_INTERRUPTED = 130
 type Handler = Callable[[], int]
 
 # The commands that may open the unlock prompt of a locked keyring, when the user runs them.
-_MAY_PROMPT = frozenset({"login", "logout", "status", "dialogs"})
+_MAY_PROMPT = frozenset({"login", "logout", "status", "dialogs", "uninstall"})
 
 
 def _login() -> int:
@@ -45,7 +46,16 @@ def _status() -> int:
 
 
 def _serve() -> int:
-    return serve.run()
+    with connection_lock.present():  # so that `uninstall` sees an idle server (spec 068)
+        return serve.run()
+
+
+def _uninstall() -> int:
+    return uninstall.run()
+
+
+def _uninstall_dry_run() -> int:
+    return uninstall.run(dry_run=True)
 
 
 HANDLERS: dict[str, Handler] = {
@@ -59,6 +69,8 @@ HANDLERS: dict[str, Handler] = {
     "voice setup": lambda: voice_model.run("setup"),
     "voice status": lambda: voice_model.run("status"),
     "voice remove": lambda: voice_model.run("remove"),
+    "uninstall": _uninstall,
+    "uninstall --dry-run": _uninstall_dry_run,
 }
 
 
@@ -86,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         choices=("setup", "status", "remove"),
         help="download the speech model, show whether it is ready, or delete it",
+    )
+    uninstall_parser = sub.add_parser(
+        "uninstall", help="remove everything the reader stored here (your own terminal only)"
+    )
+    uninstall_parser.add_argument(
+        "--dry-run", action="store_true", help="only show what was found; change nothing"
     )
     return parser
 
@@ -129,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
             key = "logout --all"
         elif args.command == "voice":
             key = f"voice {args.action}"
+        elif args.command == "uninstall" and args.dry_run:
+            key = "uninstall --dry-run"
         return HANDLERS[key]()
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED  # the Ctrl-C message comes in slice 2

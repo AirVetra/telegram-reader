@@ -360,6 +360,62 @@ def telegram_error(error_name: str) -> str:
     return f"Telegram returned an error ({error_name}). Nothing was changed."
 
 
+# --- tg-reader uninstall (spec 068) ------------------------------------------
+
+UNINSTALL_FOUND = f"What Telegram Reader stored on {_HERE}:"
+UNINSTALL_NOTHING = f"Nothing of Telegram Reader was found on {_HERE}."
+UNINSTALL_DRY_RUN = "Dry run: nothing was changed."
+UNINSTALL_ASK = "Delete all this? Type yes. "
+UNINSTALL_ASK_LISTS = "Also delete your chat lists? You wrote them. Type yes; Enter keeps them. "
+UNINSTALL_STOPPED = "Nothing was changed."
+UNINSTALL_BUSY = (
+    "Another Telegram Reader process is running or the speech model is downloading. Close the "
+    "apps that use the reader (Claude desktop app, Claude Code, other terminals) and run "
+    "tg-reader uninstall again."
+)
+UNINSTALL_NO_HOME = (
+    "The home folder of this terminal is empty, the root of the disk or not a full path, so "
+    "nothing was looked at or deleted."
+)
+UNINSTALL_SIGN_OUT_FAILED = (
+    "The sign-out did not finish, so no file was deleted. Run tg-reader uninstall again."
+)
+UNINSTALL_LISTS_ENV_NOT_SET = (
+    f"{LISTS_FOLDER_ENV} is not set in this terminal, so a lists folder that you set only for "
+    "an app is not found here."
+)
+UNINSTALL_SIGNED_OUT_ONLY = (
+    "You are signed out; no file was deleted yet. Run the command again when it has ended."
+)
+_END_SESSION = (
+    "The session on Telegram may still be active: end it in Telegram > Settings > Devices."
+)
+UNINSTALL_DAMAGED = (
+    "The stored sign-in was damaged, so it could not be used to sign out on Telegram. It was "
+    f"removed from {_HERE}. {_END_SESSION}"
+)
+UNINSTALL_OLD_COPY = (
+    f"An old copy of the sign-in was left in the Credential Manager and was removed. {_END_SESSION}"
+)
+UNINSTALL_XDG_NOT_SET = (
+    "XDG_DATA_HOME is not set in this terminal, so a speech model that an app put in another "
+    "folder through this variable is not found here."
+)
+UNINSTALL_STORE_APP = (
+    "A reader started by the Claude app from the Microsoft Store writes its log to a private copy "
+    "of that app, under %LOCALAPPDATA%\\Packages\\AnthropicPBC.Claude_... (older installs: "
+    "Claude_...)\\LocalCache. The same is expected for the speech model and new list files. This "
+    "command looks there too."
+)
+UNINSTALL_AFTER = """What is left to do by hand:
+1. Claude Code: claude mcp remove --scope user telegram-reader
+2. Claude desktop app: Settings → Developer → Edit Config, delete the telegram-reader entry, \
+then restart the app.
+3. The program: uv tool uninstall telegram-reader, or pip uninstall telegram-reader. With uvx \
+there is nothing to uninstall.
+4. The package cache of uv: uv cache clean telegram-reader (uv cache dir shows where it is)."""
+
+
 def unexpected_error(described: str) -> str:
     """A command of the terminal stopped on an error no one expected (spec 054): `described`
     holds classes and places in the code only."""
