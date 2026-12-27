@@ -23,6 +23,7 @@ def tool_names(lists: Path, home: Path) -> list[str]:
         **os.environ,
         "TG_READER_LISTS_FOLDER": str(lists),
         "TG_READER_TEST_MODE": "1",
+        "TG_READER_TEST_LOCK_FOLDER": str(home),
         "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
         "HOME": str(home),
         "USERPROFILE": str(home),

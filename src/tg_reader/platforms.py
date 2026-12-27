@@ -8,6 +8,7 @@ import ctypes
 import errno
 import os
 import platform
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -80,6 +81,49 @@ def model_folder() -> Path:
         case _:
             data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
             return Path(data) / "tg-reader" / "models"
+
+
+def model_folders() -> list[Path]:
+    """Every place where the speech model can be, for `uninstall`: on Linux also the default
+    one, because an app may run with another `XDG_DATA_HOME` than the terminal (spec 068)."""
+    folders = [model_folder()]
+    if system() == "linux":
+        default = Path.home() / ".local" / "share" / "tg-reader" / "models"
+        if os.path.realpath(default) != os.path.realpath(folders[0]):
+            folders.append(default)
+    return folders
+
+
+# The package of the Claude app from the Microsoft Store: today with the publisher, older
+# installs without it (measured 27 Dec 2026). No other package is ever looked at.
+_APP_PACKAGE = re.compile(r"(AnthropicPBC\.)?Claude_[a-z0-9]{13}", re.IGNORECASE)
+
+
+def _app_data(variable: str, name: str) -> Path:
+    return Path(os.environ.get(variable) or str(Path.home() / "AppData" / name))
+
+
+def packages_folder() -> Path | None:
+    """Windows: where the Store packages keep their private files; `None` elsewhere."""
+    if system() != "windows":
+        return None
+    folder = _app_data("LOCALAPPDATA", "Local") / "Packages"
+    return folder if folder.is_absolute() else None
+
+
+def is_app_package(name: str) -> bool:
+    return _APP_PACKAGE.fullmatch(name) is not None
+
+
+def private_copy(folder: Path, cache: Path) -> Path | None:
+    """Where the private copy in `cache` (a package's `LocalCache`) keeps `folder`, or `None` if
+    the folder is not one that Windows redirects."""
+    for variable, name in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")):
+        root = os.path.normpath(_app_data(variable, name))
+        path = Path(os.path.normpath(folder))
+        if path.is_relative_to(root):
+            return cache / name / path.relative_to(root)
+    return None
 
 
 def lock_folder() -> Path:
@@ -173,6 +217,62 @@ def unlock(fd: int) -> None:
         import fcntl
 
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+# A lock that many processes hold at once, and that one other can take only when none does.
+# Windows has no shared lock: each holder takes one byte of its own, the other takes them all.
+_PLACES = 64
+
+
+def try_lock_shared(fd: int) -> bool:
+    """One of many holders, without waiting; False if the file is taken whole (or full)."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        for place in range(1, _PLACES + 1):
+            os.lseek(fd, place, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                    raise
+            else:
+                return True
+        return False
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def try_lock_alone(fd: int) -> bool:
+    """The only holder, without waiting; False while anyone holds `try_lock_shared`."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 1, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, _PLACES)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK):
+                return False
+            raise
+        return True
+    return try_lock(fd)
+
+
+def unlock_alone(fd: int) -> None:
+    """Release `try_lock_alone`."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 1, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, _PLACES)
+    else:
+        unlock(fd)
 
 
 def memory_of(pid: int) -> int | None:

@@ -522,9 +522,36 @@ def remove(folder: Path, say: Say) -> int:
         _release(fd)
 
 
+def file_names() -> tuple[str, ...]:
+    """Every name that the download writes in the model folder."""
+    parts = (f"{name}.part" for name in (*NAMES, voice.OPTIONS_FILE))
+    return (*NAMES, *parts, voice.OPTIONS_FILE)
+
+
+def lock_path(folder: Path) -> Path:
+    """The lock file of the download, next to the model folder."""
+    return _lock_path(folder)
+
+
+@contextlib.contextmanager
+def no_download(folder: Path) -> Iterator[bool]:
+    """Keep a download away for the body; False while one runs. A lock file that cannot be used
+    (a link, read-only) does not stop the body: no download can hold it either."""
+    usable = True
+    fd = None
+    try:
+        fd = _acquire(folder, _LOCK_WAIT)
+    except OSError:
+        usable = False
+    try:
+        yield fd is not None or not usable
+    finally:
+        if fd is not None:
+            _release(fd)
+
+
 def _delete(folder: Path, say: Say) -> int:
-    names = [*NAMES, *(f"{name}.part" for name in (*NAMES, voice.OPTIONS_FILE)), voice.OPTIONS_FILE]
-    found = [folder / name for name in names if os.path.lexists(folder / name)]
+    found = [folder / name for name in file_names() if os.path.lexists(folder / name)]
     try:
         for path in found:
             path.unlink()

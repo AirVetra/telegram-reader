@@ -28,6 +28,8 @@ LOG_NAME = "calls.log"
 LOCK_NAME = "calls.lock"
 TMP_NAME = "calls.log.tmp"
 FAILED_NAME = "calls.failed"  # present while the last write failed (technical spec 2.7)
+# What `uninstall` deletes as the log (spec 068); `LOCK_NAME` is a service file.
+FILE_NAMES = (LOG_NAME, TMP_NAME, FAILED_NAME)
 CLEAN_UP_EVERY = datetime.timedelta(hours=24)
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 # How long a writer tries for the lock. A writer that waits can miss every short gap of one that

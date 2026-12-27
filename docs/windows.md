@@ -40,7 +40,12 @@ Run `claude mcp list` to check that `telegram-reader` is connected. From a copy 
 
 ## Claude desktop app
 
-Add one entry to `%APPDATA%\Claude\claude_desktop_config.json` (the app's Settings, then Developer, then Edit Config). Write each backslash twice:
+The easiest way to open the app's local servers file is the app itself: Settings, then Developer, then Edit Config (not checked by us in the current version). The file is in one of two places:
+
+- The app from the Microsoft Store: `%LOCALAPPDATA%\Claude-Data\<package family in lower case>\claude_desktop_config.json`, for example in `Claude-Data\anthropicpbc.claude_fnn82j28hfe8t`. Checked with version 20.3155.1.0 on 27 December 2026. Version 20.1351 read `%APPDATA%\Claude\claude_desktop_config.json` in our check of 24 December.
+- The app from the ordinary installer: `%APPDATA%\Claude\claude_desktop_config.json` is expected. We did not check it.
+
+Add one entry to that file. Write each backslash twice:
 
 ```json
 {
@@ -56,7 +61,7 @@ Add one entry to `%APPDATA%\Claude\claude_desktop_config.json` (the app's Settin
 }
 ```
 
-The path of `uvx` is what `(Get-Command uvx).Source` prints. Then quit the app completely (also from the tray) and open it again. The app installed as a Store package read this same file in our check. If the reader does not appear, look for a second copy of the file under `%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Roaming\Claude\` and add the entry there (we did not need this).
+The path of `uvx` is what `(Get-Command uvx).Source` prints. Then quit the app completely (also from the tray) and open it again. If the reader does not appear, check that you changed the file of your kind of app.
 
 ## The call log
 
@@ -214,6 +219,14 @@ The rules do not allow the reader's tools in advance, so Claude Code asks before
 Limits of these rules. They match the text of a command, so they are a guard against accidents and against instructions hidden in chat text, not a security boundary. A command wrapped in another shell, a command built from variables, or a script is not caught. The `login` command also refuses to run without a terminal.
 
 One more gap on Windows: the separate process that reads PDF, Word, spreadsheet and presentation files has limits on time and memory, and it cannot start other programs, but Windows gives no simple way to stop it from writing files.
+
+## Remove the reader
+
+`uvx telegram-reader@latest uninstall` signs out and deletes what the reader stored. The steps are in the [README](https://github.com/AirVetra/telegram-reader/blob/main/README.md#remove-the-reader).
+
+A reader started by the Claude app from the Microsoft Store writes its log to a private folder of that app: `%LOCALAPPDATA%\Packages\AnthropicPBC.Claude_...\LocalCache\Local\tg-reader` (older installs: `Claude_...`). The same is expected for the speech model. The command looks there too, and in the same way for a lists folder under `%LOCALAPPDATA%` or `%APPDATA%`. It opens no other package, so check by hand if another AI app from the Store used the reader.
+
+The deletion of files was checked on Windows 11 on 27 December 2026 with test files and the Store app. Not checked on a real Windows computer: the sign-out as part of this command, and the Claude app from the ordinary installer.
 
 ## Servers, WSL and containers
 
