@@ -4927,6 +4927,8 @@ class AttachmentPart:
     last: int
     total: int
     more: bool
+    empty: tuple[tuple[int, int], ...] = ()  # pages with no text (PDF)
+    empty_more: int = 0
 
 
 @dataclass(frozen=True)
@@ -4951,7 +4953,7 @@ type Extractor = Callable[
 ]
 
 _EXTRACT_NOTICES: tuple[tuple[type[Exception], str], ...] = (
-    (attachment_extract.NoText, errors.NO_TEXT),
+    (attachment_extract.NoText, errors.NO_TEXT),  # DOCX; a PDF has its own line
     (attachment_extract.PasswordProtected, errors.PASSWORD),
     (attachment_extract.Damaged, errors.COULD_NOT_READ),
     (attachment_extract.TooBigOpened, errors.TOO_BIG_OPENED),
@@ -4964,6 +4966,8 @@ def _extract_notice(kind: attachments.Kind, error: Exception) -> str:
     the PDF and DOCX line names a PDF and a scan (spec 035)."""
     if isinstance(error, attachment_extract.NoText) and kind in ("xlsx", "pptx"):
         return errors.NO_TEXT_OFFICE
+    if isinstance(error, attachment_extract.NoText) and kind == "pdf":
+        return errors.NO_TEXT_PDF
     return next(text for type_, text in _EXTRACT_NOTICES if isinstance(error, type_))
 
 
@@ -5158,6 +5162,8 @@ async def attachment_text(
             window.last,
             window.total,
             window.more,
+            extracted.empty,
+            extracted.empty_more,
         )
         outcomes[number] = AttachmentItem(facts.message, part=part)
 
@@ -5517,6 +5523,11 @@ class PictureItem:
     picture: pictures.Cleaned | None = None
     notice: str | None = None
     reduced: Reduced | None = None
+    # A PDF (spec 066): its asked pages and count; `offer_pages`: no page was asked and the
+    # file has more than one.
+    pages: tuple[attachment_child.DrawnPage, ...] = ()
+    total_pages: int | None = None
+    offer_pages: bool = False
 
 
 @dataclass(frozen=True)
@@ -5571,6 +5582,72 @@ async def _load_picture(facts: AttachmentFacts, share: int, fetch: PictureFetch)
     return PictureItem(facts.message, notice=notice)
 
 
+type Drawer = Callable[[bytes, tuple[int, ...], int, float], Awaitable[attachment_child.Drawn]]
+
+
+def validate_pages(
+    pages: list[int | float] | None, query: AttachmentQuery
+) -> tuple[int, ...] | None:
+    """The different page numbers in rising order, or `None` when none was asked. Checked before
+    any connection: 1 to 3 as given, whole numbers above 0, with one message number."""
+    if pages is None:
+        return None
+    if not pages or len(pages) > attachments.MAX_MESSAGES:
+        raise InvalidInput(errors.GIVE_PAGE_NUMBERS)
+    numbers = {_whole_count(value, 1, _BIG_NUMBER, errors.GIVE_PAGE_NUMBERS) for value in pages}
+    if len(query.numbers) != 1:
+        raise InvalidInput(errors.PAGES_ONE_MESSAGE)
+    return tuple(sorted(numbers))
+
+
+def _is_pdf(facts: AttachmentFacts) -> bool:
+    """A file whose name says PDF and that Telegram does not show as a photo or a picture."""
+    return (
+        facts.has_file
+        and attachments.kind_for_name(facts.file_name) == "pdf"
+        and (facts.picture is None or facts.picture.kind == "other")
+    )
+
+
+def _picture_verdict(facts: AttachmentFacts, chat_protected: bool, pages_asked: bool) -> str | None:
+    """The line in place of the picture or the pages, or `None` when the file can be fetched.
+    With `pages` only a PDF is read; its rules are those of `attachment_text`."""
+    if not _is_pdf(facts):
+        notice = pictures.classify(facts, chat_protected)
+        if pages_asked and notice not in (errors.PROTECTED_MESSAGE, errors.HAS_TIMER):
+            return errors.PAGES_ONLY_PDF
+        return notice
+    verdict = attachments.classify(facts, chat_protected)
+    return verdict.text if isinstance(verdict, attachments.Notice) else None
+
+
+async def _load_pages(
+    facts: AttachmentFacts,
+    pages: tuple[int, ...] | None,
+    budget: int,
+    fetch: PictureFetch,
+    drawer: Drawer,
+    remaining: Callable[[], float],
+) -> PictureItem:
+    """The asked pages of a PDF, the first one when none is asked, in at most `budget` bytes."""
+    data = await fetch(None, attachments.MAX_FILE_BYTES)
+    if data is None:  # larger than Telegram said
+        return PictureItem(facts.message, notice=errors.TOO_BIG)
+    try:
+        drawn = await drawer(data, pages or (1,), budget, remaining())
+    except attachment_child.Unsupported:
+        return PictureItem(facts.message, notice=errors.PDF_PAGES_UNSUPPORTED)
+    except (
+        attachment_extract.PasswordProtected,
+        attachment_extract.Damaged,
+        attachment_extract.TooBigOpened,
+        attachment_extract.NoLimits,
+    ) as exc:
+        return PictureItem(facts.message, notice=_extract_notice("pdf", exc))
+    offer = pages is None and drawn.total > 1
+    return PictureItem(facts.message, pages=drawn.pages, total_pages=drawn.total, offer_pages=offer)
+
+
 async def view_picture(
     chat: str | int,
     messages: list[int | float] | None,
@@ -5580,13 +5657,17 @@ async def view_picture(
     cache: ChatListCache | None = None,
     note: ChatNote | None = None,
     *,
+    pages: list[int | float] | None = None,
+    drawer: Drawer | None = None,
     clock: Callable[[], float] = time.monotonic,
     budget: float = attachments.ATTACHMENT_BUDGET,
 ) -> PictureResult:
-    """The pictures of 1 to 3 messages of a chat that is not excluded and not closed (spec 050).
+    """The pictures of 1 to 3 messages of a chat that is not excluded and not closed (spec 050),
+    and the pages of PDF files as pictures (spec 066).
     The order of checks is that of `attachment_text`: the numbers, the chat and its access, the
     facts of every message (an excluded topic refuses the call), and only then a download."""
     query = validate_attachment_request(messages, None)
+    asked = validate_pages(pages, query)
     missing: list[int] = []
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         target = await resolve_chat(ctx, waiter, chat)
@@ -5595,8 +5676,12 @@ async def view_picture(
         ctx = current(ctx)
         readable = ctx.access.check(target)
         found = await _message_facts(ctx, waiter, chat, readable, query.numbers, missing)
-        notices = {n: pictures.classify(f, target.protected) for n, f in found.items()}
-        waiting_for = sum(1 for notice in notices.values() if notice is None)
+        notices = {
+            n: _picture_verdict(f, target.protected, asked is not None) for n, f in found.items()
+        }
+        # Each picture and each asked page takes one share of the answer's limit.
+        slots = {n: len(asked or (1,)) if _is_pdf(f) else 1 for n, f in found.items()}
+        waiting_for = sum(slots[n] for n, notice in notices.items() if notice is None)
         left = pictures.MAX_ALL_BYTES
         outcomes: dict[int, PictureItem] = {}
         started: float | None = None
@@ -5612,8 +5697,8 @@ async def view_picture(
             if notice is not None:
                 outcomes[number] = PictureItem(facts.message, notice=notice)
                 continue
-            share = pictures.share(left, waiting_for)
-            waiting_for -= 1
+            share = pictures.share(left, waiting_for) * slots[number]
+            waiting_for -= slots[number]
             if started is None:
                 started, waited_at_start = clock(), waiter.waited
             if remaining() <= 0:
@@ -5634,15 +5719,25 @@ async def view_picture(
                 return await _reader_call(chat, waiter, attempt)
 
             try:
-                item = await _load_picture(facts, share, fetch)
+                if _is_pdf(facts):
+                    item = await _load_pages(
+                        facts,
+                        asked,
+                        share,
+                        fetch,
+                        drawer or attachment_child.draw_in_child,
+                        remaining,
+                    )
+                else:
+                    item = await _load_picture(facts, share, fetch)
             except TimeoutError:
                 item = PictureItem(facts.message, notice=errors.NOT_READ_TIME)
             except (SignInInvalid, LongWait):
                 raise
             except TgError:
                 item = PictureItem(facts.message, notice=errors.FILE_NOT_DELIVERED)
-            if item.picture is not None:
-                left -= len(item.picture.data)
+            shown = [item.picture] + [page.picture for page in item.pages]
+            left -= sum(len(picture.data) for picture in shown if picture is not None)
             outcomes[number] = item
         by_number = {c.chat_id: c for c in ctx.chats}
         order = [n for n in query.numbers if n in outcomes]

@@ -286,7 +286,7 @@ def test_the_pdf_text_is_as_before_with_odd_page_text(monkeypatch: pytest.Monkey
         def __init__(self, _: object) -> None:
             self.pages = [Page(text) for text in pages]
 
-    monkeypatch.setattr(attachment_extract, "PdfReader", Reader)
+    monkeypatch.setattr("pypdf.PdfReader", Reader)
     got = attachment_extract.read_pdf(b"")
     old = attachments.normalize_text(
         "\n".join(

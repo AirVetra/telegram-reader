@@ -1537,6 +1537,8 @@ def _attachment_block(item: AttachmentItem, part: AttachmentPart | None) -> str:
             f"–{count_words(part.last)} of {count_words(part.total)}):"
         )
         lines.extend(f"{INDENT * 2}{line}" if line else "" for line in part.text.split("\n"))
+        if part.empty:
+            lines.append(INDENT + errors.pages_without_text(part.empty, part.empty_more))
         if part.more:
             lines.append(INDENT + errors.more_text_follows(part.last + 1))
     elif item.notice is not None:
@@ -1633,12 +1635,23 @@ class PictureAnswer:
     shown: int
 
 
-def _picture_block(item: PictureItem) -> str:
+type _Chunk = tuple[str, pictures.Cleaned | None]
+
+
+def _kind_word(picture: pictures.Cleaned) -> str:
+    return "JPEG" if picture.mime == "image/jpeg" else "PNG"
+
+
+def _picture_block(item: PictureItem) -> list[_Chunk]:
+    """The block of one message as texts, each followed by its picture (the last one may have
+    none). The pages of a PDF follow one another; the link stays in the last text."""
     head, link = message_block(item.message).rsplit("\n", 1)
+    if item.pages:
+        return _pages_block(item, head, link)
     lines = [head]
     if item.picture is not None:
-        kind = "JPEG" if item.picture.mime == "image/jpeg" else "PNG"
-        lines.append(f"{INDENT}Picture: {kind}, {item.picture.width}×{item.picture.height}")
+        picture = item.picture
+        lines.append(f"{INDENT}Picture: {_kind_word(picture)}, {picture.width}×{picture.height}")
         if item.reduced == "file":
             lines.append(INDENT + errors.PICTURE_SMALLER_COPY)
         elif item.reduced == "shared":
@@ -1646,32 +1659,68 @@ def _picture_block(item: PictureItem) -> str:
     else:
         lines.append(f"{INDENT}{item.notice}")
     lines.append(link)
-    return "\n".join(lines)
+    return [("\n".join(lines), item.picture)]
+
+
+def _pages_block(item: PictureItem, head: str, link: str) -> list[_Chunk]:
+    assert item.total_pages is not None  # noqa: S101 - set with the pages
+    chunks: list[_Chunk] = []
+    lines = [head]
+    for place, page in enumerate(item.pages):
+        picture = page.picture
+        if picture is None:
+            why = errors.page_not_shown(page.number, item.total_pages, page.result)
+            lines.append(INDENT + why)
+        else:
+            shown = errors.page_shown(
+                page.number,
+                item.total_pages,
+                _kind_word(picture),
+                picture.width,
+                picture.height,
+            )
+            lines.append(INDENT + shown)
+            if page.reduced == "shared":
+                lines.append(INDENT + errors.PAGE_SHARED_COPY)
+            elif page.reduced == "large":
+                lines.append(INDENT + errors.PAGE_LARGE_COPY)
+        last = place == len(item.pages) - 1
+        if last:
+            if item.offer_pages:
+                lines.append(INDENT + errors.other_pages(item.total_pages))
+            lines.append(link)
+        if picture is not None or last:
+            chunks.append(("\n".join(lines), picture))
+            lines = []
+    return chunks
 
 
 def picture_answer(result: PictureResult) -> PictureAnswer:
-    """Header, the warning about text in pictures and the blocks newest first, the picture of a
-    block right after its text; then the missing numbers. With no block, only the missing lines
-    and no header. The text stays under 40,000 characters: the oldest blocks are left out."""
+    """Header, the warning about text in pictures and the blocks newest first, each picture right
+    after its text; then the missing numbers. With no block, only the missing lines and no
+    header. The text stays under 40,000 characters: the oldest blocks are left out."""
     missing = "\n".join(errors.no_message_in_chat(number) for number in result.missing)
     numbers = [item.message.id for item in result.items]
     blocks = [_picture_block(item) for item in result.items]
+    sizes = [len("\n".join(text for text, _ in block)) for block in blocks]
     opening = f"{header()}\n{errors.PICTURE_TEXT_WARNING}"
     count = len(blocks)
     while count > 1:
-        total = len(opening) + sum(2 + len(b) for b in blocks[:count]) + 2 + len(missing)
+        total = len(opening) + sum(2 + size for size in sizes[:count]) + 2 + len(missing)
         if count < len(blocks):
             total += 2 + len(errors.not_shown_full(numbers[count:]))
         if total < MAX_ANSWER:
             break
         count -= 1
-    parts: list[tuple[str, pictures.Cleaned | None]] = []
+    parts: list[_Chunk] = []
     text = opening if count else ""
-    for item, block in zip(result.items[:count], blocks[:count], strict=True):
-        text = f"{text}\n\n{block}" if text else block
-        if item.picture is not None:
-            parts.append((text, item.picture))
-            text = ""
+    for block in blocks[:count]:
+        for place, (chunk, picture) in enumerate(block):
+            gap = "\n" if place else "\n\n"
+            text = f"{text}{gap}{chunk}" if text else chunk
+            if picture is not None:
+                parts.append((text, picture))
+                text = ""
     closing = [missing] if missing else []
     if count < len(blocks):
         closing.append(errors.not_shown_full(numbers[count:]))

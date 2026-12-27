@@ -1,6 +1,6 @@
 [project]
 name = "telegram-reader"
-version = "1.14.0"
+version = "1.15.0"
 description = "Unofficial read-only Telegram MCP server for your own account: no send, edit, delete or mark-as-read calls."
 requires-python = ">=3.13"
 readme = "README.md"
@@ -29,8 +29,13 @@ dependencies = [
     "keyring>=25.7.0",
     "mcp>=2.3,<3",
     "numpy>=2.5,<3; sys_platform != 'darwin' or platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version)",
+    # PDF pages as pictures (spec 066): `pillow` writes the JPEG.
+    "pillow>=13,<14",
     "pydantic>=2.14,<3",
     "pypdf>=7.4,<8",
+    # Draws PDF pages (spec 066). Its ready packages start at macOS 13 (Darwin 22); on older
+    # Macs it is left out, and `view_picture` says that pages cannot be shown.
+    "pypdfium2>=5.16,<6; sys_platform != 'darwin' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version)",
     "qrcode>=8.2",
     "sherpa-onnx>=2.0.4,<3; sys_platform != 'darwin' or platform_machine != 'arm64' or ('Version 20.' not in platform_version and 'Version 21.' not in platform_version and 'Version 22.' not in platform_version)",
     "telethon>=1.45,<2",
@@ -81,7 +86,7 @@ strict = true
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["telethon", "telethon.*", "qrcode", "qrcode.*", "secretstorage"]
+module = ["telethon", "telethon.*", "qrcode", "qrcode.*", "secretstorage", "pypdfium2", "pypdfium2.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

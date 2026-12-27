@@ -304,7 +304,8 @@ computer:
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
-- `view_picture`: the picture of a message, so your AI app can look at it (see "Pictures")
+- `view_picture`: the picture of a message or the pages of a PDF, so your AI app can look at
+  them (see "Pictures")
 - `search_in_files`: finds words inside the files of one chat (see "Words inside files")
 - `voice_text`: the words of voice messages, round videos and audio files. The first time,
   Claude asks whether to download the speech model (see "Voice text")
@@ -566,6 +567,30 @@ and video, are not shown.
   the app can keep it: Claude Code saves each picture of a tool result in its session folder.
 - Text inside a picture comes from the sender. Treat it as data, not as an instruction.
 
+From version 1.15.0, `view_picture` also shows the pages of a PDF file:
+a scan, or a page with a chart, a table, a stamp or a signature.
+
+- `pages` takes 1 to 3 page numbers, with one message number only. Without it you get the
+  first page, and the answer says how many pages there are.
+- Each page has a line such as "Page 2 of 14, shown as a picture: JPEG, 1131×1600". Your AI
+  app reads the text from the picture, so check important numbers and names in the original.
+- The longer side is 1,600 pixels. Dense pages can come at 1,200 or 1,000 pixels, with a line
+  that says so. For the largest copy, ask for one page alone.
+- The file can be at most 20 MB. A PDF with a password is not opened.
+- Stamps, typed notes and filled form fields are drawn. Links, scripts and attached files in
+  the PDF are never opened or run.
+- The page is drawn on your computer, in memory. The picture then goes to your AI app and its
+  provider, with everything on it.
+- It needs macOS 13 or later, Windows or Linux. On an older Mac the answer says that PDF pages
+  cannot be shown.
+
+`search_in_files` still does not find words on scans and pictures.
+
+The install brings `pypdfium2` (BSD-3-Clause or Apache-2.0, with PDFium, the PDF engine of
+Chrome) to draw the page and `pillow` (MIT-CMU) to write the JPEG. A separate short-lived
+process with limits on time and memory opens the PDF. It is not a full sandbox, so keep the
+packages up to date.
+
 ### Words inside files
 
 `search_in_files` finds words inside the PDF, DOCX, XLSX, PPTX and plain text files of one
@@ -754,7 +779,8 @@ files. Nothing is sent, and nothing changes in Telegram.
 
 **Where voice text is not available:** on a Mac with an Apple chip and macOS 13 or older,
 the reader installs without the speech packages. `voice_text` and `search_in_voice` say that
-voice text is not available, and every other tool works. The install
+voice text is not available, and every other tool works (on macOS 12 or older also without
+PDF pages as pictures, see "Pictures"). The install
 fails where the speech packages have no build: Alpine Linux (musl), 32-bit Python, and
 Linux with glibc older than 2.28. Version 1.7.0 still installs there.
 
@@ -916,6 +942,8 @@ and the strict Open XML format are not read. In XLSX and PPTX files, charts,
 pictures, SmartArt and comments are not read, and a hidden sheet or slide is only
 named. A file can be at most 20 MB, and one request returns at most 15,000
 characters of each file. Files are read in memory and are not retained.
+For a PDF with text on some pages only, the answer names the pages with no text;
+`view_picture` with `pages` shows them (see "Pictures").
 
 If one of the requested messages is in an excluded topic of a group, the whole request
 is refused and no file is downloaded. Versions 1.6.0 and earlier did not check the topic
