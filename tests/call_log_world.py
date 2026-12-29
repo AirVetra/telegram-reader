@@ -24,6 +24,7 @@ ACTIONS = (
     "find_chats",
     "list_chats",
     "scheduled_messages",  # spec 062
+    "morning_digest",  # spec 069
     "search_public_chats",  # spec 062
     "chat_info",  # spec 062
     "read_messages",

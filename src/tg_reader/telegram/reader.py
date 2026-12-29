@@ -13,13 +13,15 @@ import enum
 import logging
 import re
 import struct
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, Protocol
 
 from tg_reader.access import FolderRule, Readable
 from tg_reader.errors import (
+    LOST_CONNECTION,
     LOST_IN_SEARCH,
     POSTS_WORDS_CANNOT_SEND_ONCE,
     POSTS_WORDS_NEED_PREMIUM,
@@ -51,6 +53,7 @@ from tg_reader.errors import (
     StoredSessionDamaged,
     TagsNeedPremium,
     TgError,
+    Unanswered,
 )
 from tg_reader.links import compose, is_visible
 from tg_reader.names import display_name
@@ -616,6 +619,85 @@ _ENDED = (
 )
 
 
+# Seconds one Telegram request may stay without an answer (spec 069). The same for connect
+# and for the set-up of a connection to another data center; a download is one request per part
+# of 512 KB, so its limit is for no new data, not for its length. Longer than Telethon's own
+# retries after a server error (about 12 s), and shorter than the 45 s another call waits for
+# the connection lock. Flood waits are not inside it: `FloodWaiter` sleeps between requests.
+REQUEST_TIMEOUT = 40.0
+
+
+class _ConnectionGone(ConnectionError):
+    """A request that can get no answer any more. Its client is closed for good."""
+
+
+def _limit_requests(client: Any) -> None:
+    """Give every request of `client` an end. Telethon can keep a queued request for ever when
+    the connection drops, and a later reconnect would send it. After the limit or a lost
+    connection the client is closed and never connects again, so nothing is sent later.
+    `_call` is the one way of every request, also of paged reads and download parts."""
+    connect, call = client.connect, client._call
+    borrow, cdn_client = client._borrow_exported_sender, client._get_cdn_client
+    lost = borrowing = False
+
+    async def close() -> None:
+        nonlocal lost
+        lost = True
+        # Telethon holds this lock while it sets up a connection to another data center, and
+        # `disconnect` takes it too: the limit around that set-up then closes the client.
+        if not borrowing:
+            with suppress(Exception):  # must not hide that the connection was lost
+                await client.disconnect()
+
+    async def bounded[T](
+        request: Callable[[], Awaitable[T]],
+        gone: tuple[type[BaseException], ...] = (
+            ConnectionError,
+            TimeoutError,
+            asyncio.IncompleteReadError,
+        ),
+    ) -> T:
+        if lost:
+            raise _ConnectionGone
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                return await request()
+        except gone as exc:
+            await close()
+            raise _ConnectionGone from exc
+        except asyncio.CancelledError as exc:
+            # Telethon cancels a waiting request when it gives up the connection. A cancel of
+            # this task is not that, and goes on.
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            await close()
+            raise _ConnectionGone from exc
+
+    async def limited_borrow(*args: Any) -> Any:
+        nonlocal borrowing
+        borrowing = True
+        try:
+            return await bounded(partial(borrow, *args))
+        except _ConnectionGone:
+            borrowing = False
+            await close()
+            raise
+        finally:
+            borrowing = False
+
+    async def limited_cdn_client(*args: Any) -> Any:
+        other = await bounded(partial(cdn_client, *args))
+        _limit_requests(other)
+        return other
+
+    # A connection that was never made keeps its own error: "Could not reach Telegram".
+    client.connect = lambda: bounded(connect, (TimeoutError, _ConnectionGone))
+    client._call = lambda *args, **kwargs: bounded(partial(call, *args, **kwargs))
+    client._borrow_exported_sender = limited_borrow
+    client._get_cdn_client = limited_cdn_client
+
+
 def translate(exc: BaseException) -> TgError | None:
     """Map a Telethon or network exception to our error type, or `None` if unknown."""
     match exc:
@@ -654,6 +736,10 @@ def translate(exc: BaseException) -> TgError | None:
             return TgError(type(exc).__name__.removesuffix("Error"))
         case ValueError() if _GAVE_UP in str(exc):
             return NotAnswering("NotAnswering")
+        case _ConnectionGone() if isinstance(exc.__cause__, TimeoutError):
+            return Unanswered(LOST_CONNECTION)
+        case _ConnectionGone():
+            return Offline(LOST_CONNECTION)
         case ConnectionError() | OSError() | asyncio.TimeoutError():
             return Offline(type(exc).__name__)
         case _:
@@ -3023,7 +3109,11 @@ async def _collect(stream: Any, max_bytes: int) -> bytes | None:
     except _ENDED as exc:
         raise SessionEnded("SessionEnded") from exc
     finally:
-        await stream.close()
+        # Telethon's `close` can fail and hide the real error: a download that never started
+        # has nothing to close (`AttributeError`), and a client closed for good has forgotten
+        # its connection to the other data center (`KeyError`).
+        with suppress(AttributeError, KeyError):
+            await stream.close()
     return bytes(data)
 
 
@@ -3685,4 +3775,5 @@ def connect_client(creds: Credentials, *, receive_updates: bool = False) -> Tele
         receive_updates=receive_updates,
         flood_sleep_threshold=0,
     )
+    _limit_requests(client)
     return TelethonReader(client)

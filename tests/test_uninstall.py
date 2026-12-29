@@ -4,6 +4,7 @@ the test's temporary folders."""
 
 import asyncio
 import contextlib
+import datetime
 import json
 import os
 import re
@@ -23,6 +24,7 @@ from tg_reader import (
     connection_lock,
     errors,
     known_chats,
+    morning_offer,
     platforms,
     secrets_store,
     voice_model,
@@ -494,6 +496,7 @@ def test_every_module_that_writes_a_file_is_known() -> None:
         "call_log.py",
         "connection_lock.py",
         "known_chats.py",
+        "morning_offer.py",  # spec 069
         "secrets_store.py",
         "voice_model.py",
     }
@@ -1250,3 +1253,38 @@ def test_an_empty_real_lists_folder_stays_when_only_the_private_copy_had_a_list(
     assert world.run("yes", "yes")[0] == 0
     assert not (private / access.FILE_NAME).exists()
     assert real.is_dir()  # this run deleted nothing in it
+
+
+# --- the answer to the morning offer (spec 069, AC-8) -----------------------------------------
+
+
+@pytest.mark.parametrize("system", SYSTEMS)
+def test_ac8_the_morning_offer_file_is_listed_and_deleted(
+    system: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = make_world(monkeypatch, tmp_path, system)
+    assert morning_offer.store("no", datetime.date(2026, 12, 29))
+    leftover = world.lock / (morning_offer.TMP_PREFIX + "abc")
+    leftover.write_text("{}", encoding="utf-8")
+    assert world.run("yes")[0] == 0
+    out = capsys.readouterr().out
+    assert "Service files: 2 files" in out
+    assert not morning_offer.path().exists() and not leftover.exists()
+    assert not world.lock.exists()
+
+
+def test_ac8_a_private_copy_of_the_offer_file_is_deleted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The service folder is outside `AppData`, so Windows redirects no file of it. Were it
+    inside, its private copy would be found as the other folders' copies are."""
+    world = make_world(monkeypatch, tmp_path, "windows")
+    folder = world.local / "tg-reader" / "service"
+    monkeypatch.setenv(connection_lock.TEST_FOLDER_ENV, str(folder))
+    copy = cache_of(world, FAMILIES[0]) / "Local" / "tg-reader" / "service"
+    for place in (folder, copy):
+        place.mkdir(parents=True)
+        (place / morning_offer.FILE_NAME).write_text("{}", encoding="utf-8")
+    assert world.run("yes")[0] == 0
+    assert not (folder / morning_offer.FILE_NAME).exists()
+    assert not (copy / morning_offer.FILE_NAME).exists()

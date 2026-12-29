@@ -98,7 +98,8 @@ def signed_in() -> None:
 # Changed on purpose by spec 062: thirty-two tools, `chat_info` added.
 # Changed on purpose by spec 062: thirty-three tools, `search_public_chats` added.
 # Changed on purpose by spec 062: thirty-four tools, `scheduled_messages` added.
-async def test_tools_are_exactly_the_thirty_four_and_read_only_but_the_download() -> None:
+# Changed on purpose by spec 069: thirty-five tools, `morning_digest` added, and one prompt.
+async def test_tools_are_exactly_the_thirty_five_and_read_only_but_the_download() -> None:
     server = make(FakeTelegram())
     tools = await server.list_tools()
     assert {t.name for t in tools} == {
@@ -136,6 +137,7 @@ async def test_tools_are_exactly_the_thirty_four_and_read_only_but_the_download(
         "waiting_chats",
         "unanswered_mentions",
         "status",
+        "morning_digest",  # spec 069
     }
     for tool in tools:
         annotations = tool.annotations
@@ -146,7 +148,7 @@ async def test_tools_are_exactly_the_thirty_four_and_read_only_but_the_download(
         assert annotations.open_world_hint is True
         assert tool.output_schema is None  # one plain text block, no structured copy
     assert await server.list_resources() == []
-    assert await server.list_prompts() == []
+    assert [prompt.name for prompt in await server.list_prompts()] == ["morning"]
 
 
 async def test_not_signed_in_is_an_error_result_with_the_exact_text() -> None:
@@ -609,7 +611,7 @@ async def test_status_lists_found_with_line_counts(
     assert lines[1] == "Exclusion list: found (3 lines)"
     assert lines[2] == "Opened list: found (0 lines)"
     assert lines[3] == "Lists folder set: no"
-    assert lines[4] == "Server version: 1.16.0"
+    assert lines[4] == "Server version: 1.17.0"
 
 
 async def test_status_missing_lists(

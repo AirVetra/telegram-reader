@@ -94,8 +94,8 @@ def model_folders() -> list[Path]:
     return folders
 
 
-# The package of the Claude app from the Microsoft Store: today with the publisher, older
-# installs without it (measured 27 Dec 2026). No other package is ever looked at.
+# The package of the Claude app: with the publisher from the Microsoft Store, without it from the
+# ordinary installer. No other package is ever looked at.
 _APP_PACKAGE = re.compile(r"(AnthropicPBC\.)?Claude_[a-z0-9]{13}", re.IGNORECASE)
 
 
@@ -104,7 +104,7 @@ def _app_data(variable: str, name: str) -> Path:
 
 
 def packages_folder() -> Path | None:
-    """Windows: where the Store packages keep their private files; `None` elsewhere."""
+    """Windows: where packaged apps keep their private files; `None` elsewhere."""
     if system() != "windows":
         return None
     folder = _app_data("LOCALAPPDATA", "Local") / "Packages"
@@ -128,8 +128,8 @@ def private_copy(folder: Path, cache: Path) -> Path | None:
 
 def lock_folder() -> Path:
     """The per-user place of the connection lock (spec 063). No variable moves it: two
-    processes of one user must find the same file. On Windows it is outside `AppData`: a Store
-    package, as the Claude desktop app is, writes new files there to a private copy, so the app
+    processes of one user must find the same file. On Windows it is outside `AppData`: a packaged
+    app, as the Claude desktop app is, writes new files there to a private copy, so the app
     and a terminal would lock two different files."""
     match system():
         case "macos":

@@ -561,13 +561,12 @@ def test_logout_never_signs_out_a_sign_in_stored_during_the_wait(
 
     code = logout.run(factory, no_sleep, remove_keys=remove_keys)
     out = capsys.readouterr().out.strip()
-    assert used == ["OLD"]
     stored = secrets_store.load()
-    if remove_keys:  # as without a wait: everything is removed from this computer
-        assert (code, out, stored) == (0, errors.SIGNED_OUT_ALL, None)
+    assert stored is not None and stored.session == "NEW"
+    if remove_keys:  # spec 069: nothing is sent or removed
+        assert (used, code, out) == ([], 1, errors.SIGN_OUT_CHANGED)
     else:
-        assert (code, out) == (1, errors.SIGNED_OUT_NEWER_KEPT)
-        assert stored is not None and stored.session == "NEW"
+        assert (used, code, out) == (["OLD"], 1, errors.SIGNED_OUT_NEWER_KEPT)
 
 
 def test_a_test_process_never_gets_the_real_lock_file(monkeypatch: pytest.MonkeyPatch) -> None:

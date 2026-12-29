@@ -44,7 +44,7 @@ from default_access_world import CHAT_NOT_OPEN, CREDS, TEST_CHANNEL, call
 from fakes import FakeFile, FakeTelegram
 from mcp.server.mcpserver import MCPServer
 
-from tg_reader import access, digest, errors, link_input, secrets_store, service, waiting
+from tg_reader import access, digest, errors, link_input, morning, secrets_store, service, waiting
 from tg_reader.access import FolderRule
 from tg_reader.server import build_server
 from tg_reader.telegram.models import (
@@ -396,6 +396,9 @@ ROWS: tuple[Row, ...] = (
     Row("facts_of_a_person", "chat_info", {"chat": ANNA.chat_id}),
     Row("public_chats_by_words", "search_public_chats", {"words": "News"}),
     Row("reminders", "scheduled_messages"),
+    # spec 069: without the offer, which the two worlds would not share
+    Row("morning", "morning_digest", {"scheduled": True}),
+    Row("morning_duet", "morning_digest", {"scheduled": True, "for_duet": True}),
     Row("scheduled_in_new_group", "scheduled_messages", {"chat": Y_GROUP.chat_id}, refused=True),
     # read_messages (path 1 of tech spec 2.7; forward and sender lines, path 11)
     Row("read_person_by_number", "read_messages", {"chat": Y_PERSON.chat_id}, refused=True),
@@ -1007,7 +1010,7 @@ def one_moment(monkeypatch: pytest.MonkeyPatch) -> None:
     module = types.ModuleType("datetime")
     module.__dict__.update(datetime.__dict__)
     module.datetime = Frozen  # type: ignore[attr-defined]
-    for target in (digest, service, waiting):
+    for target in (digest, morning, service, waiting):
         monkeypatch.setattr(target, "datetime", module)
 
 
