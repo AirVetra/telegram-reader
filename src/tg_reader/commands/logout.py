@@ -58,6 +58,7 @@ class Result(enum.Enum):
     KEYCHAIN_FAILED_DAMAGED = enum.auto()  # the damaged item could not be removed
     NEWER_KEPT = enum.auto()  # the old session ended; a newer sign-in stays stored
     DAMAGED_NEWER_KEPT = enum.auto()
+    SIGN_IN_CHANGED = enum.auto()  # `--all`: it changed during the wait, nothing is removed
 
 
 _TEXTS: dict[Result, str] = {
@@ -80,6 +81,7 @@ _TEXTS: dict[Result, str] = {
     Result.KEYCHAIN_FAILED_DAMAGED: errors.KEYCHAIN_FAILED_DAMAGED,
     Result.NEWER_KEPT: errors.SIGNED_OUT_NEWER_KEPT,
     Result.DAMAGED_NEWER_KEPT: errors.SIGN_OUT_DAMAGED_NEWER_KEPT,
+    Result.SIGN_IN_CHANGED: errors.SIGN_OUT_CHANGED,
 }
 _EXIT_OK_RESULTS = frozenset(
     {
@@ -173,9 +175,13 @@ async def _sign_out(
     """End the session and change the store, both under the connection lock (spec 063)."""
     async with connection_lock.held() as waited:
         if waited:  # another process may have signed out meanwhile
-            done = _without_network(secrets_store.load(), remove_keys)
+            stored = secrets_store.load()
+            done = _without_network(stored, remove_keys)
             if done is not None:
                 return done
+            # `--all` would remove a newer sign-in that stays active on Telegram (spec 069).
+            if remove_keys and stored != creds:
+                return Result.SIGN_IN_CHANGED
         # Always the sign-in loaded at the start: a newer one, stored meanwhile, is never signed
         # out on Telegram. Without `--all` it also stays stored (`NEWER_KEPT`).
         return await _end_and_remove(creds, remove_keys, client_factory, sleep)

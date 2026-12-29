@@ -162,6 +162,11 @@ NO_SAFE_STORE = f"No safe place for the sign-in was found, so nothing was stored
 STORE_LOCKED = f"The {_STORE} is locked, so the sign-in was not read. Unlock it and try again."
 STORE_UNREADABLE = f"Could not read the sign-in from the {_STORE}. Nothing was changed."
 # Spec 036, Windows: a save there deletes the item and writes it again.
+# Spec 069: `logout --all`, also inside `uninstall`.
+SIGN_OUT_CHANGED = (
+    "The sign-in changed while this command waited for another Telegram Reader call. "
+    "Nothing was removed. Run the command again."
+)
 SIGN_IN_LOST = (
     f"Could not save the sign-in to the {_STORE}, and the app keys stored there were removed. "
     "Run tg-reader login and type the API ID and API hash again."
@@ -402,9 +407,9 @@ UNINSTALL_XDG_NOT_SET = (
     "folder through this variable is not found here."
 )
 UNINSTALL_STORE_APP = (
-    "A reader started by the Claude app from the Microsoft Store writes its log to a private copy "
-    "of that app, under %LOCALAPPDATA%\\Packages\\AnthropicPBC.Claude_... (older installs: "
-    "Claude_...)\\LocalCache. The same is expected for the speech model and new list files. This "
+    "A reader started by the Claude desktop app can keep its log in a private copy of that app, "
+    "under %LOCALAPPDATA%\\Packages\\Claude_...\\LocalCache (app from the Microsoft Store: "
+    "AnthropicPBC.Claude_...). The same is expected for the speech model and new list files. This "
     "command looks there too."
 )
 UNINSTALL_AFTER = """What is left to do by hand:
@@ -876,6 +881,9 @@ POSTS_WORDS_CANNOT_SEND_ONCE = (
     "This version of the Telegram library cannot be kept from sending a search a second time, "
     "so nothing was searched. A search by hashtag still works."
 )
+# Spec 069: the `error_name` of an `Offline` for a connection lost during a request.
+LOST_CONNECTION = "ConnectionLost"
+CONNECTION_LOST = "The connection to Telegram was lost."
 # The `error_name` of an `Offline` during a search by words: it has its own text in a tool.
 LOST_IN_SEARCH = "LostInSearch"
 SEARCH_NOT_SENT = "SearchNotSent"
@@ -1062,13 +1070,22 @@ def free_word_searches_left(remains: int, total: int, before: bool = False) -> s
     return f"Free word searches left today{when}: {remains} of {total}."
 
 
+def _search_again(remains: int, how: str = "") -> str:
+    """The advice in the refusal of a next part by words."""
+    when = "" if remains > 0 else " when a free search is available again"
+    return (
+        f"If you want to see more, start a new search{how}{when}; it may use another free "
+        "search and show the same posts first."
+    )
+
+
 def repeat_would_count(remains: int, total: int) -> str:
     """A next part that needs the first search again, when Telegram says it is not free."""
     return (
         "Showing this part needs the first search again, and Telegram would count it as "
         "another free search, so nothing was searched. "
-        f"{free_word_searches_left(remains, total)} If you want to see more, start a new "
-        "search with a smaller limit."
+        f"{free_word_searches_left(remains, total)} "
+        f"{_search_again(remains, ' with a smaller limit')}"
     )
 
 
@@ -1086,8 +1103,7 @@ def position_would_count(remains: int, total: int) -> str:
     """A next part whose position names no channel, when Telegram says it is not free."""
     return (
         "Showing this part needs a request that Telegram may count as another free search, so "
-        f"nothing was searched. {free_word_searches_left(remains, total)} If you want to see "
-        "more, start a new search."
+        f"nothing was searched. {free_word_searches_left(remains, total)} {_search_again(remains)}"
     )
 
 
@@ -1260,6 +1276,11 @@ class Offline(TgError):
 class NotAnswering(Offline):
     """Telegram was reached, but its servers failed the request on every retry. A kind of
     `Offline`, so each place that stops, or keeps nothing removed, when offline does the same."""
+
+
+class Unanswered(Offline):
+    """A request got no answer within the time limit (spec 069). The same text as any lost
+    connection; `search_in_voice` also passes a first message that never comes."""
 
 
 class FloodWait(TgError):
@@ -1536,6 +1557,8 @@ def message_for(error: TgError) -> str:
         return opened_problem(error.line, error.reason)
     if isinstance(error, RecordProblem):
         return record_problem(error.reason)
+    if isinstance(error, Offline) and error.error_name == LOST_CONNECTION:
+        return CONNECTION_LOST
     if isinstance(error, LongWait):
         return wait_long(error.time_text)
     if isinstance(error, NoSafeStore):  # with its subclass in `secrets_store`
@@ -1609,6 +1632,8 @@ def mcp_message_for(error: TgError) -> str:
         return opened_problem(error.line, error.reason)
     if isinstance(error, RecordProblem):
         return record_problem(error.reason)
+    if isinstance(error, Offline) and error.error_name == LOST_CONNECTION:
+        return CONNECTION_LOST
     if isinstance(error, Offline) and error.error_name == LOST_IN_SEARCH:
         return MCP_LOST_IN_SEARCH
     if isinstance(error, Offline) and error.error_name == SEARCH_NOT_SENT:
@@ -1814,6 +1839,11 @@ def capped_mention_groups(n: int) -> str:
     groups = "1 group" if n == 1 else f"{n} groups"
     each = "" if n == 1 else " of each"
     return f"In {groups} only the newest 300 mentions{each} were looked at."
+
+
+def miscounted_mention_groups(n: int) -> str:
+    groups = "1 group" if n == 1 else f"{n} groups"
+    return f"In {groups} Telegram counted too few mentions, so more may exist."
 
 
 # Spec 053 (mentions in all groups): the answer in parts.
@@ -2063,3 +2093,85 @@ VOICE_SEARCH_NO_LIMITS = (
     "No voice message was opened, because the reader could not set its safety limits on this "
     "computer."
 )
+
+
+# --- the morning digest (spec 069) ----------------------------------------------------------------
+
+BAD_MORNING_HOURS = "Ask for between 1 and 168 hours."
+BAD_MORNING_CHANNELS = 'Give "all", "none" or the name of one Telegram folder.'
+BAD_MORNING_CONTINUE = (
+    "The value of continue_from is not one that morning_digest gave. Ask without it."
+)
+BAD_MORNING_OFFER = 'Give offer as "yes" or "no".'
+MORNING_OFFER_ALONE = "Give offer alone (only for_duet may go with it)."
+MORNING_NOT_STORED = "The answer could not be stored, so the question may come again."
+MORNING_NO_STORED = "Stored. The question will not be asked again."
+MORNING_MORE_POSTS = "More unread posts of this period are not shown."
+MORNING_NO_CHANNELS = "Channels were not asked for."
+MORNING_ONE_FOLDER = "Only channels of the asked folder were looked at."
+MORNING_NOTHING_LEFT = "Nothing else was left out."
+
+
+def posts_without_text(n: int) -> str:
+    return "1 post without text." if n == 1 else f"{n} posts without text."
+
+
+def more_voice_messages(n: int) -> str:
+    return "1 more voice message." if n == 1 else f"{n} more voice messages."
+
+
+def morning_more_mentions(n: int) -> str:
+    return (
+        f"More mentions of this group are not shown: {n}; unanswered_mentions with chat shows them."
+    )
+
+
+def morning_people_left(n: int) -> str:
+    return f"Waiting chats not shown: {n}; waiting_chats lists them."
+
+
+def morning_groups_unread(n: int, muted: int) -> str:
+    return (
+        f"Groups with unread messages: {n}, muted among them: {muted}. Their messages are not in "
+        "this digest; only mentions and replies to you are looked for."
+    )
+
+
+def morning_groups_left(n: int) -> str:
+    return f"Groups not yet checked for mentions: {n}."
+
+
+def morning_channels_left(n: int) -> str:
+    return f"Channels not covered yet: {n}."
+
+
+def morning_channels_muted(n: int) -> str:
+    return f"Muted channels with unread posts, not covered: {n}."
+
+
+def morning_bots_unread(n: int) -> str:
+    return f"Bot chats with unread messages, not covered: {n}."
+
+
+MORNING_NOT_CHECKED = "Not fully checked."
+MORNING_TOPIC_FORUMS = (
+    "Forum groups with an excluded topic are not in the counts of unread groups and new messages."
+)
+
+
+def morning_new_since(n: int, moment: str) -> str:
+    return (
+        f"Chats covered before that got new messages since {moment}: {n}; ask without "
+        "continue_from to see them."
+    )
+
+
+def morning_wait(time_text: str) -> str:
+    return f"Telegram asked the reader to wait {time_text}, so this part stops here."
+
+
+def morning_next_part(value: str) -> str:
+    return (
+        f'To go on, ask again with continue_from "{value}" and the same other inputs. Go on by '
+        "yourself for at most 3 parts, then say what is left."
+    )

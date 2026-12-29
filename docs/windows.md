@@ -1,6 +1,6 @@
 # Windows
 
-Windows is supported from version 1.4.0. It was checked on a real Windows 11 computer on 24 December 2026, with a real sign-in. The Claude desktop app (Store package) was checked there with version 1.5.0 on the same day. Not checked yet: Windows 10 and the text of a Word file. This page is for Windows 10 and 11, on the computer itself (see "Servers, WSL and containers" below). Run the commands in Windows Terminal with PowerShell.
+Windows is supported from version 1.4.0. It was checked on a real Windows 11 computer on 24 December 2026, with a real sign-in. The Claude desktop app (ordinary installer) was checked there with version 1.5.0 on the same day, and with 1.16.0 on 27 December 2026. Not checked yet: Windows 10 and the text of a Word file. This page is for Windows 10 and 11, on the computer itself (see "Servers, WSL and containers" below). Run the commands in Windows Terminal with PowerShell.
 
 ## Install
 
@@ -42,8 +42,8 @@ Run `claude mcp list` to check that `telegram-reader` is connected. From a copy 
 
 The easiest way to open the app's local servers file is the app itself: Settings, then Developer, then Edit Config (not checked by us in the current version). The file is in one of two places:
 
-- The app from the Microsoft Store: `%LOCALAPPDATA%\Claude-Data\<package family in lower case>\claude_desktop_config.json`, for example in `Claude-Data\anthropicpbc.claude_fnn82j28hfe8t`. Checked with version 20.3155.1.0 on 27 December 2026. Version 20.1351 read `%APPDATA%\Claude\claude_desktop_config.json` in our check of 24 December.
-- The app from the ordinary installer: `%APPDATA%\Claude\claude_desktop_config.json` is expected. We did not check it.
+- The app from the Microsoft Store: `%LOCALAPPDATA%\Claude-Data\<package family in lower case>\claude_desktop_config.json`, for example in `Claude-Data\anthropicpbc.claude_fnn82j28hfe8t`. Checked with version 20.3155.1.0 on 27 December 2026.
+- The app from the ordinary installer: `%APPDATA%\Claude\claude_desktop_config.json`. Checked with version 20.3715.0.0.
 
 Add one entry to that file. Write each backslash twice:
 
@@ -224,9 +224,9 @@ One more gap on Windows: the separate process that reads PDF, Word, spreadsheet 
 
 `uvx telegram-reader@latest uninstall` signs out and deletes what the reader stored. The steps are in the [README](https://github.com/AirVetra/telegram-reader/blob/main/README.md#remove-the-reader).
 
-A reader started by the Claude app from the Microsoft Store writes its log to a private folder of that app: `%LOCALAPPDATA%\Packages\AnthropicPBC.Claude_...\LocalCache\Local\tg-reader` (older installs: `Claude_...`). The same is expected for the speech model. The command looks there too, and in the same way for a lists folder under `%LOCALAPPDATA%` or `%APPDATA%`. It opens no other package, so check by hand if another AI app from the Store used the reader.
+A reader started by the Claude app can write its log to a private folder of that app: `%LOCALAPPDATA%\Packages\AnthropicPBC.Claude_...\LocalCache\Local\tg-reader` for the app from the Microsoft Store, and `%LOCALAPPDATA%\Packages\Claude_...\LocalCache\Local\tg-reader` for the app from the ordinary installer. The same is expected for the speech model. The command looks there too, and in the same way for a lists folder under `%LOCALAPPDATA%` or `%APPDATA%`. It opens no other package, so check by hand if another AI app from the Store used the reader.
 
-The deletion of files was checked on Windows 11 on 27 December 2026 with test files and the Store app. Not checked on a real Windows computer: the sign-out as part of this command, and the Claude app from the ordinary installer.
+The deletion of files was checked on Windows 11 on 27 December 2026 with test files, for both kinds of the app. Not checked on a real Windows computer: the sign-out as part of this command.
 
 ## Servers, WSL and containers
 

@@ -285,6 +285,14 @@ download, so another app does not wait while the text is read.
 Versions 1.13.0 and earlier do not take turns. After you update, quit and open again every
 app and session that uses the reader.
 
+### When the connection is lost
+
+From version 1.17.0 a request to Telegram that gets no answer in 40 seconds ends with "The
+connection to Telegram was lost.", and the next call can connect again. Before, such a call
+could stay open and keep the other readers waiting. Two searches differ: a search of public
+posts by words stops after 20 seconds with its own text, and `search_in_voice` lists a first
+message that never arrives as too slow, so the next part starts after it.
+
 ### Cowork
 
 A Cowork task that runs on your computer can use the reader: it starts the same
@@ -295,12 +303,13 @@ lists folder to Cowork.
 
 ## Tools
 
-The server exposes thirty-four tools. None of them changes anything in Telegram. All are
+The server exposes thirty-five tools. None of them changes anything in Telegram. All are
 read-only except `voice_model_download`, which writes the speech model files to your
-computer:
+computer. `morning_digest` keeps one small file with your answer to the morning question:
 
 - `find_chats`, `list_chats`, `read_messages`, `read_around`, `read_replies`
 - `search_chat`, `search_all_chats`, `search_public_posts`
+- `morning_digest`: what is new, in one short answer (see "Every morning")
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
@@ -329,6 +338,50 @@ which question, and its version.
 
 The command line also provides `status`, `dialogs`, `calls`, `voice`, `logout`, and
 `uninstall` (see "Remove the reader").
+
+### Every morning
+
+New in version 1.17.0. Ask "What is new in my Telegram?". Claude calls `morning_digest` and
+writes one screen. In Claude Code you can also run the prompt `morning`, which shows as a
+slash command.
+
+The digest holds, in this order:
+
+- **People:** up to 15 one-to-one chats where the other person wrote last in the last 14
+  days, with up to 3 waiting messages each. When at most 3 wait, also the message before
+  them.
+- **Voice messages** of these people: the numbers of up to 3, which `voice_text` can read.
+- **Mentions** and replies in groups without your answer in the last 7 days, also in muted
+  groups. At most 3 of one group are shown, and the rest are counted.
+- **News:** unread posts of channels that are not muted, from the last 24 hours. It shows the
+  2 newest posts of each channel, at most 200 characters of each, with a link.
+- **What is left out:** for example muted channels, bots, and other messages in groups.
+
+One call checks up to 30 groups and 30 channels and returns at most 30,000 characters. Claude
+goes on by itself for at most 3 parts. `since_hours` changes the period of the channels, and
+`channels` takes "all", "none" or the name of one Telegram folder.
+
+If the connection is lost during a call, that call shows only the reason, not what it had
+already read.
+
+After a digest, Claude can ask you once whether it should send this every morning. The
+question comes at most once in 7 days, never in a scheduled run, and never again after you
+answered "yes" or "no". The reader stores only your answer and two dates, in the file
+`morning-offer.json` in its own folder.
+
+An MCP server cannot start a conversation, so "every morning" is a scheduled task of Claude.
+After "yes", the reader gives Claude the text for the task. We did not test a scheduled run
+yet. Check these things:
+
+- Turn on "Require this computer" for the task. Without it the task runs in the cloud, and
+  the cloud cannot reach the reader. The computer must be awake, with the Claude app open.
+- Allow `morning_digest` and `voice_text` for the task. A tool set to "Always ask" can stop a
+  run that nobody watches.
+- If Claude cannot create the task from the chat, create it yourself with the text, the time
+  and these two settings.
+
+The digest sends message text to Claude, every day once the task exists. Excluded chats and
+topics follow the same rules as in the other tools, also in the counts.
 
 ### Places and shared contacts
 
@@ -979,8 +1032,8 @@ for example without internet, no file is deleted and you can run it again.
 - If you set `TG_READER_LISTS_FOLDER` only in the settings of an app, set it in the terminal
   too. Without it the command does not find your lists.
 - On Linux, if only an app sets `XDG_DATA_HOME`, set it in the terminal too.
-- On Windows, a reader started by the Claude app from the Microsoft Store writes its log to a
-  private folder of that app. The command looks there too. See the
+- On Windows, a reader started by the Claude app can write its log to a private folder of
+  that app. The command looks there too. See the
   [Windows guide](https://github.com/AirVetra/telegram-reader/blob/main/docs/windows.md).
 
 What is left to do by hand:
@@ -1001,9 +1054,11 @@ delete these by hand:
 | Speech model | `~/Library/Application Support/tg-reader` | `%LOCALAPPDATA%\tg-reader` | `~/.local/share/tg-reader` (`$XDG_DATA_HOME/tg-reader` if you set it) |
 | Call log | `~/Library/Logs/tg-reader` | `%LOCALAPPDATA%\tg-reader\Logs` | `~/.local/state/tg-reader` |
 | Lock files | in the two folders above | `%USERPROFILE%\.tg-reader` | `~/.local/share/tg-reader` |
+| Answer to the morning question (`morning-offer.json`) | `~/Library/Application Support/tg-reader` | `%USERPROFILE%\.tg-reader` | `~/.local/share/tg-reader` |
 
-On Windows with the Claude app from the Microsoft Store, also delete `Local\tg-reader` in
-`%LOCALAPPDATA%\Packages\AnthropicPBC.Claude_...\LocalCache` (older installs: `Claude_...`).
+On Windows with the Claude desktop app, also delete `Local\tg-reader` in
+`%LOCALAPPDATA%\Packages\AnthropicPBC.Claude_...\LocalCache` (app from the Microsoft Store) or
+`%LOCALAPPDATA%\Packages\Claude_...\LocalCache` (ordinary installer).
 If your lists folder is under `%LOCALAPPDATA%` or `%APPDATA%`, a private copy can be there
 too, under `Local` or `Roaming`.
 

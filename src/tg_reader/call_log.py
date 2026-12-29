@@ -157,6 +157,7 @@ ERROR: frozenset[type[BaseException]] = frozenset(
         errors.StoredSessionDamaged,
         errors.Offline,
         errors.NotAnswering,
+        errors.Unanswered,
         errors.FloodWait,
         errors.LongWait,
         errors.FoldersUnreadable,

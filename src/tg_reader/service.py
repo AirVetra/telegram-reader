@@ -3991,7 +3991,9 @@ async def _more_after_closed(
 ) -> bool:
     """Spec 065, review mode: the closing lines must not show posts of closed chats, also
     when they are just beyond a small page. One further page (no free search) says whether
-    anything but closed posts follows; when it cannot say, there may be more.
+    anything but closed posts follows; when it cannot say, there may be more. Except when the
+    page may not be asked for because it may count as a search (spec 069): the next part
+    would be refused, so none is promised.
     """
     try:
         page, _ = await waiter.call(
@@ -4001,7 +4003,9 @@ async def _more_after_closed(
         raise SignInInvalid("SignInInvalid") from exc
     except _SIGN_IN_ERRORS:
         raise
-    except (TgError, _MayCountAsSearch):
+    except _MayCountAsSearch:
+        return False
+    except TgError:
         return True  # the posts found stay; the next part can look again
     closed = all(_gate_closed(ctx.access, hit.chat, joined) for hit in page.hits)
     return not (closed and (page.exhausted or page.next_cursor in (None, cursor)))

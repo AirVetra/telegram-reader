@@ -22,7 +22,7 @@ from mcp.types import CallToolResult
 from telethon import types
 from test_read_messages import text_of, utc_zone  # noqa: F401 - autouse fixture
 
-from tg_reader import secrets_store
+from tg_reader import errors, secrets_store
 from tg_reader.errors import (
     ApiKeysRejected,
     FloodWait,
@@ -677,7 +677,7 @@ async def test_errors_and_logs_never_hold_the_words(caplog: pytest.LogCaptureFix
 REPEAT = (
     "Showing this part needs the first search again, and Telegram would count it as another "
     "free search, so nothing was searched. {left}If you want to see more, start a new search "
-    "with a smaller limit."
+    "with a smaller limit{when}; it may use another free search and show the same posts first."
 )
 
 
@@ -702,7 +702,9 @@ async def test_a_repeat_that_is_not_free_is_not_sent(remains: int) -> None:
     mark = await cut_mark(fake)
     fake.quota = PostsQuota(10, remains, False, NEXT_FREE)
     text = error_of(await search(serve(fake), next_part=mark))
-    assert text == REPEAT.format(left=f"Free word searches left today: {remains} of 10. ")
+    when = "" if remains else " when a free search is available again"
+    left = f"Free word searches left today: {remains} of 10. "
+    assert text == REPEAT.format(left=left, when=when)
     assert requests(fake) == [] and questions(fake) == 1
 
 
@@ -897,7 +899,7 @@ MAY_COUNT = (
 PART_MAY_COUNT = (
     "Showing this part needs a request that Telegram may count as another free search, so "
     "nothing was searched. Free word searches left today: 9 of 10. If you want to see more, "
-    "start a new search."
+    "start a new search; it may use another free search and show the same posts first."
 )
 
 
@@ -913,6 +915,18 @@ class Weak(Sliced):
             return page
         weak = PostsCursor(following.rate, empty_peer(), following.offset_id)
         return replace(page, next_cursor=weak)
+
+
+PART_NONE_LEFT = (
+    "Showing this part needs a request that Telegram may count as another free search, so "
+    "nothing was searched. Free word searches left today: 0 of 10. If you want to see more, "
+    "start a new search when a free search is available again; it may use another free search "
+    "and show the same posts first."
+)
+
+
+def test_with_no_free_search_left_the_advice_is_to_wait() -> None:
+    assert errors.position_would_count(0, 10) == PART_NONE_LEFT
 
 
 NOT_FREE = PostsQuota(10, 9, False, None)
@@ -971,4 +985,5 @@ async def test_the_look_beyond_the_page_asks_before_a_weak_position(tmp_path: Pa
     path = lists(tmp_path, opened="mode: review\n")
     text = text_of(await search(serve(fake, path), limit=2))
     assert len(requests(fake)) == 1 and questions(fake) == 2
-    assert next_mark(text) is not None  # it may be more; the next part asks again
+    # spec 069: the next part would be refused, so no line promises it
+    assert next_mark(text) is None

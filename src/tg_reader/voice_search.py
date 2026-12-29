@@ -25,6 +25,7 @@ from tg_reader.errors import (
     Offline,
     SignInInvalid,
     TgError,
+    Unanswered,
     VoiceUnavailable,
 )
 from tg_reader.file_search import cursor_of, words_of
@@ -353,6 +354,13 @@ class _Run:
                 self.passed = True
                 self.not_searched.append(Skipped(number, errors.PASSED_IN_SEARCH))
                 return True
+            # The request limit (40 s) ends before the time of the call, so this is the same
+            # rule as for a first message that is too slow (spec 069). The client is closed,
+            # so the call ends here and the next one starts after this message.
+            if first and isinstance(exc, Unanswered):
+                self.not_searched.append(Skipped(number, TOO_SLOW))
+                self.older_than = number
+                return False
             self.stop(exc, number + 1)
             return False
         except TgError:

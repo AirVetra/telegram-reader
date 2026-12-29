@@ -20,6 +20,7 @@ from tg_reader import (
     connection_lock,
     errors,
     known_chats,
+    morning_offer,
     platforms,
     secrets_store,
     voice_model,
@@ -167,6 +168,10 @@ def _places() -> list[Place]:
     """Every place the reader writes to, from the modules that write there."""
     lock = connection_lock.default_path()
     places = [Place(SERVICE_FILES, lock.parent, (lock.name, connection_lock.PRESENCE_NAME))]
+    offer = morning_offer.path()
+    for folder in _copies(offer.parent):  # spec 069: the answer to the morning offer
+        place = Place(SERVICE_FILES, folder, (offer.name,), prefix=morning_offer.TMP_PREFIX)
+        places.append(place)
     for log in _copies(call_log.default_folder()):
         places.append(Place(LOG, log, call_log.FILE_NAMES))
         places.append(Place(SERVICE_FILES, log, (call_log.LOCK_NAME, secrets_store.LOCK_NAME)))

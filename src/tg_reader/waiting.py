@@ -305,6 +305,7 @@ class MentionsResult:
     now: datetime.datetime
     capped: int = 0  # checked groups with more mention results than the page cap (spec 054)
     wait: str | None = None  # the time of a long wait that ended the checks
+    miscounted: int = 0  # checked groups with a count that was too low (spec 069)
     topics_left: tuple[ChatInfo, int] | None = None  # a group cut inside, topics not checked
     period_start: datetime.datetime | None = None  # of this call, counted from the first part
     min_waiting_hours: int | None = None
@@ -487,7 +488,7 @@ async def unanswered_mentions(
 
         me = ctx.me
         pending: list[tuple[ChatInfo, MessageInfo]] = []
-        capped = 0
+        capped = miscounted = 0
         requested = failed = not_yet = 0
         handled: ChatInfo | None = None
         next_from = None
@@ -511,7 +512,7 @@ async def unanswered_mentions(
                 break
             requested += 1
             try:
-                hits, cut = await _collect_group_mentions(ctx, waiter, group, start, me)
+                hits, cut, low = await _collect_group_mentions(ctx, waiter, group, start, me)
                 if hits:
                     open_ones, complete, unchecked, wait = await _unanswered_in(
                         ctx, waiter, group, hits, over_inside
@@ -520,12 +521,13 @@ async def unanswered_mentions(
                         topics_left = (group, unchecked)
                     if not complete:
                         failed += 1
-                        cut = False  # the group is named once, as not checked
+                        cut = low = False  # the group is named once, as not checked
                     # Without topics, an answered mention means every older one is answered too.
                     if not group.forum and len(open_ones) < len(hits):
-                        cut = False
+                        cut = low = False
                     pending.extend((group, m) for m in open_ones)
                 capped += cut
+                miscounted += low
             except LongWait as exc:
                 if requested == 1:
                     raise  # nothing of this part was checked: the usual wait text
@@ -564,6 +566,7 @@ async def unanswered_mentions(
         defaults,
         now,
         capped=capped,
+        miscounted=miscounted,
         wait=wait,
         topics_left=topics_left,
         period_start=start,
@@ -587,13 +590,14 @@ async def _collect_group_mentions(
     chat: ChatInfo,
     start: datetime.datetime,
     me: Me,
-) -> tuple[list[MessageInfo], bool]:
+) -> tuple[list[MessageInfo], bool, bool]:
     """The mention hits of one group, newest first, at most `MAX_MENTION_PAGES_PER_GROUP`
     pages of `MENTION_PAGE`. A hit is dropped when it is older than `start` (and paging
     stops there), when it is the owner's own message or a service message, or when it is in
     an excluded topic (defence in depth: the reader already applies `chat.allows`).
-    The flag is true when the page cap ended the paging and Telegram counts more matches than
-    the pages hold."""
+    The first flag is true when the page cap ended the paging, unless Telegram counts exactly
+    as many matches as the pages held. The second is true when a short page ended it although
+    the pages held more than Telegram counted."""
     readable = ctx.access.check(chat)
     found: list[MessageInfo] = []
     seen: set[int] = set()
@@ -626,13 +630,17 @@ async def _collect_group_mentions(
                 continue
             found.append(message)
         following = paging.step(page.next_offset_id, page.received, page.total, MENTION_PAGE)
-        if older or following is None:
+        if older:
             break
+        if following is None:
+            # A count below what the pages held is wrong, so more may exist.
+            return found, False, paging.total is not None and paging.total < paging.received
         offset = following
     else:
         # `paging.total` is the count of the first page: a later one may count from its start.
-        return found, paging.total is None or paging.total > paging.received
-    return found, False
+        # A count below what the full pages held is wrong, so more may exist.
+        return found, paging.total != paging.received, False
+    return found, False, False
 
 
 async def _unanswered_in(
@@ -787,7 +795,7 @@ def unanswered_mentions_answer(result: MentionsResult, with_text: bool = False) 
     lines. `with_text` (spec 058): under each line, the message as `read_messages` shows it."""
     notes = _closing_notes(result)
     if not result.lines:
-        unchecked = result.not_yet or result.failed or result.capped
+        unchecked = result.not_yet or result.failed or result.capped or result.miscounted
         if result.topics_left is not None:  # no "nothing found" text; the line names a group
             return Answer("\n".join([header(), *notes]), 0)
         if result.continued and not unchecked:
@@ -826,6 +834,8 @@ def _closing_notes(result: MentionsResult) -> list[str]:
     notes = []
     if result.capped:
         notes.append(errors.capped_mention_groups(result.capped))
+    if result.miscounted:
+        notes.append(errors.miscounted_mention_groups(result.miscounted))
     if result.failed:
         notes.append(errors.could_not_check(result.failed))
     if result.topics_left is not None and result.period_start is not None:

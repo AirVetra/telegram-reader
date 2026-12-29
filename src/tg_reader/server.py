@@ -41,6 +41,8 @@ from tg_reader import (
     file_search,
     formatting,
     link_input,
+    morning,
+    morning_offer,
     reactions,
     safe_log,
     secrets_store,
@@ -1795,6 +1797,82 @@ def build_server(
                 _log.exception("Unexpected error in unanswered_mentions")
                 raise
         return answer.text
+
+    @server.tool(annotations=_READ_ONLY, structured_output=False)
+    async def morning_digest(
+        since_hours: Annotated[
+            int | None,
+            Field(description="The period of the channels, 1 to 168 hours, 24 by default."),
+        ] = None,
+        channels: Annotated[
+            str | None,
+            Field(description='"all" (default), "none", or the name of one Telegram folder.'),
+        ] = None,
+        continue_from: Annotated[
+            str | None,
+            Field(
+                description=(
+                    'The value of the last "To go on" line, for the next part; keep the other '
+                    "inputs as they were (optional)."
+                )
+            ),
+        ] = None,
+        scheduled: Annotated[
+            bool,
+            Field(description="True when a scheduled task calls: then no offer is shown."),
+        ] = False,
+        offer: Annotated[
+            str | None,
+            Field(
+                description=(
+                    '"yes" or "no": only stores the answer of the person to the offer of a '
+                    "morning task, and sends nothing to Telegram (optional)."
+                )
+            ),
+        ] = None,
+        for_duet: Annotated[
+            bool,
+            Field(
+                description=(
+                    'True adds "You wait for" and the text of the short hand-over note (optional).'
+                )
+            ),
+        ] = False,
+    ) -> str | CallToolResult:
+        """What is new in the owner's Telegram, short, in one call; the right tool for "what is new?" and for a morning digest. It holds: the one-to-one chats where the other person wrote last in the last 14 days, up to 15 chats with up to 3 waiting messages and the message before them; the mentions and replies in groups without an answer in the last 7 days, with their text, muted groups too, 30 groups per call; the voice messages of the waiting people, at most 3, with their numbers for `voice_text`; the unread posts of channels that are not muted, the 2 newest of each channel, cut at 200 characters, 30 channels per call; and always what is left out. People come first, and channels get only the room that is left. Use `waiting_chats`, `unanswered_mentions` or `unread_chats` for one of these in full. Write one screen: who waits, mentions, news. Judge from the text whether somebody still waits, and say that this is your reading. Merge the same news of several channels. While a "To go on" line is there, go on by yourself, at most 3 parts, then say what is left. When the answer ends with an offer, ask it once, and store the answer with `offer`; the answer "yes" returns the text of the scheduled task. It never sends, edits, deletes or marks anything as read; excluded chats are never listed or counted. The answer has at most 30,000 characters."""  # noqa: E501
+        note = _note()
+        today = server._now().date()  # noqa: SLF001 - our own server
+        try:
+            if offer is not None:  # no Telegram request and no sign-in
+                answered = morning.validate_offer(
+                    offer, since_hours, channels, continue_from, scheduled
+                )
+                return morning_offer.offer_answer(answered, for_duet, today)
+            query = morning.validate(since_hours, channels, continue_from, for_duet, scheduled)
+            async with lock:
+                waiter = FloodWaiter(sleep, _log.warning)
+                result = await morning.morning_digest(
+                    query, client_factory, waiter, exclusion_path, cache, clock=clock
+                )
+                offered = not scheduled and query.cursor is None and morning_offer.claim(today)
+                answer = morning.morning_answer(
+                    result, offer=offered, speech_ready=engine.problem() is None
+                )
+                note.shown = answer.shown
+        except ApiKeysRejected as exc:
+            note.error = type(exc)
+            return _error(service.reject_stored_keys(exc.keys))
+        except TgError as exc:
+            note.error = type(exc)
+            return _error(errors.mcp_message_for(exc))
+        except Exception:
+            _log.exception("Unexpected error in morning_digest")
+            raise
+        return answer.text
+
+    @server.prompt(name="morning", description="What is new in my Telegram: a short digest.")
+    def morning_prompt() -> str:
+        return morning_offer.PROMPT_TEXT
 
     @server.tool(annotations=_READ_ONLY, structured_output=False)
     async def status() -> str | CallToolResult:

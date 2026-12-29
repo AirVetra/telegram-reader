@@ -13,6 +13,7 @@ Most tools need a chat number. Get it first:
 A t.me message link works as `chat`.
 
 Which tool answers which question:
+- What is new? morning_digest.
 - What did I miss? unread_chats (per_chat 5 adds the messages); folder_digest for one folder.
 - Who waits for me, and for whom do I wait? waiting_chats (per_chat 3 adds the messages); unanswered_chats and sent_chats give one side each.
 - Where was I mentioned in a group and did not answer? unanswered_mentions.

@@ -442,11 +442,13 @@ _AT_NAME = re.compile(r"(?<![a-z0-9_])@([a-z0-9_]+)")
 _WRITTEN_NUMBER = re.compile(
     r"(?:(?<![a-z0-9])(c/|channel=|chat_id=)|(?<![0-9])-100)([0-9]{1,15})(?![0-9])"
 )
-# Where an address writes the number of a person or a bot: "id=N", "user_id=N", "bot_id=N",
-# and "#N" directly after the address of a web app.
+# Where an address writes the number of a person or a bot: "id=N", "user_id=N", "userid=N",
+# "bot_id=N", each also as "=+N", and after the "#" of a web app: "#N" or the old "#/im?p=uN".
+# The web app may have a path and a query before its "#".
 _PERSON_NUMBER = re.compile(
-    r"(?:(?<![a-z0-9_])(?:user_|bot_)?id="
-    r"|(?<![a-z0-9])web\.telegram\.org(?:/[akz])?/?#)([0-9]{1,15})(?![0-9])"
+    r"(?:(?<![a-z0-9_])(?:user_?|bot_)?id=\+?"
+    r"|(?<![a-z0-9])web[akz]?\.telegram\.org(?:/[^\s\"'<>#]*)?#/?(?:im\?p=u)?)"
+    r"([0-9]{1,15})(?![0-9])"
 )
 _OTHER_SCHEME = re.compile(r"(?i)[a-z][a-z0-9+.-]*:(?![0-9])")
 

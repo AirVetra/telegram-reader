@@ -123,6 +123,26 @@ async def test_no_note_when_there_are_exactly_300(tmp_path: Path) -> None:
     assert pages == 3
 
 
+@pytest.mark.parametrize("total", [0, 120, 299])
+async def test_a_count_lower_than_what_was_read_gives_the_note(tmp_path: Path, total: int) -> None:
+    """Three full pages with a count below them: the count is wrong, so more may exist."""
+    secrets_store.save(CREDS)
+    fake = scene()
+    fake.dialogs = [BOOKS]
+    fake.mentions_hits[BOOKS.chat_id] = _hits(450)
+    fake.messages[BOOKS.chat_id] = _hits(450)
+    page_of = fake.mentions_page
+
+    async def counted_too_low(chat: access.Readable, **asked: Any) -> MentionsPage:
+        return dataclasses.replace(await page_of(chat, **asked), total=total)
+
+    fake.mentions_page = counted_too_low  # type: ignore[method-assign]
+
+    answer = await call(serve(fake, tmp_path), "unanswered_mentions", limit=5)
+
+    assert answer.splitlines()[-2:] == ["295 more mentions.", errors.capped_mention_groups(1)]
+
+
 async def test_no_note_in_a_group_where_a_mention_looked_at_is_answered(tmp_path: Path) -> None:
     answer, _ = await _ask(tmp_path, _hits(450), own=_own(900))
 

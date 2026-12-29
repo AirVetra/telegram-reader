@@ -31,6 +31,7 @@ from voice_search_world import (
 from tg_reader import call_log, errors, platforms, secrets_store, voice, voice_search
 from tg_reader.errors import FloodWait, Offline, SessionEnded
 from tg_reader.formatting import header
+from tg_reader.telegram import reader
 from tg_reader.telegram.models import Content
 
 MADE_HERE = "Voice text was made on this computer and may contain errors."
@@ -725,3 +726,34 @@ async def test_the_end_of_a_range_is_rounded_up(tmp_path: Path) -> None:
     say(fake, engine, 1, total=64.2, pieces=((64.2, "the deposit"),), duration=65)
     _, text = await search(fake, engine, tmp_path)
     assert "  between 0:00 and 1:05 of the recording:" in text.splitlines()
+
+
+def reader_error(cause: BaseException) -> Exception:
+    """What the real reader raises when `cause` ends a request (spec 069)."""
+    gone = reader._ConnectionGone()
+    gone.__cause__ = cause
+    error = reader.translate(gone)
+    assert error is not None
+    return error
+
+
+async def test_a_first_message_that_never_arrives_is_passed(tmp_path: Path) -> None:
+    fake, engine = world()
+    say(fake, engine, 1, "the deposit")
+    say(fake, engine, 2)
+    fake.files[(ANNA.chat_id, 2)] = FakeFile(b"audio-2", fail=reader_error(TimeoutError()))
+    is_error, text = await search(fake, engine, tmp_path)
+    assert not is_error, text
+    assert "Not searched: message 2 (it took too long)." in text.splitlines()
+    assert older_than(text) == 2 and errors.SEARCH_STOPPED_OFFLINE not in text
+    is_error, again = await search(fake, engine, tmp_path, older_than=2)
+    assert not is_error and "#1  " in again
+
+
+async def test_a_first_message_with_a_dropped_connection_is_not_passed(tmp_path: Path) -> None:
+    fake, engine = world()
+    say(fake, engine, 2)
+    error = reader_error(ConnectionError("dropped"))
+    fake.files[(ANNA.chat_id, 2)] = FakeFile(b"audio-2", fail=error)
+    is_error, text = await search(fake, engine, tmp_path)
+    assert is_error and text.endswith(errors.CONNECTION_LOST), text
