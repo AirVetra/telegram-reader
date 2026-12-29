@@ -347,7 +347,7 @@ async def test_a_message_larger_than_stated_at_the_end_of_the_limit_is_kept_for_
 async def test_a_message_cut_by_the_end_of_the_call_is_first_in_the_next(tmp_path: Path) -> None:
     fake, engine = world()
     say(fake, engine, 1, "the deposit", cost=5)
-    part = Spoken("the deposit", cost=40, part="the deposit", done=20, total=30)
+    part = Spoken("the deposit", cost=20, part="the deposit", done=20, total=30)
     say(fake, engine, 2, script=part)
     say(fake, engine, 3, cost=30)
     server = server_of(fake, engine, lists(tmp_path))
@@ -689,7 +689,7 @@ async def test_an_ended_sign_in_stops_the_call_and_drops_the_text(tmp_path: Path
 async def test_a_wait_before_a_later_message_is_not_counted(tmp_path: Path) -> None:
     fake, engine = world()
     say(fake, engine, 1, "the deposit", cost=10)
-    say(fake, engine, 2, cost=40)
+    say(fake, engine, 2, cost=20)
     server = server_of(fake, engine, lists(tmp_path), waits_pass=True)
     fake.sequences["fetch_file"] = [None, FloodWait(30)]  # type: ignore[list-item]
     _, text = await search(fake, engine, tmp_path, server=server)

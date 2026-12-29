@@ -244,6 +244,17 @@ class ChatFacts:
     marks: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class PersonFacts:
+    """The facts of one person (spec 071). There is no field for the phone number, the online
+    status, the birthday and the other facts that the card leaves out: the reader drops them."""
+
+    about: str = ""  # the bio
+    contact: bool | None = None  # None: the answer does not say
+    marks: tuple[str, ...] = ()
+    usernames: tuple[str, ...] | None = None  # None: the answer does not say
+
+
 @dataclass(frozen=True, slots=True)
 class PublicChat:
     """A public group or channel found by words (spec 062)."""

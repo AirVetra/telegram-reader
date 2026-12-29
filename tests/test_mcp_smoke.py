@@ -11,4 +11,4 @@ def test_serve_starts_with_empty_lists_and_lists_34_tools() -> None:
     done = subprocess.run(  # noqa: S603 - our own script
         [sys.executable, str(SCRIPT)], capture_output=True, text=True, timeout=90
     )
-    assert (done.returncode, done.stdout) == (0, "tools: 35\n"), done.stderr
+    assert (done.returncode, done.stdout) == (0, "tools: 37\n"), done.stderr

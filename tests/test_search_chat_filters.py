@@ -297,8 +297,9 @@ async def test_budget_stop_returns_what_it_has_and_the_moment_it_reached(
     fake.on_scan = lambda: setattr(clock, "now", clock.now + 6.0)  # 6, 12, 18 s
     five_messages(fake)
     answer = await budgeted(fake, clock, since_hours=3)
-    assert ids(answer) == [5, 4, 3]
-    assert last_moment(answer) == "2026-11-24 11:13:00"
+    # Spec 059: the second of the last message looked at goes whole to the next part.
+    assert ids(answer) == [5, 4]
+    assert last_moment(answer) == "2026-11-24 11:13:01"
 
 
 async def test_budget_does_not_count_waits(fake: FakeTelegram) -> None:
@@ -330,8 +331,16 @@ async def test_before_alone_has_the_budget(fake: FakeTelegram) -> None:
     fake.on_scan = lambda: setattr(clock, "now", clock.now + 20.0)
     five_messages(fake)
     answer = await budgeted(fake, clock, before="2026-11-24 12:00:00")
-    assert ids(answer) == [5]
-    assert last_moment(answer) == "2026-11-24 11:15:00"
+    # Spec 059: the second of the one message looked at goes whole to the next part.
+    assert ids(answer) == []
+    assert answer.startswith(
+        "No messages found in time; ask for results before 2026-11-24 11:15:01"
+    )
+    # That part stops inside the second again, so it says so and goes on before it.
+    part = await budgeted(fake, clock, before="2026-11-24 11:15:01")
+    assert ids(part) == [5]
+    assert "Some messages of 2026-11-24 11:15:00 were not looked at." in part
+    assert last_moment(part) == "2026-11-24 11:15:00"
 
 
 async def test_scan_cap_stops_with_the_closing_line(
@@ -340,8 +349,8 @@ async def test_scan_cap_stops_with_the_closing_line(
     monkeypatch.setattr(service, "MAX_SCANNED", 2)
     five_messages(fake)
     answer = await budgeted(fake, Clock(), since_hours=3)
-    assert ids(answer) == [5, 4]
-    assert last_moment(answer) == "2026-11-24 11:14:00"
+    assert ids(answer) == [5]
+    assert last_moment(answer) == "2026-11-24 11:14:01"
 
 
 def stopped(messages: tuple[MessageInfo, ...], scanned_until: datetime.datetime) -> str:
@@ -813,7 +822,7 @@ async def test_a_one_to_one_search_that_looks_too_long_and_finds_nothing_says_so
     )
     answer = formatting.search_chat_text(result)
     assert answer == (
-        "No messages found in time; ask for results before 2026-11-24 11:13:00, "
+        "No messages found in time; ask for results before 2026-11-24 11:13:01, "
         "or use more exact words or a shorter period."
     )
 
@@ -833,7 +842,7 @@ async def test_a_sender_search_stops_at_the_scan_cap_when_nothing_matches(
         sender="@anna_test",
     )
     assert formatting.search_chat_text(result).startswith(
-        "No messages found in time; ask for results before 2026-11-24 11:14:00"
+        "No messages found in time; ask for results before 2026-11-24 11:14:01"
     )
 
 

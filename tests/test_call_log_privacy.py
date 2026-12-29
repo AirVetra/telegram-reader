@@ -22,7 +22,7 @@ from call_log_world import (
     read_log,
     scene,
 )
-from fakes import unread_chat
+from fakes import FAKE_USER_ID, unread_chat
 
 from tg_reader.access import FolderRule
 from tg_reader.call_log import LINE_PATTERN
@@ -251,3 +251,32 @@ async def test_list_chats_draft_text_log_line_has_the_count_only(
 
     assert read_log(folder) == [line("list_chats", "-", 1, "ok")]
     assert "zebracanary" not in "\n".join(r.getMessage() for r in caplog.records)
+
+
+async def test_my_messages_log_line_has_the_count_only(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Spec 059, AC-15: the tool, the number of shown messages and the outcome; no file and no
+    log line holds a text or a name."""
+    recent = datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=1)
+    fake = scene()
+    fake.dialogs.append(unread_chat(7771, ChatKind.PERSON, "Promise Canary", last=recent))
+    owner = ChatInfo(FAKE_USER_ID, ChatKind.PERSON, "Test User", None, False)
+    fake.messages[7771] = [replace(msg(3, "canaryword three", owner), date=recent)]
+    caplog.set_level(logging.DEBUG)
+    server, folder = logged_server(fake, tmp_path, steady_clock=True)
+
+    is_error, text = await call(server, "my_messages", chats=[7771, 8888])
+    assert not is_error
+    assert "canaryword three" in text
+    await call(server, "my_messages", chat_type="canaryword")
+
+    stamp = "2026-12-18 14:03:22 | "
+    assert read_log(folder) == [
+        f"{stamp}my_messages | - | 1 | ok",
+        f"{stamp}my_messages | - | 0 | refused",
+    ]
+    places = file_texts(tmp_path)
+    places += [record.getMessage() for record in caplog.records]
+    planted = ("canaryword", "Promise Canary", "7771", "8888")
+    assert [word for word in planted if any(word in place for place in places)] == []

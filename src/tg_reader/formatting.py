@@ -71,6 +71,7 @@ from tg_reader.telegram.models import (
     PollVote,
     ReactionCountFacts,
     TopicInfo,
+    TopicLabel,
 )
 from tg_reader.top_posts import TopResult
 
@@ -81,6 +82,7 @@ FORWARDED_FROM = "forwarded from"
 INDENT = "  "
 MAX_TEXT = 2000
 DRAFT_TEXT = 500  # characters of one unsent draft (spec 060)
+SHORT_TEXT = 300  # characters of one short line (spec 059)
 MAX_ANSWER = 40_000
 MAX_TRACK_WORDS = 60  # characters of a sound track's title or language (spec 049)
 _MAX_RICH_BLOCK = MAX_ANSWER - 1000  # room for the header and the lines around one block
@@ -523,8 +525,7 @@ def message_block(
         sender += f" (@{clean_name(msg.sender_username)})"
     lines = [f"#{msg.id}{SEPARATOR}{when}{SEPARATOR}{sender}"]
     if msg.topic is not None:  # spec 018: a forum group's message only
-        name = display_name(msg.topic.name or "") or None  # a blank name shows the number only
-        lines.append(errors.topic_label(name, msg.topic.number))
+        lines.append(_topic_line(msg.topic))
     body = message_body(msg, full_text, cut_links, max_text, comment)
     block = "\n".join([*lines, body])
     over = len(block) - _MAX_RICH_BLOCK
@@ -534,6 +535,61 @@ def message_block(
         shorter = replace(msg, text=msg.text[:keep] + SHORTENED, rich_incomplete=True)
         return message_block(shorter, full_text=True, comment=comment)
     return block
+
+
+def _topic_line(topic: TopicLabel) -> str:
+    name = display_name(topic.name or "") or None  # a blank name shows the number only
+    return errors.topic_label(name, topic.number)
+
+
+def _origin_lines(msg: MessageInfo, comment: bool = False) -> list[str]:
+    """What the message answers and where it was forwarded from."""
+    lines = []
+    if msg.reply_to is not None:
+        lines.append(f"reply to {'comment ' if comment else ''}{msg.reply_to}")
+    if msg.forward:
+        lines.append(_forward_line(msg.forward))
+    return lines
+
+
+def _content_lines(msg: MessageInfo, text: str) -> list[str]:
+    """The label and `text` (cleaned and cut by the caller), or the poll or checklist."""
+    if msg.poll is not None:
+        # The poll lines carry their own indent; a caption, if any, follows on its own lines.
+        lines = readable.poll_lines(msg.media_label or "", msg.poll)
+    elif msg.checklist is not None:  # spec 061, as the poll lines
+        lines = readable.checklist_lines(msg.media_label or "", msg.checklist)
+    else:
+        body = " ".join(part for part in (message_label(msg), text) if part)
+        return [INDENT + line for line in body.split("\n")] if body else []
+    if text:
+        lines.extend(INDENT + line for line in text.split("\n"))
+    return lines
+
+
+def short_line(msg: MessageInfo) -> str:
+    """One message on one line (spec 059): the number, the time, what it answers or forwards,
+    the topic, the text cut at `SHORT_TEXT`, and the addresses behind words. No sender, no
+    reactions and no message link."""
+    when = msg.date.astimezone().strftime("%Y-%m-%d %H:%M")
+    text = clean_text(msg.text)
+    cut = len(text) > SHORT_TEXT
+    if cut:
+        text = text[:SHORT_TEXT] + SHORTENED
+    parts = [f"#{msg.id}", when, *_origin_lines(msg)]
+    if msg.topic is not None:
+        parts.append(_topic_line(msg.topic))
+    body = " ".join(s for line in _content_lines(msg, text) if (s := line.strip()))
+    if (msg.poll or msg.checklist) and len(body) > SHORT_TEXT:
+        body = body[:SHORT_TEXT] + SHORTENED
+    if body:
+        parts.append(body)
+    empty = not text and not message_label(msg)
+    parts.extend(_rich_notes(msg, empty=empty, cut=cut, comment=False))
+    if links := link_lines(msg.links):
+        parts.append(" ".join(links))
+    # Two spaces part the fields, so no text of the message may hold two.
+    return SEPARATOR.join(" ".join(words) for part in parts if (words := part.split()))
 
 
 def message_label(msg: MessageInfo) -> str:
@@ -557,29 +613,13 @@ def message_body(
     """The lines of `message_block` after the number, time, sender and topic (spec 058).
     `scheduled` (spec 062): the message is not in the chat yet, so there is no link line and
     no pointer to `read_around`."""
-    lines: list[str] = []
-    if msg.reply_to is not None:
-        lines.append(f"reply to {'comment ' if comment else ''}{msg.reply_to}")
-    if msg.forward:
-        lines.append(_forward_line(msg.forward))
+    lines = _origin_lines(msg, comment)
     text = clean_text(msg.text)
     cut = not full_text and len(text) > max_text
     if cut:
         text = text[:max_text] + SHORTENED
     label = message_label(msg)
-    if msg.poll is not None:
-        # The poll lines carry their own indent; a caption, if any, follows on its own lines.
-        lines.extend(readable.poll_lines(msg.media_label or "", msg.poll))
-        if text:
-            lines.extend(INDENT + line for line in text.split("\n"))
-    elif msg.checklist is not None:  # spec 061, as the poll lines
-        lines.extend(readable.checklist_lines(msg.media_label or "", msg.checklist))
-        if text:
-            lines.extend(INDENT + line for line in text.split("\n"))
-    else:
-        body = " ".join(part for part in (label, text) if part)
-        if body:
-            lines.extend(INDENT + line for line in body.split("\n"))
+    lines.extend(_content_lines(msg, text))
     if msg.tags:  # only the tag search fills them (spec 024)
         lines.append(INDENT + "Tags: " + ", ".join(msg.tags))
     lines.extend(

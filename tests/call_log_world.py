@@ -27,9 +27,11 @@ ACTIONS = (
     "morning_digest",  # spec 069
     "search_public_chats",  # spec 062
     "chat_info",  # spec 062
+    "person_info",  # spec 071
     "read_messages",
     "search_chat",
     "search_all_chats",
+    "my_messages",  # spec 059
     "search_public_posts",
     "unread_chats",
     "unanswered_chats",

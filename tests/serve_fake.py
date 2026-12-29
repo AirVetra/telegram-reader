@@ -1352,12 +1352,14 @@ def main() -> None:
                 "waiting_chats",  # spec 028
                 "unanswered_mentions",  # spec 031
                 "folder_digest",  # spec 034
+                "my_messages",  # spec 059
                 "search_in_files",  # spec 052
                 "search_in_voice",  # spec 057
                 "scheduled_messages",  # spec 062
                 "morning_digest",  # spec 069
                 "search_public_chats",  # spec 062
                 "chat_info",  # spec 062
+                "person_info",  # spec 071
             }
         ),
     )  # fmt: skip

@@ -280,7 +280,10 @@ Try again in a moment." Calls that queue inside one reader each count their own 
 so the last one can answer much later.
 
 From version 1.13.2 `voice_text` and `attachment_text` give up their turn after the last
-download, so another app does not wait while the text is read.
+download, so another app does not wait while the text is read. From version 1.18.0 one call
+of `search_in_files` or `search_in_voice` is shorter: about 35 seconds, and before it was 60.
+Another app waits less. A long first voice message can still take up to 60 seconds. A long search then
+needs more calls.
 
 Versions 1.13.0 and earlier do not take turns. After you update, quit and open again every
 app and session that uses the reader.
@@ -303,13 +306,15 @@ lists folder to Cowork.
 
 ## Tools
 
-The server exposes thirty-five tools. None of them changes anything in Telegram. All are
+The server exposes thirty-seven tools. None of them changes anything in Telegram. All are
 read-only except `voice_model_download`, which writes the speech model files to your
 computer. `morning_digest` keeps one small file with your answer to the morning question:
 
 - `find_chats`, `list_chats`, `read_messages`, `read_around`, `read_replies`
 - `search_chat`, `search_all_chats`, `search_public_posts`
 - `morning_digest`: what is new, in one short answer (see "Every morning")
+- `my_messages`: your own messages of a period, chat by chat (see "What you wrote, and to
+  whom")
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
@@ -323,6 +328,8 @@ computer. `morning_digest` keeps one small file with your answer to the morning 
 - `voice_model_download`, `voice_model_status`: start that download after you say yes,
   and show whether the model is ready
 - `chat_info`: facts about one group or channel
+- `person_info`: who one person is, with the bio and the groups you share (see "Who is this
+  person")
 - `search_public_chats`: finds public groups and channels by words
 - `scheduled_messages`: your scheduled messages and reminders
 - `message_reactions`: who reacted to one message, with which reaction and when
@@ -361,8 +368,8 @@ One call checks up to 30 groups and 30 channels and returns at most 30,000 chara
 goes on by itself for at most 3 parts. `since_hours` changes the period of the channels, and
 `channels` takes "all", "none" or the name of one Telegram folder.
 
-If the connection is lost during a call, that call shows only the reason, not what it had
-already read.
+If the connection is lost during a call, the answer keeps what was already read and says that
+the rest is missing (from version 1.18.0).
 
 After a digest, Claude can ask you once whether it should send this every morning. The
 question comes at most once in 7 days, never in a scheduled run, and never again after you
@@ -382,6 +389,28 @@ yet. Check these things:
 
 The digest sends message text to Claude, every day once the task exists. Excluded chats and
 topics follow the same rules as in the other tools, also in the counts.
+
+### What you wrote, and to whom
+
+New in version 1.18.0. Ask "What did I promise this week, and to whom?". Claude calls
+`my_messages`, which returns your own messages of the last 7 days, chat by chat, in short
+lines. Claude then looks for the promises. The reader does not decide what a promise is, or
+whether you kept it, so check what Claude says.
+
+- **Chats:** one-to-one chats with people, and groups, muted and archived ones too. People
+  come first. `chat_type` and `folder` limit the chats, and `since_hours` or `since` changes
+  the period, up to 31 days.
+- **One call** covers up to 30 chats in about 60 seconds and shows up to 100 of your messages
+  of each chat, each cut at 300 characters. When chats are left, one of the last lines says
+  how to go on, and Claude does so by itself for at most 3 parts.
+- **Not found:** promises in voice messages (the line shows only a label), in calls or by a
+  reaction, messages that you wrote as an anonymous admin or in the name of a channel, and
+  messages in bots, channels and Saved Messages.
+
+One answer can hold a month of your own words from many chats, and it goes to Claude.
+Excluded and closed chats are never read, listed or counted, and nothing is marked as read.
+New messages in an excluded topic can make its group count as active, but the topic is not
+named.
 
 ### Places and shared contacts
 
@@ -436,7 +465,7 @@ your devices.
 
 `chat_info` shows the description, the number of members or subscribers, the linked
 discussion group or channel, slow mode and other settings of one group or channel. It is
-not for persons, bots or Saved Messages. It never names members or admins, and it never
+not for persons (see "Who is this person"), bots or Saved Messages. It never names members or admins, and it never
 shows the chat's invite link as a fact.
 
 A linked chat that you excluded or have not opened shows as "a hidden chat". In the
@@ -445,6 +474,26 @@ hidden linked chat also its full name and its number. A description is free text
 forms are not recognized: a nickname, a part of a name, look-alike letters, a name split
 by spaces, an invite link that the admins wrote there, or the @name of an excluded chat
 that is neither in your chat list nor linked. Do not rely on this to keep a chat secret.
+
+### Who is this person
+
+New in version 1.18.0. `person_info` answers "Who is this, and which groups do we share?" for
+one person: the name and @names, whether the person is in your contacts, the bio, and up to
+100 shared groups. Telegram may not list every shared group. Give a chat number, a public
+@name or a t.me link. It does not work for groups, channels, bots, deleted accounts or your
+own account.
+
+From the profile it never shows the phone number, the birthday or the time last seen. The bio
+is free text, so a phone number that the person typed there is shown.
+
+An excluded or closed person is refused, and excluded and closed groups are not listed or
+counted. An @name or address of a hidden chat in the bio shows as "a hidden chat", with the
+same limits as in a description of a group (see above). Telegram documents no notice to a
+person whose profile is read, but it does not promise this either.
+
+**If you allowed all tools of the reader** with `"mcp__telegram-reader__*"`, Claude Code does
+not ask before `my_messages` and `person_info`. To be asked, list your allowed tools one by
+one.
 
 ### Finding public groups and channels
 
@@ -657,7 +706,7 @@ with `start` reads on from there.
 - A word is found at the start of a word: "terminat" finds "termination", but "art" does not
   find "start". Other word forms, file names and captions are not searched, and a word
   split by a hyphen at the end of a line is not found.
-- One call downloads at most 20 files and 50 MB, one file at most 20 MB, and takes about 60
+- One call downloads at most 20 files and 50 MB, one file at most 20 MB, and takes about 35
   seconds, not counting the waits that Telegram asks for. When older files are left, the
   last line gives the value for `older_than`, and with `since_hours` also the `since` value
   that keeps the period the same in all parts.
@@ -890,15 +939,15 @@ Older messages were not searched yet. To go on, ask again with older_than 4201.
   proof.
 - **The time range** comes from the pieces that the engine reads (at most 30 seconds each).
   It is not the exact second of a word. `voice_text` gives the full text of one message.
-- **Limits of one call:** about 60 seconds for download and listening (the waits that
+- **Limits of one call:** about 35 seconds for download and listening (the waits that
   Telegram asks for do not count), at most 30 messages listened to, 50 MB downloaded (one
   message at most 20 MB and 5 minutes), at most 10 messages with a hit, at most 3,000
   messages looked at, under 40,000 characters. When older messages are left, the last line
   gives the value for `older_than`, and with `since_hours` also the `since` value that keeps
-  the period the same in all parts. If the 60 seconds are not enough for the first message,
-  the answer says up to which second it was heard, or that it took too long. When Telegram
-  never delivers the first recording of a call, the answer names it and the call goes on; a
-  second one in a row ends the call. Other tools of the reader wait while a call runs.
+  the period the same in all parts. The first message always has 60
+  seconds. If that is not enough, the answer says up to which second it was heard, or that it
+  took too long. When Telegram never delivers the first recording of a call, the answer names
+  it and the call goes on; a second one in a row ends the call. Other tools of the reader wait while a call runs.
 - **What was not searched** is always said with the reason: the first 10 messages by
   number, then a count. "All voice messages of this chat were looked at." appears only when
   everything in that call was heard. After several calls, check the earlier answers too.
@@ -923,9 +972,9 @@ with an assumed 0.5 seconds of download for each message.
 
 | Voice messages of 30 seconds | M4 Pro | 4-core computer |
 |---|---|---|
-| 30 (15 minutes of sound) | under 1 minute, 1 call | 2 to 3 minutes, 2 to 3 calls |
-| 200 (100 minutes) | 4 to 5 minutes, at least 7 calls | 12 to 16 minutes, 12 to 17 calls |
-| 1,000 (8 hours) | 18 to 25 minutes, at least 34 calls | 1 to 1.4 hours, 60 to 85 calls |
+| 30 (15 minutes of sound) | under 1 minute, 1 to 2 calls | 2 to 3 minutes, 3 to 5 calls |
+| 200 (100 minutes) | 4 to 5 minutes, at least 7 calls | 12 to 16 minutes, 20 to 29 calls |
+| 1,000 (8 hours) | 18 to 25 minutes, at least 34 calls | 1 to 1.4 hours, 100 to 143 calls |
 
 It is good for "someone said it last week": give a period or a sender. A search through
 years of a busy chat is not worth the time. On 26 December 2026 it was checked once on a

@@ -408,5 +408,5 @@ async def test_search_chat_skipping_topic_ends_with_spec_010_line_at_the_cap(
     )
     assert "#5000  " in text and "#4999  " in text and "#4998  " not in text
     assert text.split("\n")[-1] == (
-        "More results may exist; ask for results before 2026-12-18 11:10:01."
+        "More results may exist; ask for results before 2026-12-18 11:10:02."
     )

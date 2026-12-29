@@ -34,6 +34,7 @@ WHOLE_CHAT_TOOLS = {
     "read_period": {},
     "unread_chats": {},
     "chat_info": {},  # spec 062
+    "person_info": {},  # spec 071
     "scheduled_messages": {},  # spec 062
     "unanswered_mentions": {},
 }
@@ -54,7 +55,7 @@ async def test_every_tool_with_a_chat_is_in_one_group() -> None:
     server = build_server()
     found = {t.name for t in await server.list_tools() if "chat" in t.input_schema["properties"]}
     assert found == set(MESSAGE_TOOLS) | set(WHOLE_CHAT_TOOLS)
-    assert len(found) == 18
+    assert len(found) == 19
 
 
 async def test_the_schemas_ask_for_chat_and_not_for_message() -> None:
@@ -77,7 +78,8 @@ async def test_a_link_alone_answers_as_chat_and_number(tmp_path: Path, tool: str
     assert await run(tmp_path, tool, {"chat": LINK, **_given(tool, 900)}) == plain
 
 
-@pytest.mark.parametrize("tool", sorted(WHOLE_CHAT_TOOLS))
+# Spec 071: `person_info` refuses this channel; its links are in `test_person_info_tool.py`.
+@pytest.mark.parametrize("tool", sorted(set(WHOLE_CHAT_TOOLS) - {"person_info"}))
 async def test_a_whole_chat_tool_adds_one_line(tmp_path: Path, tool: str) -> None:
     extra = WHOLE_CHAT_TOOLS[tool]
     (failed, text), requests = await run(tmp_path, tool, {"chat": "@city_news_test", **extra})

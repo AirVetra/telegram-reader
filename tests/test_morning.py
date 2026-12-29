@@ -23,7 +23,14 @@ from test_read_messages import utc_zone  # noqa: F401 - autouse fixture
 
 from tg_reader import errors, morning_offer
 from tg_reader.access import FolderRule, Readable
-from tg_reader.errors import LongWait, TgError
+from tg_reader.errors import (
+    LongWait,
+    NotAnswering,
+    Offline,
+    SessionEnded,
+    TgError,
+    Unanswered,
+)
 from tg_reader.server import build_server
 from tg_reader.telegram.models import (
     ChatInfo,
@@ -349,7 +356,7 @@ async def test_left_out_counts_groups_muted_channels_and_more_people(tmp_path: P
     ]
     fake = world(*people, *groups, channel(1, mute=True), texts=texts)
     text = await digest(serve(fake, tmp_path))
-    assert "Waiting chats not shown: 2; waiting_chats lists them." in text
+    assert errors.morning_people_left(2) in text
     assert "Groups with unread messages: 5, muted among them: 2." in text
     assert "Muted channels with unread posts, not covered: 1." in text
 
@@ -875,3 +882,245 @@ async def test_channels_come_in_the_first_part_also_with_many_groups(tmp_path: P
     assert len(set(seen)) == 80
     checked = [args[0] for name, args in fake.calls if name == "mentions_page"]
     assert len(checked) == len(set(checked)) == 70
+
+
+# --- chats without a question ------------------------------------------------------------
+
+
+async def test_d37_the_texts_put_chats_without_a_question_into_one_line() -> None:
+    server = build_server(lambda _creds: FakeTelegram())
+    tool = next(t for t in await server.list_tools() if t.name == "morning_digest")
+    task = morning_offer.task_text(False)
+    for text in (tool.description or "", task, morning_offer.PROMPT_TEXT):
+        assert "no entry of its own" in text
+        assert '"5 more chats without a question for you: <names>"' in text
+        assert "not clear stays an entry" in text
+
+
+# --- one chat that cannot be read --------------------------------------------------------
+
+PEOPLE = ("Anna Test", "Boris Test", "Clara Test")
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("tool", ["morning_digest", "waiting_chats"])
+async def test_d35_an_unusual_error_on_one_chat_does_not_end_the_answer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, tool: str, position: int
+) -> None:
+    fake = three_people()
+    fake.sequences["read_messages"] = [None] * position + [TgError("OddFailure")]
+    args = {} if tool == "morning_digest" else {"per_chat": 3}
+    is_error, text = await call(serve(fake, tmp_path), tool, **args)
+    assert not is_error, text
+    assert sum(f"{name}: Can you" in text for name in PEOPLE) == 2
+    assert "Could not be read: 1 chat." in text
+    assert names(fake).count("read_messages") == 3
+    logged = [r.getMessage() for r in caplog.records if "OddFailure" in r.getMessage()]
+    assert logged == ["chat read failed: OddFailure"]
+
+
+@pytest.mark.parametrize("tool", ["morning_digest", "waiting_chats"])
+async def test_d35_when_every_chat_fails_the_answer_says_so(tmp_path: Path, tool: str) -> None:
+    fake = three_people()
+    fake.sequences["read_messages"] = [TgError("OddFailure")] * 3
+    args = {} if tool == "morning_digest" else {"per_chat": 3}
+    is_error, text = await call(serve(fake, tmp_path), tool, **args)
+    assert not is_error, text
+    assert "Could not be read: 3 chats." in text
+    assert "Waiting for you:\nNone." not in text and errors.NO_WAITING not in text
+    if tool == "morning_digest":
+        assert f"Waiting for you:\n{NOT_CHECKED}" in text
+
+
+@pytest.mark.parametrize("tool", ["morning_digest", "waiting_chats"])
+async def test_d35_a_sign_in_problem_on_a_chat_still_ends_the_call(
+    tmp_path: Path, tool: str
+) -> None:
+    fake = three_people()
+    fake.sequences["read_messages"] = [None, SessionEnded("SessionEnded")]
+    args = {} if tool == "morning_digest" else {"per_chat": 3}
+    is_error, _ = await call(serve(fake, tmp_path), tool, **args)
+    assert is_error
+
+
+# --- the connection is lost in the middle ------------------------------------------------
+
+LOST = "The connection to Telegram was lost, so this part stops here."
+
+
+def lost() -> Offline:
+    return Offline(errors.LOST_CONNECTION)
+
+
+def busy_world() -> FakeTelegram:
+    """Three waiting people, two groups with a mention each and three channels."""
+    fake = three_people()
+    for chat_id, name in ((FAMILY - 1, "Garden Test"), (FAMILY, "Family Test")):
+        fake.dialogs.append(chat(chat_id, ChatKind.SUPERGROUP, name, count=1))
+        fake.mentions_hits[chat_id] = [post(9, f"cake for {name}?")]
+        fake.messages[chat_id] = fake.mentions_hits[chat_id]
+    add_channels(fake, 3)
+    return fake
+
+
+def requests_after(fake: FakeTelegram, name: str, number: int) -> list[str]:
+    """The requests sent after the `number`-th request `name`."""
+    called = names(fake)
+    at = [i for i, got in enumerate(called) if got == name][number - 1]
+    return called[at + 1 :]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [lost(), NotAnswering("NotAnswering"), Unanswered(errors.LOST_CONNECTION)],
+    ids=["offline", "not-answering", "unanswered"],
+)
+@pytest.mark.parametrize("position", [1, 2])
+async def test_d36_a_loss_among_the_people_keeps_what_was_read(
+    tmp_path: Path, position: int, error: Offline
+) -> None:
+    fake = busy_world()
+    fake.sequences["read_messages"] = [None] * position + [error]
+    server = serve(fake, tmp_path)
+    text = await digest(server)
+    assert sum(f"{name}: Can you" in text for name in PEOPLE) == position
+    assert LOST in text and "Telegram asked the reader to wait" not in text
+    assert errors.morning_people_left(3 - position) in text
+    assert f"Mentions:\n{NOT_CHECKED}" in text and f"News:\n{NOT_CHECKED}" in text
+    assert "None." not in text
+    assert requests_after(fake, "read_messages", position + 1) == ["disconnect"]
+    assert morning_offer.OFFER_TEXT not in text and not morning_offer.path().exists()
+    cursor = cursor_of(text)
+    assert cursor is not None and cursor.endswith(".s.s")
+    rest = await digest(server, continue_from=cursor)
+    assert "cake for Garden Test?" in rest and "cake for Family Test?" in rest
+    assert len(covered(rest)) == 3 and LOST not in rest
+
+
+@pytest.mark.parametrize(
+    "error", [lost(), LongWait(300, "5 minutes")], ids=["offline", "long-wait"]
+)
+async def test_d36_the_next_part_never_says_that_no_person_was_left_out(
+    tmp_path: Path, error: TgError
+) -> None:
+    fake = three_people()
+    fake.sequences["read_messages"] = [None, error]
+    server = serve(fake, tmp_path)
+    text = await digest(server)
+    assert "Waiting chats not shown: 2. A next part does not show them; waiting_chats" in text
+    rest = await digest(server, continue_from=cursor_of(text))
+    assert rest == f"Left out:\n{errors.MORNING_NOTHING_LEFT_HERE}"
+
+
+@pytest.mark.parametrize("name", ["read_messages", "notify_defaults", "mentions_page"])
+async def test_d36_a_loss_before_anything_was_read_is_the_connection_text(
+    tmp_path: Path, name: str
+) -> None:
+    fake = (
+        busy_world()
+        if name != "mentions_page"
+        else world(chat(FAMILY, ChatKind.GROUP, "Family Test", count=1))
+    )
+    fake.sequences[name] = [lost()]
+    is_error, text = await call(serve(fake, tmp_path), "morning_digest")
+    assert is_error and text == errors.CONNECTION_LOST
+
+
+@pytest.mark.parametrize("name", ["mentions_page", "search_messages"])
+async def test_d36_a_half_checked_group_is_checked_again(tmp_path: Path, name: str) -> None:
+    fake = busy_world()
+    fake.sequences[name] = [None, lost()]  # the second group, by chat number
+    server = serve(fake, tmp_path)
+    text = await digest(server)
+    assert all(f"{person}: Can you" in text for person in PEOPLE)
+    assert "cake for Garden Test?" in text and "cake for Family Test?" not in text
+    assert LOST in text and errors.morning_groups_left(1) in text
+    assert f"News:\n{NOT_CHECKED}" in text
+    assert requests_after(fake, name, 2) == ["disconnect"]
+    assert morning_offer.OFFER_TEXT not in text
+    cursor = cursor_of(text)
+    assert cursor is not None and cursor.endswith(f".{FAMILY - 1}.s")
+    rest = await digest(server, continue_from=cursor)
+    assert "cake for Family Test?" in rest and "cake for Garden Test?" not in rest
+    assert len(covered(rest)) == 3
+
+
+async def test_d36_a_loss_at_the_topic_names_does_not_show_the_group(tmp_path: Path) -> None:
+    fake = three_people()
+    fake.dialogs.append(chat(FAMILY, ChatKind.SUPERGROUP, "Family Test", count=1, forum=True))
+    fake.mentions_hits[FAMILY] = [post(9, "cake?", topic_id=1)]
+    fake.sequences["topic_titles"] = [lost()]
+    text = await digest(serve(fake, tmp_path))
+    assert "cake?" not in text and f"Mentions:\n{NOT_CHECKED}" in text and LOST in text
+    cursor = cursor_of(text)
+    assert cursor is not None and cursor.endswith(".s.s")
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+async def test_d36_a_loss_among_the_channels_has_no_gap_and_no_repeat(
+    tmp_path: Path, position: int
+) -> None:
+    fake = busy_world()
+    fake.sequences["read_messages"] = [None] * (3 + position) + [lost()]
+    server = serve(fake, tmp_path)
+    text = await digest(server)
+    assert len(covered(text)) == position and LOST in text
+    assert errors.morning_channels_left(3 - position) in text
+    assert "cake for Family Test?" in text
+    assert (f"News:\n{NOT_CHECKED}" in text) is (position == 0)
+    assert requests_after(fake, "read_messages", 4 + position) == ["disconnect"]
+    cursor = cursor_of(text)
+    assert cursor is not None
+    rest = await digest(server, continue_from=cursor)
+    assert sorted(covered(text) + covered(rest)) == [CHANNEL_BASE - n for n in (3, 2, 1)]
+
+
+async def test_d36_for_duet_a_side_that_was_not_read_is_not_none(tmp_path: Path) -> None:
+    fake = world(waiting(ANNA, "Anna Test"), clara_waits_for_an_answer())
+    fake.messages[ANNA] = [theirs(ANNA, 3, "hello")]
+    fake.sequences["read_messages"] = [None, lost()]
+    text = await digest(serve(fake, tmp_path), for_duet=True)
+    assert "hello" in text and f"You wait for:\n{NOT_CHECKED}" in text
+    assert f"Mentions:\n{NOT_CHECKED}" in text and "None." not in text and LOST in text
+
+
+async def test_d36_a_disconnect_that_fails_keeps_the_answer(tmp_path: Path) -> None:
+    fake = busy_world()
+    fake.sequences["read_messages"] = [None, lost()]
+    fake.errors["disconnect"] = lost()
+    assert LOST in await digest(serve(fake, tmp_path))
+
+
+@pytest.mark.parametrize("position", [1, 2])
+async def test_d36_waiting_chats_keeps_what_was_read(tmp_path: Path, position: int) -> None:
+    fake = three_people()
+    fake.sequences["read_messages"] = [None] * position + [lost()]
+    server = serve(fake, tmp_path)
+    is_error, text = await call(server, "waiting_chats", per_chat=3)
+    assert not is_error, text
+    assert sum(f"{name}: Can you" in text for name in PEOPLE) == position
+    assert LOST in text and f"{3 - position} chat" in text
+    assert requests_after(fake, "read_messages", position + 1) == ["disconnect"]
+    wanted = re.search(r"chats \[([0-9, ]+)\]", text)
+    assert wanted is not None, text
+    rest_numbers = [int(n) for n in wanted[1].split(",")]
+    is_error, rest = await call(server, "waiting_chats", per_chat=3, chats=rest_numbers)
+    assert not is_error, rest
+    for name in PEOPLE:
+        assert (f"{name}: Can you" in text) != (f"{name}: Can you" in rest)
+
+
+async def test_d36_waiting_chats_says_not_checked_for_a_side_not_read(tmp_path: Path) -> None:
+    fake = world(waiting(ANNA, "Anna Test"), clara_waits_for_an_answer())
+    fake.messages[ANNA] = [theirs(ANNA, 3, "hello")]
+    fake.sequences["read_messages"] = [None, lost()]
+    is_error, text = await call(serve(fake, tmp_path), "waiting_chats", per_chat=3)
+    assert not is_error, text
+    assert f"Waiting for them:\n{NOT_CHECKED}" in text and "None." not in text
+
+
+async def test_d36_waiting_chats_before_anything_was_read(tmp_path: Path) -> None:
+    fake = three_people()
+    fake.sequences["read_messages"] = [lost()]
+    is_error, text = await call(serve(fake, tmp_path), "waiting_chats", per_chat=3)
+    assert is_error and text == errors.CONNECTION_LOST

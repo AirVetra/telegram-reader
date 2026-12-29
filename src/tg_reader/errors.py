@@ -769,7 +769,7 @@ ASK_ROWS = "Ask for between 1 and 100 rows."
 NOT_MEMBER = "People counts and poll voters are only for chats the owner is a member of."
 ASK_DAYS = "Ask for between 1 and 366 days."
 # Spec 062, chat_info.
-NOT_GROUP_OR_CHANNEL = "chat_info is for groups and channels only."
+NOT_GROUP_OR_CHANNEL = "chat_info is for groups and channels only. For a person, use person_info."
 CHAT_FACTS_REFUSED = "Telegram does not give the facts of this chat to this account."
 # Spec 062, search_public_chats.
 PUBLIC_SEARCH_WORDS = "Give search words of 1 to 100 characters."
@@ -2110,6 +2110,10 @@ MORNING_MORE_POSTS = "More unread posts of this period are not shown."
 MORNING_NO_CHANNELS = "Channels were not asked for."
 MORNING_ONE_FOLDER = "Only channels of the asked folder were looked at."
 MORNING_NOTHING_LEFT = "Nothing else was left out."
+# In a next part: the waiting chats that the first part did not show are not named again.
+MORNING_NOTHING_LEFT_HERE = "Nothing was left out of this part; earlier parts name what they left."
+# Also in `waiting_chats` with `per_chat`: there is no waiting time, so not the wait text.
+LOST_STOP = "The connection to Telegram was lost, so this part stops here."
 
 
 def posts_without_text(n: int) -> str:
@@ -2127,7 +2131,9 @@ def morning_more_mentions(n: int) -> str:
 
 
 def morning_people_left(n: int) -> str:
-    return f"Waiting chats not shown: {n}; waiting_chats lists them."
+    return (
+        f"Waiting chats not shown: {n}. A next part does not show them; waiting_chats lists them."
+    )
 
 
 def morning_groups_unread(n: int, muted: int) -> str:

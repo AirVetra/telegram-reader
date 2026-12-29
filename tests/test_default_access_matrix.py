@@ -44,7 +44,17 @@ from default_access_world import CHAT_NOT_OPEN, CREDS, TEST_CHANNEL, call
 from fakes import FakeFile, FakeTelegram
 from mcp.server.mcpserver import MCPServer
 
-from tg_reader import access, digest, errors, link_input, morning, secrets_store, service, waiting
+from tg_reader import (
+    access,
+    digest,
+    errors,
+    link_input,
+    morning,
+    my_messages,
+    secrets_store,
+    service,
+    waiting,
+)
 from tg_reader.access import FolderRule
 from tg_reader.server import build_server
 from tg_reader.telegram.models import (
@@ -394,6 +404,9 @@ ROWS: tuple[Row, ...] = (
     Row("facts_channel_by_name", "chat_info", {"chat": "@new_client_y_news"}, refused=True),
     Row("facts_group_by_number", "chat_info", {"chat": Y_GROUP.chat_id}, refused=True),
     Row("facts_of_a_person", "chat_info", {"chat": ANNA.chat_id}),
+    # Spec 071: a card of a new person is refused; of a known one it is given.
+    Row("card_of_new_person_by_number", "person_info", {"chat": Y_PERSON.chat_id}, refused=True),
+    Row("card_of_a_person", "person_info", {"chat": ANNA.chat_id}),
     Row("public_chats_by_words", "search_public_chats", {"words": "News"}),
     Row("reminders", "scheduled_messages"),
     # spec 069: without the offer, which the two worlds would not share
@@ -876,6 +889,14 @@ ROWS: tuple[Row, ...] = (
         {"folder": "Family"},
         excluded=f"folder: {WORK_FOLDER}\n",
     ),
+    # spec 059: the owner's own messages; an excluded chat changes nothing.
+    Row("my_messages_default", "my_messages"),
+    Row(
+        "my_messages_folder_excluded_folder",
+        "my_messages",
+        {"folder": "Family"},
+        excluded=f"folder: {WORK_FOLDER}\n",
+    ),
     Row("status_default", "status"),
     # spec 046: no chat is read; in the tests the download cannot reach the network.
     Row("voice_model_download_default", "voice_model_download"),
@@ -1010,7 +1031,7 @@ def one_moment(monkeypatch: pytest.MonkeyPatch) -> None:
     module = types.ModuleType("datetime")
     module.__dict__.update(datetime.__dict__)
     module.datetime = Frozen  # type: ignore[attr-defined]
-    for target in (digest, morning, service, waiting):
+    for target in (digest, morning, my_messages, service, waiting):
         monkeypatch.setattr(target, "datetime", module)
 
 

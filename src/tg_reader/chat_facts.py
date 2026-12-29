@@ -42,18 +42,29 @@ _GROUPS_AND_CHANNELS = (ChatKind.GROUP, ChatKind.SUPERGROUP, ChatKind.CHANNEL)
 # A word of a description without the punctuation around it; "@" stays with its name. "_" is
 # punctuation here: no @name starts or ends with it.
 _EDGES = re.compile(r"((?:[^\w@＠]|_)*)(.*?)((?:\W|_)*)", re.DOTALL)
-# Signs that do not show but can stand inside a written @name.
-_UNSEEN = "[\u00ad\u200b-\u200f\u2060-\u2064\ufeff]"
+# Signs that do not show but can stand inside a written @name. Every rule reads the text twice,
+# with the narrow set and with the set of `links`, and hides what either reading finds: a sign
+# of the wide set may stand inside a username, or may join it to a neighbouring word.
+_NARROW = "[\u00ad\u200b-\u200f\u2060-\u2064\ufeff]"
+_UNSEEN = links._UNSEEN.pattern
 # A whole run of the signs of an @name; every rule compares such runs, never a part of one.
-_RUN = rf"((?:[A-Za-z0-9_]|{_UNSEEN})+)"
-_NAME_RUN = re.compile(_RUN)
+_RUNS = tuple(rf"((?:[A-Za-z0-9_]|{signs})+)" for signs in (_NARROW, _UNSEEN))
+_NAME_RUNS = tuple(re.compile(run) for run in _RUNS)
+# What may stand at the edge of a narrow run without being a part of the username in it.
+_EDGE_SIGN = re.compile(rf"_|{_NARROW}")
+# Words of an address itself: `links.loose_reading` counts them as names, and they are no chat.
+_ADDRESS_WORDS = frozenset(
+    {"telegram", "telesco", "challegram", "https", "http", "resolve", "domain"}
+)
+# A word that can be a username.
+_USERNAME = re.compile(r"[a-z][a-z0-9_]{3,}")
 # An "@name"; directly after a Latin letter or a digit it is an e-mail address.
-_AT_NAME = re.compile(rf"(?<![A-Za-z0-9])[@＠]{_RUN}")
+_AT_NAMES = tuple(re.compile(rf"(?<![A-Za-z0-9])[@＠]{run}") for run in _RUNS)
 _DOMAIN_TAIL = re.compile(r"\.[^\W\d_]")  # "@name.ru"
 _WEB_ADDRESS = re.compile(r"https?://[^/?#]*([^?#]*)", re.IGNORECASE)
 # A Telegram host before a name, also written with spaces around the "/".
 _HOST = r"(?<![A-Za-z0-9])(?:https?://)?(?:t\.me|telegram\.(?:me|dog)|telesco\.pe)\s*/\s*"
-_HOST_AND_NAME = re.compile(rf"{_HOST}[@＠]?{_RUN}", re.IGNORECASE)
+_HOSTS_AND_NAMES = tuple(re.compile(rf"{_HOST}[@＠]?{run}", re.IGNORECASE) for run in _RUNS)
 _TELEGRAM_ADDRESS = re.compile(rf"(?:{_HOST}|tg:/*)[A-Za-z0-9_@＠+/?=&%#.\-]*", re.IGNORECASE)
 # Scripts written without spaces between words: a name may stand right next to other letters.
 _NO_SPACES = ("CJK", "HIRAGANA", "KATAKANA", "HANGUL", "THAI")
@@ -118,11 +129,12 @@ async def chat_info(
             raise InvalidInput(errors.NOT_GROUP_OR_CHANNEL)
         try:
             facts = await waiter.call(lambda: ctx.client.chat_facts(readable))
+            linked, hidden = facts.linked, False
+            new_linked = linked is not None and all(c.chat_id != linked.chat_id for c in ctx.chats)
+            if new_linked or names_unknown_chat(facts.about, ctx.chats):
+                ctx = await service.refresh_context(ctx)  # it may be a chat joined a moment ago
         except SessionEnded as exc:
             raise SignInInvalid("SignInInvalid") from exc
-        linked, hidden = facts.linked, False
-        if linked is not None and all(c.chat_id != linked.chat_id for c in ctx.chats):
-            ctx = await service.refresh_context(ctx)  # it may be a chat joined a moment ago
         by_number = {c.chat_id: c for c in ctx.chats}
         if linked is not None:
             linked = by_number.get(linked.chat_id, linked)
@@ -130,23 +142,62 @@ async def chat_info(
             readings = () if linked.kind_known else service._numbered(linked.chat_id)
             hidden = service._chat_hidden(ctx.access, by_number, (linked, *readings))
             by_number.setdefault(linked.chat_id, linked)
-        about = clean_about(ctx.access, by_number, facts, linked if hidden else None)
+        about = clean_about(ctx.access, by_number, facts.about, linked if hidden else None)
         if readable.skip_topics:  # the only scheduled message may be in an excluded topic
             facts = replace(facts, has_scheduled=False)
     return ChatFactsResult(found, facts, about, linked, hidden)
 
 
+def names_unknown_chat(text: str, chats: list[ChatInfo]) -> bool:
+    """True when `text` has an @name or a Telegram address that no chat of `chats` carries. It
+    may name a chat that was joined a moment ago, so the caller takes a new chat list before
+    `clean_about`."""
+    about = clean_text(text)
+    names = {name.casefold() for chat in chats for name in _usernames(chat)}
+    numbers = {chat.chat_id for chat in chats}
+    patterns = (*_AT_NAMES, *_HOSTS_AND_NAMES)
+    written = (_plain_name(m[1]) for p in patterns for m in _every(p, about))
+    if any(name and name not in names for name in written):
+        return True
+    return any(_names_unknown(word, names, numbers) for word in about.split())
+
+
+def _names_unknown(word: str, names: set[str], numbers: set[int]) -> bool:
+    """`names_unknown_chat` for one address, read both ways that `clean_about` reads it."""
+    if any(
+        (target.username is not None and target.username not in names)
+        or (target.chat_id is not None and not numbers & {target.chat_id, target.channel_id})
+        for target in links.chat_targets(word)
+    ):
+        return True
+    loose_names, loose_numbers = links.loose_reading(word)
+    return any(
+        name not in names and name not in _ADDRESS_WORDS and _USERNAME.fullmatch(name)
+        for name in loose_names
+    ) or bool(loose_numbers - numbers)
+
+
+def has_visible_text(text: str) -> bool:
+    """False for a text of spaces and of signs that show nothing."""
+    return any(
+        not (char.isspace() or char == "\u2800" or links._UNSEEN.match(char))
+        and unicodedata.category(char) not in ("Cc", "Cf")
+        for char in text
+    )
+
+
 def clean_about(
     access: Access,
     by_number: dict[int, ChatInfo],
-    facts: ChatFacts,
+    text: str,
     linked_hidden: ChatInfo | None,
 ) -> str:
-    """The description with every address of a hidden chat replaced. Telegram sends no link
-    positions with it, so it is searched as text. Every rule reads the same original text and
-    gives places; then each place is replaced once. No rule sees what another one changed.
+    """The description, or a bio (spec 071), with every address of a hidden chat replaced.
+    Telegram sends no link positions with it, so it is searched as text. Every rule reads the
+    same original text and gives places; then each place is replaced once. No rule sees what
+    another one changed.
     The cut is made last, so it cannot leave a part of a hidden @name."""
-    about = clean_text(facts.about)
+    about = clean_text(text)
     hidden = {
         name.casefold()
         for chat in by_number.values()
@@ -168,16 +219,34 @@ def clean_about(
     if linked_hidden is not None:
         hidden |= {name.casefold() for name in _usernames(linked_hidden)}
         spans += _linked_places(about, linked_hidden)
-    for found in _every(_AT_NAME, about):
+    at_names = [*_AT_NAMES]
+    hosts_and_names = [*_HOSTS_AND_NAMES]
+    # A pattern costs time to build, so only for the names whose letters are there in this order.
+    # "\u0130" and "\u0131" are an "i" for a pattern that ignores case.
+    plain = re.sub(_UNSEEN, "", about).replace("\u0130", "i").replace("\u0131", "i").casefold()
+    for name in (name for name in hidden if name in plain):
+        at_names.append(re.compile(rf"(?<![A-Za-z0-9])[@＠]{_spelled(name)}", re.IGNORECASE))
+        hosts_and_names.append(re.compile(rf"{_HOST}[@＠]?{_spelled(name)}", re.IGNORECASE))
+    for found in (m for p in at_names for m in _every(p, about)):
         if (
             _plain_name(found[1]) in hidden
             and not (found[1][-1] != "_" and _DOMAIN_TAIL.match(about, found.end()))
             and not any(found.start() in path for path in web_paths)
         ):
             spans.append(found.span())
-    spans += (m.span() for m in _every(_HOST_AND_NAME, about) if _plain_name(m[1]) in hidden)
+    spans += (
+        m.span() for p in hosts_and_names for m in _every(p, about) if _plain_name(m[1]) in hidden
+    )
     about = _replaced(about, spans).strip()
     return about if len(about) <= MAX_TEXT else about[:MAX_TEXT] + SHORTENED
+
+
+def _spelled(name: str) -> str:
+    """A pattern for `name` with unseen signs anywhere in it, up to the first other sign that no
+    username holds. Both run readings miss it when one sign stands inside the name and another
+    joins a word to it."""
+    signs = f"(?:{_UNSEEN})*"
+    return rf"{signs}({signs.join(map(re.escape, name))})_*(?![A-Za-z0-9_])"
 
 
 def _usernames(chat: ChatInfo) -> list[str]:
@@ -218,10 +287,15 @@ def _linked_places(about: str, chat: ChatInfo) -> list[tuple[int, int]]:
     full name."""
     spans: list[tuple[int, int]] = []
     names = {name.casefold() for name in _usernames(chat)}
-    for run in _NAME_RUN.finditer(about):
+    for run in (m for p in _NAME_RUNS for m in p.finditer(about)):
         if _plain_name(run[0]) in names:
             start = run.start()
             spans.append((start - (about[start - 1 : start] in ("@", "＠")), run.end()))
+    for name in names:
+        spelled = re.compile(rf"(?<![A-Za-z0-9_])_*{_spelled(name)}", re.IGNORECASE)
+        for found in _every(spelled, about):
+            start = found.start()
+            spans.append((start - (about[start - 1 : start] in ("@", "＠")), found.end()))
     number = -chat.chat_id - _CHANNEL_NUMBERS
     if number > 0:
         written = re.compile(rf"(?<![0-9])(?:-?100)?{number}(?![0-9])")
@@ -249,14 +323,11 @@ def _name_places(about: str, name: str) -> list[tuple[int, int]]:
     has its own rule. A name without a letter or digit is not searched."""
     if not any(char.isalnum() for char in name):
         return []
-    inner = {  # the places inside a username run, where no name starts or ends
-        place
-        for run in _NAME_RUN.finditer(about)
-        for place in range(
-            run.start() + len(run[0]) - len(run[0].lstrip("_")) + 1,
-            run.start() + len(run[0].rstrip("_")),
-        )
-    }
+    inner: set[int] = set()  # the places inside a username, where no name starts or ends
+    for run in _NAME_RUNS[0].finditer(about):  # the narrow reading blocks less
+        signs = [at for at, char in enumerate(run[0], run.start()) if not _EDGE_SIGN.match(char)]
+        if signs:
+            inner.update(range(signs[0] + 1, signs[-1] + 1))
     addresses = [found.span() for found in _TELEGRAM_ADDRESS.finditer(about)]
     pattern = re.compile(r"\s*".join(map(re.escape, name.split())), re.IGNORECASE)
     spans: list[tuple[int, int]] = []
@@ -267,7 +338,7 @@ def _name_places(about: str, name: str) -> list[tuple[int, int]]:
             or end in inner
             or (start and _one_word(about[start - 1], about[start]))
             or (end < len(about) and _one_word(about[end - 1], about[end]))
-            or (about[start - 1 : start] in ("@", "＠") and _NAME_RUN.fullmatch(found[0]))
+            or (about[start - 1 : start] in ("@", "＠") and _NAME_RUNS[0].fullmatch(found[0]))
             or any(first <= start and end <= last for first, last in addresses)
         ):
             continue

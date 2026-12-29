@@ -277,8 +277,10 @@ CALLS: dict[str, dict[str, Any]] = {
     "list_chats": {},  # spec 060
     "scheduled_messages": {},  # spec 062
     "morning_digest": {},  # spec 069
+    "my_messages": {},  # spec 059
     "search_public_chats": {"words": "x"},  # spec 062
     "chat_info": {"chat": -1},  # spec 062
+    "person_info": {"chat": -1},  # spec 071
     "read_messages": {"chat": NEW_NUMBER},
     "read_around": {"chat": NEW_NUMBER, "message": 1},
     "read_replies": {"chat": NEW_NUMBER, "message": 1},

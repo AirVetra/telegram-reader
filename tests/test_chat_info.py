@@ -112,7 +112,10 @@ async def test_a_long_description_is_cut_at_2000(tmp_path: Path) -> None:
 async def test_not_for_persons_bots_or_saved_messages(tmp_path: Path, chat: int) -> None:
     fake = world()
     failed, text = await answer(fake, tmp_path, "chat_info", chat=chat)
-    assert (failed, text) == (True, "chat_info is for groups and channels only.")
+    assert (failed, text) == (
+        True,
+        "chat_info is for groups and channels only. For a person, use person_info.",
+    )
     assert "chat_facts" not in names(fake)
 
 

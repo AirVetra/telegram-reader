@@ -236,8 +236,10 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
     "list_chats": {},
     "scheduled_messages": {},  # spec 062
     "morning_digest": {},  # spec 069
+    "my_messages": {},  # spec 059
     "search_public_chats": {"words": "x"},  # spec 062
     "chat_info": {"chat": -1},  # spec 062
+    "person_info": {"chat": -1},  # spec 071
     "unread_chats": {},
     "unanswered_chats": {},
     "sent_chats": {},

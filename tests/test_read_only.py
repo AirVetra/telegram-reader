@@ -236,6 +236,8 @@ _CLIENT_ALLOWED = {
 # spec 026 was the set above plus GetOutboxReadDateRequest (spec 022), GetSavedReactionTagsRequest
 # and SearchRequest (spec 024).
 _REQUESTS_ALLOWED = {
+    # Changed on purpose by spec 071: the profile of a person.
+    "GetFullUserRequest",
     "GetCommonChatsRequest",
     "GetPollVotesRequest",
     # Changed on purpose by spec 038: who reacted.
@@ -882,6 +884,7 @@ _NEW_REQUEST_FIELDS = {
     "channels.GetFullChannelRequest": {"channel"},
     "messages.GetFullChatRequest": {"chat_id"},
     "messages.GetScheduledHistoryRequest": {"peer", "hash"},
+    "users.GetFullUserRequest": {"id"},  # spec 071
 }
 
 
@@ -918,6 +921,7 @@ def test_new_request_fields_are_pinned() -> None:
         "functions.contacts.SearchRequest(q=w, limit=50, bots=True)",
         "functions.channels.GetFullChannelRequest(c)",
         "functions.messages.GetFullChatRequest(chat_id=1, extra=2)",
+        "functions.users.GetFullUserRequest(u)",
         "functions.messages.GetScheduledHistoryRequest(peer=p, hash=h)",
     ],
 )
