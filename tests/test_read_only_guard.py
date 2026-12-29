@@ -84,6 +84,7 @@ REQUESTS = {
     "GetFullChannelRequest": "spec 062: facts of a supergroup or channel",
     "GetFullChatRequest": "spec 062: facts of a basic group",
     "GetScheduledHistoryRequest": "spec 062: the schedule of one chat",
+    "GetFullUserRequest": "spec 071: bio and contact state of one person",
     "GetUsersRequest": "sign-in check: the same request that get_me already sends",
 }
 
@@ -114,6 +115,7 @@ QUALIFIED_REQUESTS = {
     ("messages", "SearchGlobalRequest"),
     ("messages", "SearchRequest"),
     ("users", "GetUsersRequest"),
+    ("users", "GetFullUserRequest"),
 }
 
 # Requests Telethon sends INSIDE an allowed helper. They never appear in `src/`, so no AST
@@ -204,6 +206,7 @@ CALLED_ATTRIBUTES = {
     "InputUserSelf",  # the argument of the sign-in check's GetUsersRequest
     "PeerChannel",  # spec 043: the number of the discussion group of a post
     "InputPeerEmpty",
+    "InputPeerSelf",  # spec 059: the owner as sender, no Saved Messages chat
     "ReactionCustomEmoji",
     "ReactionEmoji",
     # Python standard library and plain data

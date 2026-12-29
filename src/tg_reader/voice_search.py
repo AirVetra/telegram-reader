@@ -68,7 +68,8 @@ from tg_reader.telegram.models import (
 from tg_reader.voice_cache import Transcript, VoiceTexts
 from tg_reader.waits import FloodWaiter
 
-CALL_BUDGET = 60.0  # seconds for download and listening, Telegram's waits not counted
+CALL_BUDGET = 35.0  # seconds for download and listening, Telegram's waits not counted (spec 070)
+FIRST_BUDGET = 60.0  # the first message of a call, so that every call gets further
 MAX_LISTENED = 30  # messages downloaded and listened to in one call
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_HIT_MESSAGES = 10
@@ -188,10 +189,12 @@ class _Run:
         before: datetime.datetime | None,
         clock: Callable[[], float],
         budget: float,
+        first_budget: float,
     ) -> None:
         self.ctx, self.waiter, self.target, self.readable = ctx, waiter, target, readable
         self.words, self.topic, self.since, self.before = words, topic, since, before
         self.engine, self.texts, self.clock, self.budget = engine, texts, clock, budget
+        self.first_budget = first_budget
         self.session: voice.Session | None = None
         self.began, self.waited_at_start = clock(), waiter.waited
         self.hits: list[VoiceHit] = []
@@ -308,7 +311,7 @@ class _Run:
     async def listen(self, facts: AttachmentFacts) -> bool:
         """Download one message and turn it into text. False: the call ends here."""
         number = facts.message.id
-        # The first message of a call has the whole time, so that every call gets further.
+        # The first message of a call has its own, longer time, so that every call gets further.
         first = not self.listened
         began, waited = self.clock(), self.waiter.waited
         self.listened += 1
@@ -318,7 +321,7 @@ class _Run:
         def remaining() -> float:
             if not first:
                 return self.left()
-            return self.budget - (self.clock() - began - (self.waiter.waited - waited))
+            return self.first_budget - (self.clock() - began - (self.waiter.waited - waited))
 
         async def fetch() -> bytes | None:
             async with asyncio.timeout(remaining()):
@@ -460,6 +463,7 @@ async def search_in_voice(
     clock: Callable[[], float] = time.monotonic,
     now: datetime.datetime | None = None,
     budget: float = CALL_BUDGET,
+    first_budget: float = FIRST_BUDGET,
     texts: VoiceTexts | None = None,
 ) -> VoiceSearchResult:
     """The voice messages and round videos of one chat, newest first, that say every one of
@@ -521,6 +525,7 @@ async def search_in_voice(
                 before=query.before_at,
                 clock=clock,
                 budget=budget,
+                first_budget=first_budget,
             )
             try:
                 await run.pages(sender_number, offset_id)

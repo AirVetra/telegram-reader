@@ -9,8 +9,12 @@ from pathlib import Path
 
 import pytest
 from chat_facts_world import GARDEN, NEWS, TALK, answer, names, world
+from list_chats_world import chat, lists, no_sleep
 
+from tg_reader import secrets_store
 from tg_reader.access import Access
+from tg_reader.errors import SessionEnded
+from tg_reader.server import build_server
 from tg_reader.telegram.models import ChatFacts, ChatInfo, ChatKind
 
 HIDDEN = "a hidden chat"
@@ -387,3 +391,110 @@ async def test_a_text_with_only_open_chats_comes_back_unchanged(tmp_path: Path, 
 @pytest.mark.parametrize("about", ["@garden_test_.ru", "_@garden_test_.看"])
 async def test_an_underscore_before_a_dot_is_not_a_domain(tmp_path: Path, about: str) -> None:
     assert "garden" not in await _said(tmp_path, about)
+
+
+# --- spec 071, review: a chat joined a moment ago stands only in the description ----------------
+
+
+async def test_a_new_closed_chat_in_a_description_of_a_kept_list(tmp_path: Path) -> None:
+    fake = world(garden=ChatFacts(about="see @new_group_test"))
+    server = build_server(lambda _creds: fake, no_sleep, lists(tmp_path, "", "mode: review\n"))
+    await server.call_tool("chat_info", {"chat": GARDEN.chat_id})
+    new = chat(-1001000000077, ChatKind.SUPERGROUP, "New Group Test")
+    fake.add_chat(replace(new, username="new_group_test"))
+    result = await server.call_tool("chat_info", {"chat": GARDEN.chat_id})
+    assert "new_group" not in str(result) and HIDDEN in str(result)
+
+
+@pytest.mark.parametrize("number", ["9" * 5000, "-" + "9" * 20])
+async def test_a_very_long_number_is_not_found(tmp_path: Path, number: str) -> None:
+    failed, text = await answer(world(), tmp_path, "chat_info", chat=number)
+    assert failed and "not found" in text.casefold(), text[:200]
+
+
+# --- spec 071, second review: signs before and after a name, address forms, an ended sign-in ----
+
+
+@pytest.mark.parametrize("about", ["\u2764\ufe0fCity Talk Test", "City Talk Test\ufe0f!"])
+async def test_a_sign_beside_the_name_of_a_hidden_linked_chat(tmp_path: Path, about: str) -> None:
+    text = await _linked_hidden(tmp_path, about)
+    assert not _leaks(text), text
+    assert HIDDEN in text
+
+
+@pytest.mark.parametrize("form", ["telegram:{}", "telegram.org/{}", "t.me,{}"])
+async def test_an_address_form_of_a_chat_joined_a_moment_ago(tmp_path: Path, form: str) -> None:
+    fake = world(garden=ChatFacts(about=f"see {form.format('new_group_test')}"))
+    server = build_server(lambda _creds: fake, no_sleep, lists(tmp_path, "", "mode: review\n"))
+    await server.call_tool("chat_info", {"chat": GARDEN.chat_id})
+    new = chat(-1001000000077, ChatKind.SUPERGROUP, "New Group Test")
+    fake.add_chat(replace(new, username="new_group_test"))
+    result = await server.call_tool("chat_info", {"chat": GARDEN.chat_id})
+    assert "new_group" not in str(result) and HIDDEN in str(result)
+
+
+async def test_an_ended_sign_in_while_the_list_is_read_again(tmp_path: Path) -> None:
+    fake = world(garden=ChatFacts(about="see @new_group_test"))
+    server = build_server(lambda _creds: fake, no_sleep, lists(tmp_path, "", "mode: review\n"))
+    await server.call_tool("chat_info", {"chat": GARDEN.chat_id})
+    fake.errors["list_dialogs"] = SessionEnded("SessionEnded")
+    result = await server.call_tool("chat_info", {"chat": GARDEN.chat_id})
+    assert "(SessionEnded)" not in str(result), result
+    stored = secrets_store.load()
+    assert stored is not None and stored.session is None
+
+
+# --- spec 071, last review: an unseen sign that joins a hidden name to a letter or a digit ----
+
+PLANS = replace(
+    chat(-1001000000009, ChatKind.SUPERGROUP, "Secret Plans Test"), username="secret_plans_test"
+)
+JOINED = [
+    "Channel\u3164Secret Plans Test",
+    "Secret Plans Test\u3164Channel",
+    "1\ufe0fSecret Plans Test",
+    "join\u3164secret_plans_test",
+    "secret_plans_test\ufe0fx",
+    "t.me / secret_plans_test\u3164join",
+    "@secret_\ufe0fplans_test\u3164join",
+    "t.me / secret_\ufe0fplans_test\u3164join",
+    "join\u3164secret_\ufe0fplans_test",
+]
+
+
+async def _plans(tmp_path: Path, about: str, linked: ChatInfo | None) -> str:
+    fake = world(news=ChatFacts(about=about, members=1, linked=linked))
+    fake.dialogs.append(PLANS)
+    excluded = f"{PLANS.chat_id}\n"
+    failed, text = await answer(fake, tmp_path, "chat_info", excluded, chat=NEWS.chat_id)
+    assert not failed, text
+    return _about(text)
+
+
+@pytest.mark.parametrize("about", JOINED)
+async def test_a_name_joined_by_an_unseen_sign_is_hidden(tmp_path: Path, about: str) -> None:
+    text = (await _plans(tmp_path, about, PLANS)).casefold()
+    assert "secret" not in text and HIDDEN in text, text
+
+
+async def test_a_spaced_address_of_a_chat_that_is_not_linked(tmp_path: Path) -> None:
+    text = await _plans(tmp_path, "t.me / secret_plans_test\u3164join", None)
+    assert "secret" not in text and HIDDEN in text, text
+
+
+@pytest.mark.parametrize("form", ["tg:c/{}/c/{}", "telegram:c/{}/c/{}", "t.me,c/{},c/{}"])
+async def test_a_second_chat_number_in_one_address_reads_the_list_again(
+    tmp_path: Path, form: str
+) -> None:
+    fake = world(garden=ChatFacts(about=f"see {form.format(1000000001, 1000000077)}"))
+    server = build_server(lambda _creds: fake, no_sleep, lists(tmp_path, "", "mode: review\n"))
+    await server.call_tool("chat_info", {"chat": GARDEN.chat_id})
+    fake.add_chat(chat(-1001000000077, ChatKind.SUPERGROUP, "New Group Test"))
+    result = await server.call_tool("chat_info", {"chat": GARDEN.chat_id})
+    assert "1000000077" not in str(result) and HIDDEN in str(result)
+
+
+@pytest.mark.parametrize("about", JOINED[-3:-1])
+async def test_signs_inside_and_after_a_name_that_is_not_linked(tmp_path: Path, about: str) -> None:
+    text = await _plans(tmp_path, about, None)
+    assert "plans" not in text and HIDDEN in text, text

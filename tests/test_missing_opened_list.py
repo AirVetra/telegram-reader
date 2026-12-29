@@ -129,8 +129,10 @@ async def test_every_tool_answers_the_text_and_reaches_no_telegram(tmp_path: Pat
         "list_chats": {},
         "scheduled_messages": {},  # spec 062
         "morning_digest": {},  # spec 069
+        "my_messages": {},  # spec 059
         "search_public_chats": {"words": "x"},  # spec 062
         "chat_info": {"chat": -1},  # spec 062
+        "person_info": {"chat": -1},  # spec 071
         "unread_chats": {},
         "read_around": {"chat": -4, "message": 1},
         "read_replies": {"chat": -4, "message": 1},

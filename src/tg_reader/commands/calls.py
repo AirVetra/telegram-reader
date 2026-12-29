@@ -24,6 +24,7 @@ MAX_DAYS = 90
 TOOL_ORDER = (
     "find_chats",
     "chat_info",  # spec 062
+    "person_info",  # spec 071
     "search_public_chats",  # spec 062
     "scheduled_messages",  # spec 062
     "list_chats",  # spec 060
@@ -42,6 +43,7 @@ TOOL_ORDER = (
     "chat_folders",
     "folder_chats",
     "folder_digest",  # spec 034
+    "my_messages",  # spec 059
     "attachment_text",
     "view_picture",  # spec 050
     "voice_text",  # spec 044

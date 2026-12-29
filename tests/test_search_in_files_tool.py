@@ -328,12 +328,12 @@ def test_the_readme_describes_the_tool() -> None:
         "- `search_in_files`:",
         "20 files",
         "50 MB",
-        "60 seconds",
+        "35 seconds",
         "older_than",
         "at the start of a word",
         "a word split by a hyphen at the end of a line",
         "mcp__telegram-reader__search_in_files",
-        "thirty-five tools",
+        "thirty-seven tools",
     ):
         assert words in readme, words
     assert "twenty-seven" not in readme

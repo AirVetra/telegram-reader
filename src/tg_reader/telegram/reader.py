@@ -100,6 +100,7 @@ from tg_reader.telegram.models import (
     NotifyDefaults,
     OutboxRead,
     Person,
+    PersonFacts,
     PictureFacts,
     PictureSize,
     PinnedPage,
@@ -425,6 +426,13 @@ class TelegramPort(Protocol):
         """The facts of one group or channel (one request, a read; spec 062). Raises
         `ChatNotFound` when a channel has no known peer, `ChatFactsRefused` when Telegram does
         not give the facts to this account, `SessionEnded` if the sign-in was ended."""
+        ...
+
+    async def person_facts(self, person: Readable) -> PersonFacts:
+        """The bio of one person, whether they are a contact, marks and @names (one
+        `users.getFullUser`, a read; spec 071). Raises `ChatNotFound` when the person has no
+        known peer or Telegram does not know the number, `SessionEnded` if the sign-in was
+        ended."""
         ...
 
     async def search_public_chats(self, words: str) -> tuple[PublicChat, ...]:
@@ -827,6 +835,8 @@ class TelethonReader:
         self._qr: Any = None  # Telethon QRLogin, held in memory only
         # chat_id -> InputPeer from the dialog pass, for the read methods of later slices.
         self._peers: dict[int, Any] = {}
+        # The owner's number, from `get_me` (spec 059).
+        self._own_id: int | None = None
         # spec 054: old number of an upgraded basic group -> its supergroup's number.
         self._upgraded: dict[int, int] = {}
         # (chat_id, message number) -> the Telethon message found by `attachment_facts`, kept
@@ -859,7 +869,9 @@ class TelethonReader:
                 except _ENDED:
                     return None
                 user = answer[0]
-        return _me_from(user)
+        me = _me_from(user)
+        self._own_id = me.user_id
+        return me
 
     async def send_code(self, phone: str) -> str:
         async with _translating():
@@ -1564,6 +1576,9 @@ class TelethonReader:
             kwargs["limit"] = scan_limit
         if sender is not None and not own_filter:
             sender_peer = self._peers.get(sender)
+            if sender_peer is None and sender == self._own_id:
+                # The owner without a Saved Messages chat is in no chat list (spec 059).
+                sender_peer = types.InputPeerSelf()
             if sender_peer is None:
                 raise TgError("SenderNotFound")
         if before is not None:
@@ -1870,6 +1885,21 @@ class TelethonReader:
             except _NO_FACTS as exc:
                 raise ChatFactsRefused("ChatFactsRefused") from exc
         return _chat_facts(response, number, basic)
+
+    async def person_facts(self, person: Readable) -> PersonFacts:
+        number = person.chat.chat_id
+        peer = self._peers.get(number)
+        if peer is None:
+            raise ChatNotFound(str(number))
+        request = functions.users.GetFullUserRequest(id=utils.get_input_user(peer))
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except errors.UserIdInvalidError as exc:
+                raise ChatNotFound(str(number)) from exc
+        return _person_facts(response, number)
 
     async def search_public_chats(self, words: str) -> tuple[PublicChat, ...]:
         # Only the two documented inputs: `broadcasts` and `bots` are never set.
@@ -2688,6 +2718,26 @@ def _chat_facts(response: Any, number: int, basic: bool) -> ChatFacts:
         paid_stars=_real_int(getattr(full, "send_paid_messages_stars", None)),
         has_scheduled=full.has_scheduled is True,
         marks=_marks(entity),
+    )
+
+
+def _person_facts(response: Any, number: int) -> PersonFacts:
+    """What the card keeps of a `users.UserFull` answer (spec 071): the bio and, from the user
+    of the same number, the contact state, the marks and the @names. Everything else of the
+    answer is not read: not the phone number, the status, the birthday or the chat settings."""
+    full = getattr(response, "full_user", None)
+    if not isinstance(full, types.UserFull) or full.id != number:
+        raise TgError("UnknownAnswerType")
+    user = next((u for u in response.users if u.id == number), None)
+    if not isinstance(user, types.User) or user.min:
+        return PersonFacts(about=full.about or "")
+    primary = _public_username(user)
+    others = tuple(name for name in _active_usernames(user) if name != primary)
+    return PersonFacts(
+        about=full.about or "",
+        contact=bool(user.contact),
+        marks=_marks(user),
+        usernames=(primary, *others) if primary else others,
     )
 
 

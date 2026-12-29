@@ -8,6 +8,7 @@ each chat. Nothing is marked as read.
 
 import datetime
 import functools
+import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -27,7 +28,14 @@ from tg_reader.catchup import (
     wait_stop_line,
 )
 from tg_reader.digest import _GONE_ERRORS, could_not_read_line, not_covered_line
-from tg_reader.errors import InvalidInput, LongWait, SessionEnded, SignInInvalid, TgError
+from tg_reader.errors import (
+    InvalidInput,
+    LongWait,
+    Offline,
+    SessionEnded,
+    SignInInvalid,
+    TgError,
+)
 from tg_reader.formatting import (
     MAX_ANSWER,
     Answer,
@@ -59,6 +67,8 @@ from tg_reader.waiting import (
     waiting_them_line,
 )
 from tg_reader.waits import FloodWaiter
+
+_log = logging.getLogger(__name__)
 
 BEFORE_TEXT = 200  # characters of the one message before the waiting ones
 
@@ -98,7 +108,7 @@ class WaitingEntry:
 
 @dataclass(frozen=True)
 class WordsPart:
-    """The numbers of one part: chats beyond `limit`, and chats that Telegram refused."""
+    """The numbers of one part: chats beyond `limit`, and chats that could not be read."""
 
     more: int = 0
     gone: int = 0
@@ -120,6 +130,7 @@ class WordsResult:
     named: bool = False
     not_listed: int = 0
     wait_stop: str | None = None
+    lost: bool = False  # the connection was lost; `left` holds what was not read
 
 
 def validate_words(per_chat: int | float, chats: Sequence[int] | None) -> int:
@@ -172,7 +183,7 @@ async def waiting_words(
                 not_listed = len(wanted) - len(for_you) - len(for_them)
             chosen = [(chat, True) for chat in for_you[: query.limit]]
             chosen += [(chat, False) for chat in for_them[: query.limit]]
-            entries, left, gone, wait_stop = await _read(ctx, waiter, chosen, count, clock)
+            entries, left, gone, wait_stop, lost = await _read(ctx, waiter, chosen, count, clock)
         except SessionEnded as exc:
             raise SignInInvalid("SignInInvalid") from exc
     return WordsResult(
@@ -187,6 +198,7 @@ async def waiting_words(
         chats is not None,
         not_listed,
         wait_stop,
+        lost,
     )
 
 
@@ -196,9 +208,12 @@ async def _read(
     chosen: list[tuple[ChatInfo, bool]],
     per_chat: int,
     clock: Callable[[], float],
-) -> tuple[tuple[WaitingEntry, ...], tuple[tuple[ChatInfo, bool], ...], list[bool], str | None]:
-    """The entries, the chats left for the next part, the part of each refused chat and the
-    time of a long wait. The limits are those of `unread_chats` with `per_chat`."""
+) -> tuple[
+    tuple[WaitingEntry, ...], tuple[tuple[ChatInfo, bool], ...], list[bool], str | None, bool
+]:
+    """The entries, the chats left for the next part, the part of each chat that could not be
+    read, the time of a long wait and whether the connection was lost. The limits are those of
+    `unread_chats` with `per_chat`."""
     entries: list[WaitingEntry] = []
     gone: list[bool] = []
     began, waited_at_start = clock(), waiter.waited
@@ -209,7 +224,7 @@ async def _read(
         worked = clock() - began - (waiter.waited - waited_at_start)
         # The first chat is always read, so every part goes further than the one before.
         if position >= MAX_CATCHUP_READS or (position and worked >= CATCHUP_BUDGET):
-            return tuple(entries), tuple(chosen[position:]), gone, None
+            return tuple(entries), tuple(chosen[position:]), gone, None, False
         try:
             page = await waiter.call(
                 functools.partial(
@@ -219,15 +234,21 @@ async def _read(
         except LongWait as exc:
             if not entries:
                 raise  # nothing was read: the usual wait text
-            return tuple(entries), tuple(chosen[position:]), gone, exc.time_text
+            return tuple(entries), tuple(chosen[position:]), gone, exc.time_text, False
+        except Offline:
+            if not entries:
+                raise  # nothing was read: the usual connection text
+            return tuple(entries), tuple(chosen[position:]), gone, None, True
         except TgError as exc:
-            if type(exc) is not TgError or exc.error_name not in _GONE_ERRORS:
+            if type(exc) is not TgError:
                 raise
-            gone.append(for_you)  # a retry can never cover it
+            if exc.error_name not in _GONE_ERRORS:
+                _log.warning("chat read failed: %s", exc.error_name)
+            gone.append(for_you)
             continue
         # Hidden names and links first: no message goes on before this step.
         entries.append(_entry(chat, for_you, _hidden_page(ctx, chat.chat_id, page), per_chat))
-    return tuple(entries), (), gone, None
+    return tuple(entries), (), gone, None, False
 
 
 def _entry(chat: ChatInfo, for_you: bool, page: MessagePage, per_chat: int) -> WaitingEntry:
@@ -314,7 +335,7 @@ def _compose(result: WordsResult, texts: Sequence[str]) -> str:
         shown = zip(result.entries, texts, strict=False)
         body = [text for entry, text in shown if entry.for_you == for_you]
         if not body and any(side == for_you for _, side in left):
-            body.append(NOT_SHOWN_YET)
+            body.append(errors.MORNING_NOT_CHECKED if result.lost else NOT_SHOWN_YET)
         if part.gone:
             body.append(could_not_read_line(part.gone))
         if not body:
@@ -329,6 +350,8 @@ def _compose(result: WordsResult, texts: Sequence[str]) -> str:
     closing: list[str] = []
     if result.wait_stop is not None:
         closing.append(wait_stop_line(result.wait_stop))
+    if result.lost:
+        closing.append(errors.LOST_STOP)
     if left:
         closing.append(not_covered_line(len(left)))
         closing.append(next_part_line(result.per_chat, [chat.chat_id for chat, _ in left], None))

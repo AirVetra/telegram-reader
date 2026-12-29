@@ -3331,3 +3331,40 @@ async def test_missing_total_is_the_largest_count_for_several_answers() -> None:
 async def test_a_message_without_a_poll_has_none() -> None:
     page = await _read([_msg(1, "hello")])
     assert page.messages[0].poll is None
+
+
+# --- Spec 059: the owner as sender without a Saved Messages chat ---------------------------------
+
+
+async def _signed_in(reader: TelethonReader, client: MagicMock, uid: int) -> None:
+    client.get_me = AsyncMock(return_value=_person(uid, "Test", "User", phone="10000001234"))
+    await reader.get_me()
+
+
+async def test_the_owner_without_saved_messages_is_sent_as_self_in_a_group() -> None:
+    client = _search_client([_from(2, 99), _from(1, 99)])
+    reader = _reader_for(client)
+    await _signed_in(reader, client, 99)
+    page = await reader.search_messages(_readable(GROUP), words=None, limit=5, sender=99)
+    assert client.iter_call[1]["from_user"] == types.InputPeerSelf()
+    assert [m.id for m in page.messages] == [2, 1]
+
+
+async def test_the_owner_without_saved_messages_is_filtered_in_a_one_to_one_chat() -> None:
+    client = _search_client([_from(3, 99), _from(2, 7)])
+    reader = _user_chat_reader([])
+    reader._client = client  # type: ignore[attr-defined]
+    await _signed_in(reader, client, 99)
+    page = await reader.search_messages(_readable(PARTNER), words=None, limit=5, sender=99)
+    assert "from_user" not in client.iter_call[1]
+    assert [m.id for m in page.messages] == [3]
+
+
+async def test_another_sender_without_a_peer_is_still_not_found() -> None:
+    client = _search_client([_from(1, 7)])
+    reader = _reader_for(client)
+    await _signed_in(reader, client, 99)
+    with pytest.raises(TgError) as info:
+        await reader.search_messages(_readable(GROUP), words=None, limit=5, sender=7)
+    assert info.value.error_name == "SenderNotFound"
+    client.iter_messages.assert_not_called()

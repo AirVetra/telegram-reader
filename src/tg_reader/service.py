@@ -981,7 +981,7 @@ async def resolve_chat(ctx: Context, waiter: FloodWaiter, chat: str | int) -> Ch
     Raises `ChatNotFound`. The access check is the caller's next step.
     """
     text = str(chat).strip()
-    if re.fullmatch(r"-?[0-9]+", text):
+    if re.fullmatch(r"-?[0-9]{1,19}", text):
         number = int(text)
         found = next((c for c in ctx.chats if c.chat_id == number), None)
     elif text.startswith("@"):
@@ -2108,7 +2108,7 @@ async def search_chat(
                 min(limit, MAX_SEARCH_LIMIT),
                 should_stop if bounded else None,
             )
-            page = _hidden_page(ctx, target.chat_id, _end_of_words_page(page))
+            page = _hidden_page(ctx, target.chat_id, _end_of_words_page(page, query.before_at))
             if windowed:
                 result = await _search_chat_windows(
                     ctx, waiter, readable, page, query, window_before, window_after
@@ -2138,7 +2138,7 @@ async def search_chat(
             if type(exc) is TgError and exc.error_name == "SenderNotFound":
                 raise SenderNotFound(query.sender_text or "") from exc
             raise
-        page = _hidden_page(ctx, target.chat_id, _end_of_words_page(page))
+        page = _hidden_page(ctx, target.chat_id, _end_of_words_page(page, query.before_at))
         if windowed:
             result = await _search_chat_windows(
                 ctx, waiter, readable, page, query, window_before, window_after
@@ -2734,12 +2734,23 @@ async def _shared_chats(
         chats.append(one_to_one)
     if chat_type not in (None, "groups"):
         return chats
+    return chats + await shared_groups(ctx, waiter, sender.chat_id, members)
+
+
+async def shared_groups(
+    ctx: Context, waiter: FloodWaiter, user: int, members: frozenset[int] | None = None
+) -> list[ChatInfo]:
+    """The groups shared with `user` that may be read, the newest message first (specs 014 and
+    071). Only groups of the dialog pass; excluded, closed and unchecked groups never enter the
+    list, and at most `MAX_COMMON_PAGES` pages are asked for.
+    """
+    by_id = {chat.chat_id: chat for chat in ctx.chats}
     groups: dict[int, ChatInfo] = {}
     max_id = 0
     for _ in range(MAX_COMMON_PAGES):
         page = await waiter.call(
             functools.partial(
-                ctx.client.common_chats_page, sender.chat_id, max_id=max_id, limit=COMMON_PAGE_SIZE
+                ctx.client.common_chats_page, user, max_id=max_id, limit=COMMON_PAGE_SIZE
             )
         )
         before = len(groups)
@@ -2762,7 +2773,7 @@ async def _shared_chats(
         last = chat.unread.last_date if chat.unread is not None else None
         return (last is None, -(last or epoch).timestamp(), chat.chat_id)
 
-    return chats + sorted(groups.values(), key=newest_first)
+    return sorted(groups.values(), key=newest_first)
 
 
 def _end_before_shared_second(
@@ -3631,10 +3642,24 @@ def _message_date(message: MessageInfo) -> datetime.datetime:
     return message.date
 
 
-def _end_of_words_page(page: MessagePage) -> MessagePage:
-    """A part of a one-chat search by words that the limit ended inside one second: that second
-    goes whole to the next part, or, when the part holds nothing else, a line names it (the
-    rule of spec 042, which `_search_content` applies to a type)."""
+def _end_of_words_page(page: MessagePage, before: datetime.datetime | None = None) -> MessagePage:
+    """A part of a one-chat search that ended inside one second. When the limit ended it, that
+    second goes whole to the next part, or, when the part holds nothing else, a line names it
+    (the rule of spec 042, which `_search_content` applies to a type). When the time or the cap
+    of messages looked at ended it (spec 059), the next part starts one second later, so that
+    it asks for the whole second again. When that is not earlier than `before`, the second
+    cannot be asked again: the part keeps what it found, a line says that some of the second
+    were not looked at, and the next part starts before it. So every part moves back in time,
+    except a topic search whose last second alone holds more messages than the cap."""
+    if page.scanned_until is not None:
+        stop = page.scanned_until.replace(microsecond=0)
+        later = stop + datetime.timedelta(seconds=1)
+        if before is not None and stop >= before:
+            return page  # a topic search that looked only at messages not older than `before`
+        if before is not None and later >= before:
+            return replace(page, not_looked_at=stop)
+        kept = tuple(m for m in page.messages if m.date.replace(microsecond=0) != stop)
+        return replace(page, messages=kept, scanned_until=later)
     second = page.not_shown_at
     if second is None:
         return page

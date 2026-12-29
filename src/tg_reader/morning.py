@@ -22,7 +22,14 @@ from pathlib import Path
 
 from tg_reader import errors, morning_offer
 from tg_reader.digest import _GONE_ERRORS, could_not_read_line
-from tg_reader.errors import InvalidInput, LongWait, SessionEnded, SignInInvalid, TgError
+from tg_reader.errors import (
+    InvalidInput,
+    LongWait,
+    Offline,
+    SessionEnded,
+    SignInInvalid,
+    TgError,
+)
 from tg_reader.formatting import (
     NO_NAME,
     Answer,
@@ -212,6 +219,8 @@ class MorningResult:
     new_since: int = 0  # handled chats with a message since the first part
     notes: tuple[str, ...] = ()
     wait_stop: str | None = None
+    lost: bool = False  # the connection was lost, so this part stopped
+    mentions_lost: bool = False  # ... before the mention part was done
     next_from: str | None = None
     first: datetime.datetime | None = None
 
@@ -276,7 +285,7 @@ async def morning_digest(
             groups = _Groups(position=_START if cursor is None else cursor.groups)
             start = first - datetime.timedelta(hours=MENTION_HOURS)
             candidates = sorted(_mention_candidates(ctx, None), key=lambda c: c.chat_id)
-            if people.wait is None:
+            if people.wait is None and not people.lost:
                 await _mentions(ctx, work, groups, candidates, start, defaults, now)
             channels = _Channels(position=_START if cursor is None else cursor.channels)
             since = first - datetime.timedelta(hours=query.since_hours)
@@ -289,9 +298,11 @@ async def morning_digest(
                 (c for c in unread if not is_muted(c, defaults)), key=lambda c: c.chat_id
             )
             wait = people.wait or groups.wait
+            mentions_lost = people.lost or groups.lost
             if query.channels == "none":
                 channels.position = _DONE
-            elif wait is None:  # also when groups are left: news must not wait for the last part
+            # Also when groups are left: news must not wait for the last part.
+            elif wait is None and not mentions_lost:
                 await _channels(ctx, work, channels, wanted, since)
         except SessionEnded as exc:
             raise SignInInvalid("SignInInvalid") from exc
@@ -345,6 +356,8 @@ async def morning_digest(
         new_since=new_since,
         notes=tuple(groups.notes),
         wait_stop=wait,
+        lost=mentions_lost or channels.lost,
+        mentions_lost=mentions_lost,
         next_from=next_from,
         first=first,
     )
@@ -366,6 +379,7 @@ class _People:
     left: int = 0
     gone: int = 0
     wait: str | None = None
+    lost: bool = False
     unchecked: frozenset[bool] = frozenset()  # the sides (`for_you`) with a chat not shown
 
 
@@ -388,7 +402,7 @@ async def _people(
     over = max(0, len(for_you) - MAX_PEOPLE) + max(0, len(for_them) - MAX_PEOPLE)
     if not chosen:
         return _People()
-    entries, unread, gone, wait = await _read(ctx, work.waiter, chosen, PER_CHAT, work.clock)
+    entries, unread, gone, wait, lost = await _read(ctx, work.waiter, chosen, PER_CHAT, work.clock)
     work.units += len(entries)  # a later long wait keeps what was read here
     result = WordsResult((), (), WordsPart(), WordsPart(), PER_CHAT, defaults, now, limited=True)
     texts: list[str] = []
@@ -411,6 +425,7 @@ async def _people(
         over + len(unread) + len(entries) - fitted,
         len(gone),
         wait,
+        lost,
         frozenset([for_you for _, for_you in unread] + gone)
         | {entry.for_you for entry in entries[fitted:]},
     )
@@ -443,6 +458,7 @@ class _Groups:
     capped: int = 0
     miscounted: int = 0
     wait: str | None = None
+    lost: bool = False
 
 
 def _mention_block(
@@ -514,6 +530,11 @@ async def _mentions(
                 raise  # nothing was read: the usual wait text
             groups.wait = exc.time_text
             return
+        except Offline:
+            if not work.units:
+                raise  # nothing was read: the usual connection text
+            groups.lost = True
+            return  # the group, also a half-checked one, is checked again in the next part
         except TgError as exc:
             if type(exc) is not TgError:
                 raise
@@ -549,6 +570,7 @@ class _Channels:
     shown: int = 0
     gone: int = 0
     wait: str | None = None
+    lost: bool = False
 
 
 def _unread_channels(pool: list[ChatInfo], since: datetime.datetime) -> list[ChatInfo]:
@@ -667,6 +689,11 @@ async def _channels(
                 raise
             channels.wait = exc.time_text
             return
+        except Offline:
+            if not work.units:
+                raise
+            channels.lost = True
+            return
         except TgError as exc:
             if type(exc) is not TgError:
                 raise
@@ -756,8 +783,13 @@ def _left_out(result: MorningResult) -> str:
         lines.append(errors.morning_new_since(result.new_since, moment))
     if result.wait_stop is not None:
         lines.append(errors.morning_wait(result.wait_stop))
+    if result.lost:
+        lines.append(errors.LOST_STOP)
     if not lines:
-        lines.append(errors.MORNING_NOTHING_LEFT)
+        first_part = result.query.cursor is None
+        lines.append(
+            errors.MORNING_NOTHING_LEFT if first_part else errors.MORNING_NOTHING_LEFT_HERE
+        )
     if result.next_from is not None:
         lines.append(errors.morning_next_part(result.next_from))
     return "\n".join([LEFT_OUT, *lines])
@@ -780,10 +812,13 @@ def morning_answer(result: MorningResult, *, offer: bool, speech_ready: bool) ->
         or result.mentions_capped
         or result.mentions_miscounted
         or result.notes  # a wait in the channels says nothing about the groups
+        or result.mentions_lost
     )
     none = errors.MORNING_NOT_CHECKED if partly else errors.PART_EMPTY
-    blocks += _section(MENTIONS_HEAD, result.mentions, none if first_part else None)
-    blocks += _section(NEWS_HEAD, result.news, None)
+    said = first_part or result.mentions_lost
+    blocks += _section(MENTIONS_HEAD, result.mentions, none if said else None)
+    news_unread = result.lost and result.channels_left > 0
+    blocks += _section(NEWS_HEAD, result.news, errors.MORNING_NOT_CHECKED if news_unread else None)
     if result.for_you or result.for_them or result.mentions or result.news or result.notes:
         blocks.insert(0, header())
     blocks.append(_left_out(result))

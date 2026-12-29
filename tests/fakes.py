@@ -32,6 +32,7 @@ from tg_reader.telegram.models import (
     MessagePage,
     NotifyDefaults,
     OutboxRead,
+    PersonFacts,
     PinnedPage,
     PollFacts,
     PollVote,
@@ -251,6 +252,8 @@ class FakeTelegram:
         self.reactions: dict[tuple[int, int], ReactionFacts] = {}
         # Spec 062: the facts of a group or channel by chat number.
         self.chat_facts_by: dict[int, ChatFacts] = {}
+        # Spec 071: the facts of a person by chat number.
+        self.person_facts_by: dict[int, PersonFacts] = {}
         self.public_chats: tuple[PublicChat, ...] = ()  # spec 062: the answer of any words
         self.scheduled: dict[int, tuple[ScheduledItem, ...]] = {}  # spec 062, by chat number
         # Spec 038: the people of each message, in Telegram's order, paged by a number offset.
@@ -698,6 +701,10 @@ class FakeTelegram:
     async def chat_facts(self, chat: Readable) -> ChatFacts:
         self._record("chat_facts", chat.chat.chat_id)
         return self.chat_facts_by.get(chat.chat.chat_id, ChatFacts())
+
+    async def person_facts(self, person: Readable) -> PersonFacts:
+        self._record("person_facts", person.chat.chat_id)
+        return self.person_facts_by.get(person.chat.chat_id, PersonFacts())
 
     async def search_public_chats(self, words: str) -> tuple[PublicChat, ...]:
         self._record("search_public_chats", words)

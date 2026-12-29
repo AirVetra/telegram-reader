@@ -135,7 +135,7 @@ async def test_refreshed_list_has_no_hidden_draft(tmp_path: Path) -> None:
 
 def test_instructions_about_a_cut_answer() -> None:
     assert (
-        "When an answer is cut, its last lines say so, and how to go on where that is possible."
+        "A cut answer says so in its last lines, and how to go on if possible."  # spec 059: shorter
         in instructions.SERVER_INSTRUCTIONS
     )
 
