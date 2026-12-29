@@ -81,11 +81,13 @@ class Searched:
     """What a search of one file's text found (spec 052): the passages (none: not every word
     is there), the length of the whole text, of which only the first
     `text_match.MAX_SEARCHED` characters are searched, and the count of pages, sheets or
-    slides."""
+    slides. `found` (spec 072, only when one word is enough): the positions of the words that
+    are there, in the list of words."""
 
     passages: tuple[Passage, ...]
     total: int
     pages: int | None = None
+    found: tuple[int, ...] = ()
 
 
 _UTF16_MARKS = (b"\xff\xfe", b"\xfe\xff")

@@ -44,6 +44,7 @@ from tg_reader import (
     marks,
     pictures,
     secrets_store,
+    video,
     voice,
 )
 from tg_reader import tags as tag_rules
@@ -95,7 +96,7 @@ from tg_reader.errors import (
 )
 from tg_reader.forum_unread import ForumUnread, forum_unread
 from tg_reader.links import ChatTarget, chat_targets, compose, loose_reading
-from tg_reader.names import SAVED_MESSAGES, display_name, fold_variants, folds
+from tg_reader.names import SAVED_MESSAGES, comparable, display_name, fold_variants, folds
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import (
     HIDDEN_FORWARD,
@@ -849,13 +850,16 @@ def _fallback_words(needle: str) -> list[tuple[str, ...]]:
     words: list[tuple[str, ...]] = []
     seen: set[tuple[str, ...]] = set()
     for word in needle.split():
-        variants = fold_variants(word)
-        if not variants:
-            continue
-        stripped = tuple(_FALLBACK_EDGE.sub("", form) for form in variants)
-        if not stripped[0] or sum(ch in _FALLBACK_LETTERS for ch in stripped[0]) < 4:
-            continue
-        if stripped not in seen:
+        # The word as typed, then composed (NFC): an accent typed as its own sign equals the
+        # composed letter, and no earlier match is lost.
+        readings = (word, unicodedata.normalize("NFC", word))
+        kept: list[str] = []
+        for reading in dict.fromkeys(readings):
+            forms = [_FALLBACK_EDGE.sub("", form) for form in fold_variants(reading)]
+            if forms and sum(ch in _FALLBACK_LETTERS for ch in forms[0]) >= 4:
+                kept += (form for form in forms if form)
+        stripped = tuple(dict.fromkeys(kept))
+        if stripped and stripped not in seen:
             seen.add(stripped)
             words.append(stripped)
     return words
@@ -1142,6 +1146,8 @@ def hide_excluded_names(
     by_number: dict[int, ChatInfo],
     chat_id: int,
     messages: Iterable[MessageInfo],
+    *,
+    extras: bool = False,
 ) -> tuple[MessageInfo, ...]:
     """Replace the names of excluded chats in forward lines (spec 005, tech spec 2.4), let
     the name of a shared contact show only when it is not hidden (spec 048), apply
@@ -1150,7 +1156,14 @@ def hide_excluded_names(
 
     `chat_id` is the chat the messages belong to: a sender equal to it is never hidden.
     A message with nothing to hide is returned as the same object.
+    `extras` (the four tools that read one chat, spec 077): make the quote, preview and button
+    lines. Without it the raw values are dropped.
     """
+    lookup = None
+    if extras:
+        from tg_reader import message_extras  # late: it uses `chat_facts`, which uses this
+
+        lookup = message_extras.Lookup(access, by_number)
 
     def one(message: MessageInfo) -> MessageInfo:
         if message.comments_group is not None and not _comments_hidden(
@@ -1159,6 +1172,11 @@ def hide_excluded_names(
             message = replace(message, comments_shown=True)
         if message.links or message.rich_lines:
             message = _hide_in_links(access, by_number, message)
+        if message.quote or message.preview or message.buttons:
+            if lookup is None:
+                message = replace(message, quote=None, preview=None, buttons=())
+            else:
+                message = message_extras.apply(lookup, chat_id, message)
         source = message.forward_source
         if (
             source is not None
@@ -1196,9 +1214,11 @@ def hide_excluded_names(
     return tuple(one(message) for message in messages)
 
 
-def _hidden_page(ctx: Context, chat_id: int, page: MessagePage) -> MessagePage:
+def _hidden_page(
+    ctx: Context, chat_id: int, page: MessagePage, *, extras: bool = False
+) -> MessagePage:
     by_number = {chat.chat_id: chat for chat in ctx.chats}
-    messages = hide_excluded_names(ctx.access, by_number, chat_id, page.messages)
+    messages = hide_excluded_names(ctx.access, by_number, chat_id, page.messages, extras=extras)
     return replace(page, messages=messages)
 
 
@@ -1332,7 +1352,7 @@ async def read_messages(
                 if type(exc) is TgError and exc.error_name == "ChatNotFound":
                     raise ChatNotFound(str(chat).strip()) from exc
                 raise
-        page = _hidden_page(ctx, target.chat_id, page)
+        page = _hidden_page(ctx, target.chat_id, page, extras=True)
         page = replace(page, messages=await label_topics(ctx, waiter, target, page.messages))
     return ReadResult(
         page,
@@ -1479,13 +1499,10 @@ async def read_around(
         at_start, at_newest = found.at_start, found.at_newest
         by_number = {c.chat_id: c for c in ctx.chats}
         target, *older = hide_excluded_names(
-            ctx.access, by_number, target_chat.chat_id, (wanted, *older_found)
+            ctx.access, by_number, target_chat.chat_id, (wanted, *older_found), extras=True
         )
         newer = hide_excluded_names(
-            ctx.access,
-            by_number,
-            target_chat.chat_id,
-            reversed(newer_found),
+            ctx.access, by_number, target_chat.chat_id, reversed(newer_found), extras=True
         )
         target, *rest = await label_topics(ctx, waiter, target_chat, (target, *older, *newer))
         older, newer = rest[: len(older)], tuple(rest[len(older) :])
@@ -1792,7 +1809,7 @@ async def read_replies(
         replies.reverse()
         by_number = {c.chat_id: c for c in ctx.chats}
         target, *kept = hide_excluded_names(
-            ctx.access, by_number, target_chat.chat_id, (found[0], *replies[:shown])
+            ctx.access, by_number, target_chat.chat_id, (found[0], *replies[:shown]), extras=True
         )
         target, *kept = await label_topics(ctx, waiter, target_chat, (target, *kept))
     return RepliesResult(target, tuple(kept), len(replies) > shown, window_end)
@@ -1856,10 +1873,12 @@ async def _comments(
             raise CommentsHidden("CommentsHidden")
     if not page.messages and not page.more:
         return empty(errors.NO_COMMENTS if before_message is None else errors.NO_OLDER_COMMENTS)
-    (header,) = hide_excluded_names(ctx.access, by_number, readable.chat.chat_id, (post,))
+    (header,) = hide_excluded_names(
+        ctx.access, by_number, readable.chat.chat_id, (post,), extras=True
+    )
     base = post.link
     comments = []
-    for message in hide_excluded_names(ctx.access, by_number, group, page.messages):
+    for message in hide_excluded_names(ctx.access, by_number, group, page.messages, extras=True):
         # A direct comment answers the copy of the post: no reply line (spec 043, tech 2.4).
         nested = message.reply_top is not None and message.reply_to != message.reply_top
         comments.append(
@@ -1957,7 +1976,9 @@ async def resolve_sender(
     A display name is not a sender name. Never hands a number or a name to Telethon.
     """
     found: ChatInfo | None = None
-    if re.fullmatch(r"-?[0-9]+", text):
+    # A longer number is no chat number (as in `person_info`), and `int` cannot read thousands
+    # of digits.
+    if re.fullmatch(r"-?[0-9]{1,19}", text):
         found = next((c for c in ctx.chats if c.chat_id == int(text)), None)
     else:
         handle = text.removeprefix("@")
@@ -3073,7 +3094,7 @@ async def _named_unread(ctx: Context, waiter: FloodWaiter, chat: str | int) -> U
     needle = display_name(text).casefold()
     forms = folds(text) if needle else frozenset()
     matched: list[tuple[ChatInfo, bool]] = []
-    if re.fullmatch(r"-?[0-9]+", text):
+    if re.fullmatch(r"-?[0-9]{1,19}", text):  # longer: no chat number, and `int` may fail
         number = int(text)
         found = next((c for c in pool if c.chat_id == number), None)
         if found is not None:
@@ -3587,6 +3608,8 @@ async def resolve_topic(
     number: int | None = topic if isinstance(topic, int) else None
     text = str(topic).strip()
     if number is None and _TOPIC_DIGITS.fullmatch(text):
+        if len(text) > 19:  # no topic number, and `int` cannot read thousands of digits
+            raise NoSuchTopic("NoSuchTopic")
         number = int(text)
     if number is not None:
         _refuse_excluded_topics(readable, (number,))
@@ -3598,7 +3621,7 @@ async def resolve_topic(
         if number not in titles:
             raise NoSuchTopic("NoSuchTopic")
         return number
-    wanted = display_name(text).casefold()
+    wanted = comparable(text)
     matches: list[int] = []
     cursor: TopicsCursor | None = None
     total = 0
@@ -3608,7 +3631,7 @@ async def resolve_topic(
             waiter,
             functools.partial(ctx.client.forum_topics, chat.chat_id, cursor=cursor),
         )
-        matches += [t.number for t in page.topics if display_name(t.name).casefold() == wanted]
+        matches += [t.number for t in page.topics if comparable(t.name) == wanted]
         cursor = page.next
         total = page.total
         if cursor is None:
@@ -3647,19 +3670,18 @@ def _end_of_words_page(page: MessagePage, before: datetime.datetime | None = Non
     second goes whole to the next part, or, when the part holds nothing else, a line names it
     (the rule of spec 042, which `_search_content` applies to a type). When the time or the cap
     of messages looked at ended it (spec 059), the next part starts one second later, so that
-    it asks for the whole second again. When that is not earlier than `before`, the second
-    cannot be asked again: the part keeps what it found, a line says that some of the second
-    were not looked at, and the next part starts before it. So every part moves back in time,
-    except a topic search whose last second alone holds more messages than the cap."""
+    it asks for the whole second again; when the part then holds nothing, `moved` says that it
+    saw a match. When that moment is not earlier than `before`, the second cannot be asked
+    again: the part keeps what it found, a line says that some of the second may not have been
+    looked at, and the next part starts before it. So every part moves back in time."""
     if page.scanned_until is not None:
         stop = page.scanned_until.replace(microsecond=0)
         later = stop + datetime.timedelta(seconds=1)
-        if before is not None and stop >= before:
-            return page  # a topic search that looked only at messages not older than `before`
         if before is not None and later >= before:
             return replace(page, not_looked_at=stop)
         kept = tuple(m for m in page.messages if m.date.replace(microsecond=0) != stop)
-        return replace(page, messages=kept, scanned_until=later)
+        moved = bool(page.messages) and not kept
+        return replace(page, messages=kept, scanned_until=later, moved=moved)
     second = page.not_shown_at
     if second is None:
         return page
@@ -3741,15 +3763,17 @@ async def _search_content(
     # The time or the page cap stopped the loop: the next part starts before what was read.
     if inside():  # reading that second again would end here again
         return MessagePage(tuple(found), True, start, not_looked_at=start)
+    moved = False
     if oldest is not None and whole_seconds:
         # The next page can hold more of this second: the next part starts with it.
         second = oldest.replace(microsecond=0)
         # Nothing of that second is shown, even when nothing else is left.
-        found = [m for m in found if m.date.replace(microsecond=0) != second]
+        kept = [m for m in found if m.date.replace(microsecond=0) != second]
+        moved, found = bool(found) and not kept, kept
         oldest = _after_second(second, query.before_at)
     if oldest is not None and query.before_at is not None:
         oldest = min(oldest, query.before_at)
-    return MessagePage(tuple(found), True, oldest)
+    return MessagePage(tuple(found), True, oldest, moved=moved)
 
 
 async def _search_topic(
@@ -3808,10 +3832,12 @@ async def _search_topic(
         if following is None:
             return MessagePage(tuple(found), False)
         offset_id = following
-    # The cap stopped the loop: the next part starts at the oldest message looked at, and
-    # never later than `before`.
-    if last_seen is not None and query.before_at is not None:
-        last_seen = min(last_seen, query.before_at)
+    # The cap stopped the loop: the next part starts at the oldest message looked at. When
+    # nothing older than `before` was read, reading again would end here again: the next part
+    # leaves the last second before `before`, and a line names it.
+    if last_seen is not None and query.before_at is not None and last_seen >= query.before_at:
+        second = _starting_second(query.before_at)
+        return MessagePage(tuple(found), True, second, not_looked_at=second)
     return MessagePage(tuple(found), True, last_seen)
 
 
@@ -3968,17 +3994,24 @@ class _MayCountAsSearch(Exception):  # handled here only, so not an error of the
 
 
 async def _later_word_page(
-    ctx: Context, words: str, *, cursor: PostsCursor, limit: int
+    ctx: Context,
+    words: str,
+    *,
+    cursor: PostsCursor,
+    limit: int,
+    called_free: list[PostsCursor],
 ) -> tuple[PostsPage, PostsQuota | None]:
     """A request with a position (spec 065). A position that names no channel (a partial channel,
     or a page of only empty messages) may not count as a further page, so it is sent only after
     Telegram says that the search is free. Returns the page and the answer of that question.
+    `called_free` takes each such position that Telegram called free.
     """
     quota = None
     if peer_ids(cursor.peer) is None:
         quota = await ctx.client.posts_quota(words)
         if quota is None or not quota.free:
             raise _MayCountAsSearch(quota)
+        called_free.append(cursor)
     page = await ctx.client.search_posts_words_page(words, cursor=cursor, limit=limit)
     return page, quota
 
@@ -4007,29 +4040,70 @@ def _no_open_post(ctx: Context, hits: Iterable[PostHit], joined: set[int]) -> bo
     return True
 
 
+async def _part_may_count(
+    ctx: Context,
+    waiter: FloodWaiter,
+    words: str,
+    cursor: PostsCursor,
+    called_free: list[PostsCursor],
+) -> tuple[bool, str | None]:
+    """Spec 069: whether to name no next part at `cursor`, and the line that says why the
+    answer ends. A position that names no channel needs Telegram's "free", as
+    `_later_word_page` asks before it sends such a request. The question is asked here only
+    when this call has not had that answer for the position; it searches nothing and uses no
+    free search. After a long wait or a lost connection the part stays: the person can go on
+    later, and that call asks the question itself.
+    """
+    if peer_ids(cursor.peer) is not None or cursor in called_free:
+        return False, None
+    try:
+        quota = await waiter.call(functools.partial(ctx.client.posts_quota, words))
+    except SessionEnded as exc:
+        raise SignInInvalid("SignInInvalid") from exc
+    except _SIGN_IN_ERRORS:
+        raise
+    except (LongWait, Offline) as exc:
+        return False, errors.stopped_early(exc)
+    except TgError:
+        return True, errors.STOPPED_MAY_COUNT  # no answer: no part is promised
+    if quota is None or not quota.free:
+        return True, errors.STOPPED_MAY_COUNT
+    return False, None
+
+
 async def _more_after_closed(
     ctx: Context,
     waiter: FloodWaiter,
     words: str,
     cursor: PostsCursor,
     joined: set[int],
-) -> bool:
+    called_free: list[PostsCursor],
+) -> bool | None:
     """Spec 065, review mode: the closing lines must not show posts of closed chats, also
     when they are just beyond a small page. One further page (no free search) says whether
-    anything but closed posts follows; when it cannot say, there may be more. Except when the
+    anything but closed posts follows; when it cannot say, there may be more. `None` when the
     page may not be asked for because it may count as a search (spec 069): the next part
-    would be refused, so none is promised.
+    would be refused. Raises `LongWait` and `Offline`: the question is not asked again.
     """
     try:
         page, _ = await waiter.call(
-            functools.partial(_later_word_page, ctx, words, cursor=cursor, limit=PAGE_SIZE)
+            functools.partial(
+                _later_word_page,
+                ctx,
+                words,
+                cursor=cursor,
+                limit=PAGE_SIZE,
+                called_free=called_free,
+            )
         )
     except SessionEnded as exc:
         raise SignInInvalid("SignInInvalid") from exc
     except _SIGN_IN_ERRORS:
         raise
     except _MayCountAsSearch:
-        return False
+        return None
+    except (LongWait, Offline):
+        raise
     except TgError:
         return True  # the posts found stay; the next part can look again
     closed = all(_gate_closed(ctx.access, hit.chat, joined) for hit in page.hits)
@@ -4084,6 +4158,8 @@ async def search_public_posts(
         waited_at_start = waiter.waited
         free: tuple[int, int, bool] | None = None
         stopped: str | None = None
+        called_free: list[PostsCursor] = []  # positions with no channel
+        broke_off = False  # a long wait or a lost connection: nothing more is asked
 
         async def first_word_page(size: int) -> PostsPage:
             # Asked again each time the request is sent, so also after a wait.
@@ -4093,7 +4169,9 @@ async def search_public_posts(
 
         async def next_word_page(cursor: PostsCursor, size: int) -> PostsPage:
             nonlocal free
-            page, quota = await _later_word_page(ctx, tag, cursor=cursor, limit=size)
+            page, quota = await _later_word_page(
+                ctx, tag, cursor=cursor, limit=size, called_free=called_free
+            )
             if quota is not None and free is None:  # nothing newer than the question
                 free = (quota.remains, quota.total_daily, True)
             return page
@@ -4149,6 +4227,7 @@ async def search_public_posts(
                 if not by_words or pages == 0:
                     raise
                 stopped = errors.stopped_early(exc)
+                broke_off = isinstance(exc, (LongWait, Offline))
                 more = True
                 continue_from = PostsResume(start_cursor, to_skip)
                 break
@@ -4217,7 +4296,18 @@ async def search_public_posts(
                 in_time = pages < MAX_PAGES and spent < SEARCH_BUDGET
                 reviewed = gate is not None and gate.mode == "review"
                 if reviewed and in_time and page.next_cursor is not None:
-                    more = await _more_after_closed(ctx, waiter, tag, page.next_cursor, joined)
+                    try:
+                        behind = await _more_after_closed(
+                            ctx, waiter, tag, page.next_cursor, joined, called_free
+                        )
+                    except (LongWait, Offline):
+                        broke_off = True  # the part stays; it can look again
+                    else:
+                        if behind is None:  # as without review mode; says nothing of the posts
+                            more, continue_from = False, None
+                            stopped = errors.STOPPED_MAY_COUNT
+                        else:
+                            more = behind
             if reached:
                 break
             no_more = (
@@ -4231,6 +4321,13 @@ async def search_public_posts(
             if no_more:
                 break
             start_cursor = page.next_cursor
+        # The position after the first page (no cursor) is left to the next part (spec 065, 4.3).
+        position = None if continue_from is None else continue_from.start
+        if by_words and more and position is not None and not broke_off:
+            drop, line = await _part_may_count(ctx, waiter, tag, position, called_free)
+            if drop:
+                more, continue_from = False, None
+            stopped = stopped or line
     return SearchPostsResult(
         tuple(shown),
         "" if by_words else "#" + tag,
@@ -4289,6 +4386,7 @@ class TaggedResult:
     words: str | None
     limited: bool
     tag: SavedTag
+    higher_limit: bool = False  # a larger limit can be asked for
 
 
 def validate_tagged(limit: int, before: str | None) -> tuple[int, datetime.datetime | None]:
@@ -4345,8 +4443,9 @@ async def saved_by_tag(
             if type(exc) is TgError and exc.error_name == "ChatNotFound":
                 raise ChatNotFound(str(saved.chat_id)) from exc
             raise
-        page = _hidden_page(ctx, saved.chat_id, page)
-    return TaggedResult(page, wanted, before_at is not None, found)
+        page = _end_of_words_page(_hidden_page(ctx, saved.chat_id, page), before_at)
+    higher = count < MAX_SEARCH_LIMIT
+    return TaggedResult(page, wanted, before_at is not None, found, higher_limit=higher)
 
 
 @dataclass(frozen=True)
@@ -4462,8 +4561,8 @@ def validate_folder_chats(limit: int) -> int:
 def _pick_folder(ctx: Context, folder: str) -> FolderRule:
     """The one visible folder whose shown name equals `folder` (case and end spaces ignored).
     An excluded folder is never matched, so it gets the text of an unknown one."""
-    wanted = display_name(folder).casefold()
-    found = [r for r in _visible_folders(ctx) if display_name(r.title).casefold() == wanted]
+    wanted = comparable(folder)
+    found = [r for r in _visible_folders(ctx) if comparable(r.title) == wanted]
     if not found:
         raise InvalidInput(errors.folder_not_found(folder.strip()))
     if len(found) > 1:
@@ -4772,7 +4871,7 @@ async def read_period(
                 ),
             )
             for message in hide_excluded_names(
-                ctx.access, by_number, target.chat_id, chunk.messages
+                ctx.access, by_number, target.chat_id, chunk.messages, extras=True
             ):
                 if message.date >= end:
                     finished = True
@@ -5330,6 +5429,7 @@ async def _all_tracks(
     audio: bytes,
     count: int,
     remaining: Callable[[], float],
+    video: bool,
 ) -> VoiceItem:
     """The text of each sound track, one reading each. The file is sent to the engine anew
     for every track; the time of the call is shared."""
@@ -5341,7 +5441,10 @@ async def _all_tracks(
             texts.append(TrackText(number, notice=errors.TRACK_NOT_READ_TIME))
             continue
         try:
-            heard = await session.read(audio, remaining(), number)
+            if video:
+                heard = await session.read(audio, remaining(), number, video=True)
+            else:
+                heard = await session.read(audio, remaining(), number)
         except _ENGINE_FAILURES as failure:
             texts.append(TrackText(number, notice=_engine_notice(failure)))
             continue
@@ -5361,12 +5464,17 @@ async def _read_sound(
     *,
     audio_file: bool,
     track: int | str | None,
+    video: bool = False,
 ) -> VoiceItem:
-    """One fetched message. Only an audio file is looked at for several sound tracks."""
+    """One fetched message. Only an audio file and a video are looked at for several sound
+    tracks (a screen recorder can write the microphone and the computer on their own)."""
     look = None
-    if audio_file:
+    if audio_file or video:
         look = track if isinstance(track, int) else voice.ASK
-    heard = await session.read(audio, remaining(), look)
+    if video:
+        heard = await session.read(audio, remaining(), look, video=True)
+    else:
+        heard = await session.read(audio, remaining(), look)
     if isinstance(heard, voice.Heard):
         item = _voice_item(message, heard)
         if isinstance(look, int) and look and heard.tracks > 1:
@@ -5376,7 +5484,7 @@ async def _read_sound(
         return VoiceItem(message, notice=errors.no_such_track(track, heard.count))
     if track is None:
         return VoiceItem(message, asked=heard)
-    return await _all_tracks(message, session, audio, heard.count, remaining)
+    return await _all_tracks(message, session, audio, heard.count, remaining, video)
 
 
 def validate_voice_request(
@@ -5452,6 +5560,7 @@ async def voice_text(
                 data,
                 remaining,
                 audio_file=facts.speech == "audio",
+                video=facts.speech == "video",
                 track=chosen,
             )
         except TimeoutError:
@@ -5491,7 +5600,7 @@ async def voice_text(
             for place, facts in enumerate(found):
                 notice = voice.classify(facts, target.protected)
                 # A voice message or round video has one sound track: no fetch for another.
-                one_track = facts.speech != "audio"
+                one_track = facts.speech not in ("audio", "video")
                 if notice is None and one_track and isinstance(chosen, int) and chosen > 1:
                     notice = errors.no_such_track(chosen, 1)
                 if notice is not None:
@@ -5557,6 +5666,9 @@ class PictureItem:
     pages: tuple[attachment_child.DrawnPage, ...] = ()
     total_pages: int | None = None
     offer_pages: bool = False
+    # A video (spec 078): its stills and its length in seconds (0: not stated).
+    stills: tuple[video.Still, ...] = ()
+    length: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -5629,6 +5741,76 @@ def validate_pages(
     return tuple(sorted(numbers))
 
 
+def validate_times(
+    times: list[int | float] | None, query: AttachmentQuery, pages_asked: bool
+) -> tuple[int, ...] | None:
+    """The different times of a video in rising order, or `None` when none was asked. Checked
+    before any connection: 1 to 6 as given, whole seconds from 0 to 7 days, with one message
+    number and without pages."""
+    if times is None:
+        return None
+    if pages_asked:
+        raise InvalidInput(errors.TIMES_OR_PAGES)
+    if not times or len(times) > video.MAX_STILLS:
+        raise InvalidInput(errors.GIVE_TIMES)
+    seconds = {_whole_count(value, 0, video.MAX_LENGTH, errors.GIVE_TIMES) for value in times}
+    if len(query.numbers) != 1:
+        raise InvalidInput(errors.TIMES_ONE_MESSAGE)
+    return tuple(sorted(seconds))
+
+
+type Stiller = Callable[[bytes, tuple[int, ...] | None, int, float], Awaitable[video.Clip]]
+
+
+_VIDEO_WHY: dict[video.Why, str] = {
+    "damaged": errors.VIDEO_NOT_READ,
+    "codec": errors.VIDEO_FORMAT,
+    "no_video": errors.VIDEO_NO_PICTURE,
+    "huge": errors.VIDEO_PICTURE_HUGE,
+}
+
+
+def _video_verdict(
+    facts: AttachmentFacts, chat_protected: bool, pages_asked: bool, asked_alone: bool
+) -> str | None:
+    """The line in place of a video, or `None` when it can be fetched."""
+    if facts.protected or chat_protected:
+        return errors.PROTECTED_MESSAGE
+    if facts.timer:
+        return errors.HAS_TIMER
+    if pages_asked:
+        return errors.PAGES_ONLY_PDF
+    if not asked_alone:
+        return errors.VIDEO_ALONE
+    if facts.speech_size is not None and facts.speech_size > attachments.MAX_FILE_BYTES:
+        return errors.VIDEO_TOO_LARGE
+    return None
+
+
+async def _load_stills(
+    facts: AttachmentFacts,
+    data: bytes,
+    times: tuple[int, ...] | None,
+    stiller: Stiller,
+    remaining: Callable[[], float],
+) -> PictureItem:
+    """The stills of one fetched video, with the whole limit of an answer."""
+    message = facts.message
+    try:
+        clip = await stiller(data, times, pictures.MAX_ALL_BYTES, remaining())
+    except TimeoutError:
+        return PictureItem(message, notice=errors.NOT_READ_TIME)
+    except video.NotRead as exc:
+        return PictureItem(message, notice=_VIDEO_WHY[exc.why])
+    except attachment_child.Unsupported:
+        return PictureItem(message, notice=errors.VIDEO_UNSUPPORTED)
+    except attachment_extract.TooBigOpened:
+        return PictureItem(message, notice=errors.VIDEO_TOO_MUCH_MEMORY)
+    except attachment_extract.NoLimits:
+        return PictureItem(message, notice=errors.NOT_OPENED_NO_LIMITS)
+    return PictureItem(message, stills=clip.stills, length=clip.length)
+
+
 def _is_pdf(facts: AttachmentFacts) -> bool:
     """A file whose name says PDF and that Telegram does not show as a photo or a picture."""
     return (
@@ -5688,16 +5870,21 @@ async def view_picture(
     *,
     pages: list[int | float] | None = None,
     drawer: Drawer | None = None,
+    times: list[int | float] | None = None,
+    stiller: Stiller | None = None,
     clock: Callable[[], float] = time.monotonic,
     budget: float = attachments.ATTACHMENT_BUDGET,
 ) -> PictureResult:
     """The pictures of 1 to 3 messages of a chat that is not excluded and not closed (spec 050),
-    and the pages of PDF files as pictures (spec 066).
+    the pages of PDF files as pictures (spec 066) and the stills of one video (spec 078), which
+    are made after the connection is released (specs 063 and 064).
     The order of checks is that of `attachment_text`: the numbers, the chat and its access, the
     facts of every message (an excluded topic refuses the call), and only then a download."""
     query = validate_attachment_request(messages, None)
     asked = validate_pages(pages, query)
+    seconds = validate_times(times, query, asked is not None)
     missing: list[int] = []
+    fetched: tuple[int, bytes] | None = None  # a video that waits for its stills
     async with call_context(client_factory, waiter, exclusion_path, cache) as ctx:
         target = await resolve_chat(ctx, waiter, chat)
         if note is not None:
@@ -5705,8 +5892,16 @@ async def view_picture(
         ctx = current(ctx)
         readable = ctx.access.check(target)
         found = await _message_facts(ctx, waiter, chat, readable, query.numbers, missing)
+        if seconds is not None and any(
+            not (f.video or f.protected or target.protected or f.timer) for f in found.values()
+        ):
+            raise InvalidInput(errors.TIMES_ONLY_VIDEO)
+        alone = len(query.numbers) == 1
         notices = {
-            n: _picture_verdict(f, target.protected, asked is not None) for n, f in found.items()
+            n: _video_verdict(f, target.protected, asked is not None, alone)
+            if f.video
+            else _picture_verdict(f, target.protected, asked is not None)
+            for n, f in found.items()
         }
         # Each picture and each asked page takes one share of the answer's limit.
         slots = {n: len(asked or (1,)) if _is_pdf(f) else 1 for n, f in found.items()}
@@ -5748,7 +5943,13 @@ async def view_picture(
                 return await _reader_call(chat, waiter, attempt)
 
             try:
-                if _is_pdf(facts):
+                if facts.video:
+                    data = await fetch(None, attachments.MAX_FILE_BYTES)
+                    if data is not None:
+                        fetched = number, data
+                        continue  # the stills are made after the connection is released
+                    item = PictureItem(facts.message, notice=errors.VIDEO_TOO_LARGE)
+                elif _is_pdf(facts):
                     item = await _load_pages(
                         facts,
                         asked,
@@ -5769,11 +5970,16 @@ async def view_picture(
             left -= sum(len(picture.data) for picture in shown if picture is not None)
             outcomes[number] = item
         by_number = {c.chat_id: c for c in ctx.chats}
-        order = [n for n in query.numbers if n in outcomes]
+        order = [n for n in query.numbers if n in found]
         hidden = hide_excluded_names(
-            ctx.access, by_number, target.chat_id, [outcomes[n].message for n in order]
+            ctx.access, by_number, target.chat_id, [found[n].message for n in order]
         )
-        items = tuple(
-            replace(outcomes[n], message=message) for n, message in zip(order, hidden, strict=True)
+    if fetched is not None:
+        number, data = fetched
+        outcomes[number] = await _load_stills(
+            found[number], data, seconds, stiller or attachment_child.stills_in_child, remaining
         )
+    items = tuple(
+        replace(outcomes[n], message=message) for n, message in zip(order, hidden, strict=True)
+    )
     return PictureResult(items, tuple(missing))

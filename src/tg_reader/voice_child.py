@@ -8,8 +8,9 @@ again afterwards. This is not a sandbox: the process can still read files and op
 connections.
 
 Entry: `python -I -B -m tg_reader.voice_child`. Standard input: one JSON line
-(`{"model": <folder>}`), then for each message a line with a length and that many bytes. After
-the length the line can hold a sound track (spec 049): a number from 1, or `voice.ASK`. Then
+(`{"model": <folder>}`), then for each message a line with a length and that many bytes. The
+line ends with `video` for a video (spec 078): only an MP4 with an allowed sound codec is read.
+After the length the line can hold a sound track (spec 049): a number from 1, or `voice.ASK`. Then
 the tracks that can be decoded are counted first. When `ASK` finds more than one, or the number
 is above the count, the answer is one line `{"list": [...], "count": n}` and nothing is read.
 Standard output: for each message `{"total": seconds}` (with `"cut": true` when the sound is
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import IO, Any, Protocol, TextIO
 
 from tg_reader import platforms, voice, voice_check, windows_job
+from tg_reader import video as rules
 from tg_reader.names import without_surrogates
 
 THREADS = min(4, os.cpu_count() or 1)
@@ -84,11 +86,11 @@ _log = logging.getLogger(__name__)
 class Parts(Protocol):
     gaps: bool  # a part of the sound of the last `decode` could not be read
 
-    def tracks(self, data: bytes) -> list[tuple[int, voice.Track]]:
+    def tracks(self, data: bytes, *, video: bool = False) -> list[tuple[int, voice.Track]]:
         """(index, what the file states) of each sound track that can be decoded."""
         ...
 
-    def decode(self, data: bytes, index: int = 0) -> Any:
+    def decode(self, data: bytes, index: int = 0, *, video: bool = False) -> Any:
         """One channel of samples at `voice.RATE` of the audio stream `index`;
         `voice.Unreadable` if there is none. One sample more than `voice.DECODE_SECONDS` says
         that sound was dropped."""
@@ -114,16 +116,26 @@ class SherpaParts:
         # opens other files or addresses.
         return av.open(io.BytesIO(data), mode="r", format=demuxer, options=OPEN_OPTIONS)
 
-    def tracks(self, data: bytes) -> list[tuple[int, voice.Track]]:
+    def tracks(self, data: bytes, *, video: bool = False) -> list[tuple[int, voice.Track]]:
         data, demuxer = voice_check.prepare(data)
+        if video and demuxer != "mp4":
+            raise voice.Unreadable
         av: Any = importlib.import_module("av")
         try:
             with self._open(av, data, demuxer) as container:
                 streams = container.streams.audio
                 # One stream is not tried: it is read as before, and fails there if it must.
                 found = list(range(len(streams)))
-                if len(streams) > 1:
-                    found = _decodable(av, container, streams)
+                if video:  # no packet of another codec is decoded, also not to try it
+                    found = [
+                        index
+                        for index in found
+                        if streams[index].codec_context.name in rules.SOUND_CODECS
+                    ]
+                if len(found) > 1:
+                    tried = found
+                    places = _decodable(av, container, [streams[index] for index in tried])
+                    found = [tried[place] for place in places]
                 return [(index, _stated(streams[index])) for index in found]
         except av.error.MemoryError as exc:
             raise voice.Unreadable from exc
@@ -132,9 +144,11 @@ class SherpaParts:
         except Exception as exc:  # noqa: BLE001 - any failure of a foreign file is that file's
             raise voice.Unreadable from exc
 
-    def decode(self, data: bytes, index: int = 0) -> Any:
+    def decode(self, data: bytes, index: int = 0, *, video: bool = False) -> Any:
         self.gaps = False
         data, demuxer = voice_check.prepare(data)
+        if video and demuxer != "mp4":
+            raise voice.Unreadable
         # FFmpeg skips a long run of zeros at the end of a stream without a word.
         if demuxer in ("mp3", "aac") and _zeros_at_end(data) > MAX_ZERO_TAIL:
             self.gaps = True
@@ -145,6 +159,9 @@ class SherpaParts:
         try:
             with self._open(av, data, demuxer) as container:
                 stream = container.streams.audio[index]
+                # A video is from a stranger too: only the usual sound codecs are opened.
+                if video and stream.codec_context.name not in rules.SOUND_CODECS:
+                    raise voice.Unreadable
                 table = _plain_mp4(data, demuxer)
                 self._decode_stream(av, container, stream, chunks, cap, table)
         except av.error.MemoryError as exc:  # FFmpeg's word for "too many streams" too
@@ -435,12 +452,15 @@ def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
 
     while header := source.readline():
         length, *chosen = header.split()
+        video = chosen[-1:] == [b"video"]
+        if video:
+            chosen.pop()
         data = source.read(int(length))
         index, count = 0, 1
         try:
             if chosen:
                 want = int(chosen[0])
-                found = parts.tracks(data)
+                found = parts.tracks(data, video=True) if video else parts.tracks(data)
                 count = len(found)
                 if not count:
                     raise voice.Unreadable
@@ -449,7 +469,7 @@ def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
                     say(list=listed, count=count)
                     continue
                 index = found[max(want, 1) - 1][0]
-            samples = parts.decode(data, index)
+            samples = parts.decode(data, index, video=True) if video else parts.decode(data, index)
         except voice.Unreadable:
             say(fail="unreadable")
             continue
@@ -611,7 +631,7 @@ class ChildSession:
         return proc
 
     async def read(
-        self, audio: bytes, remaining: float, track: int | None = None
+        self, audio: bytes, remaining: float, track: int | None = None, *, video: bool = False
     ) -> voice.Heard | voice.Tracks:
         """The words of one message within `remaining` seconds. A failure to start the
         process (`OSError`) is not caught: it is not the file's fault."""
@@ -620,6 +640,8 @@ class ChildSession:
         proc = self._proc
         assert proc.stdin is not None and proc.stdout is not None  # noqa: S101
         header = f"{len(audio)}" if track is None else f"{len(audio)} {track}"
+        if video:
+            header += " video"
         feeder = asyncio.create_task(_send(proc.stdin, f"{header}\n".encode(), audio))
         pieces: list[str] = []
         ends: list[float] = []  # of each kept piece (spec 057)

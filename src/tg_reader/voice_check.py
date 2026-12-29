@@ -205,6 +205,36 @@ def _layout(data: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     return skipped, tracks
 
 
+def video_turn(data: bytes) -> tuple[bool, int]:
+    """How to show the pictures of an MP4, by the matrix of the first video track (spec 078):
+    whether to mirror them left to right, then how far to turn them counter-clockwise (0, 90,
+    180 or 270). FFmpeg does not give it when it opens a file without decoding."""
+    for start, end in _layout(data)[1]:
+        head = handler = None
+        for kind, body, stop in _boxes(data, start, end):
+            if kind == b"tkhd":
+                head = body
+            elif kind == b"mdia":
+                for inner, inside, _ in _boxes(data, body, stop):
+                    if inner == b"hdlr":
+                        handler = data[inside + 8 : inside + 12]
+        if handler != b"vide" or head is None:
+            continue
+        # Version and flags, times, id and length (32 or 36 bytes), then 16 before the matrix.
+        at = head + 4 + (32 if data[head : head + 1] == b"\x01" else 20) + 16
+        a, b, c, d = (
+            int.from_bytes(data[at + place : at + place + 4], "big", signed=True)
+            for place in (0, 4, 12, 16)
+        )
+        mirrored = a * d - b * c < 0
+        if mirrored:  # what is left after the mirroring is a turn
+            a, b = -a, -b
+        if abs(b) > abs(a):
+            return mirrored, 270 if b > 0 else 90
+        return mirrored, 180 if a < 0 else 0
+    return False, 0
+
+
 def _tag_values(data: bytes, start: int, end: int, depth: int = 0) -> Iterator[tuple[int, int]]:
     """The bodies of the `data` boxes of the tags in `udta` or `meta`. Only these: FFmpeg
     reads a table it finds anywhere else in the list of tags."""

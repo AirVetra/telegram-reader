@@ -12,7 +12,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-EXPECTED_TOOLS = 37
+EXPECTED_TOOLS = 39
 DEADLINE = 60.0  # seconds for the whole run
 
 

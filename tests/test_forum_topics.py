@@ -455,9 +455,13 @@ async def test_topic_search_pages_until_the_cap(tmp_path: Path) -> None:
     assert offsets == [0, *range(9_900, 7_000, -100)]  # 30 pages, 3,000 messages
     assert result.page.messages == ()
     assert result.page.more
-    assert result.page.scanned_until == datetime.datetime(2026, 12, 18, 11, 0, tzinfo=datetime.UTC)
-    assert formatting.search_chat_text(result) == errors.no_messages_found_in_time(
-        "2026-12-18 11:00:00"
+    # Nothing older than `before` was read, so the next part leaves that second.
+    assert result.page.scanned_until == datetime.datetime(
+        2026, 12, 18, 10, 59, 59, tzinfo=datetime.UTC
+    )
+    assert formatting.search_chat_text(result) == (
+        f"{errors.not_looked_at('2026-12-18 10:59:59')}\n"
+        f"{errors.no_messages_found_in_time('2026-12-18 10:59:59')}"
     )
 
 

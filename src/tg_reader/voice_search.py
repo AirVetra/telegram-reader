@@ -103,11 +103,13 @@ class Found:
 
 @dataclass(frozen=True)
 class VoiceHit:
-    """A message that holds every word: `total` is the length of its text."""
+    """A message that holds every word, or one of them with `any_word`: `total` is the length
+    of its text, `words` the words that are there (only with `any_word`)."""
 
     message: MessageInfo
     found: tuple[Found, ...]
     total: int
+    words: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -137,6 +139,7 @@ class VoiceSearchResult:
     offline: bool = False  # Telegram could not be reached, and that ended the call
     capped: tuple[int, ...] = ()  # the text was longer than is kept: only its start
     fixed_since: datetime.datetime | None = None  # the start, when `since_hours` was given
+    any_word: bool = False  # one of the words was enough (spec 072)
 
 
 def _text_of(
@@ -158,17 +161,23 @@ def _text_of(
 
 
 def _match(
-    pieces: tuple[tuple[float, str], ...], words: tuple[str, ...]
-) -> tuple[tuple[Found, ...], int]:
-    """The passages with their times, and the length of the text."""
+    pieces: tuple[tuple[float, str], ...], words: tuple[str, ...], any_word: bool
+) -> tuple[tuple[Found, ...], int, tuple[str, ...]]:
+    """The passages with their times, the length of the text and, with `any_word`, the words
+    that are there."""
     text, spans = _text_of(pieces)
     found: list[Found] = []
-    for passage in text_match.find(text, words):
+    there: tuple[str, ...] = ()
+    if any_word:
+        there, passages = text_match.find_any(text, words)
+    else:
+        passages = text_match.find(text, words)
+    for passage in passages:
         first = passage.position - 1
         last = first + len(passage.text)
         inside = [span for span in spans if span[0] < last and span[1] > first]
         found.append(Found(passage, inside[0][2], inside[-1][3]))
-    return tuple(found), len(text)
+    return tuple(found), len(text), there
 
 
 class _Run:
@@ -190,11 +199,12 @@ class _Run:
         clock: Callable[[], float],
         budget: float,
         first_budget: float,
+        any_word: bool,
     ) -> None:
         self.ctx, self.waiter, self.target, self.readable = ctx, waiter, target, readable
         self.words, self.topic, self.since, self.before = words, topic, since, before
         self.engine, self.texts, self.clock, self.budget = engine, texts, clock, budget
-        self.first_budget = first_budget
+        self.first_budget, self.any_word = first_budget, any_word
         self.session: voice.Session | None = None
         self.began, self.waited_at_start = clock(), waiter.waited
         self.hits: list[VoiceHit] = []
@@ -415,11 +425,11 @@ class _Run:
             self.cut.append(message.id)
         if gaps:
             self.gaps.append(message.id)
-        found, length = _match(pieces, self.words)
+        found, length, there = _match(pieces, self.words, self.any_word)
         if not length and complete:
             self.silent += 1
         if found:
-            self.hits.append(VoiceHit(message, found, length))
+            self.hits.append(VoiceHit(message, found, length, there))
 
     async def shown_hits(self) -> tuple[VoiceHit, ...]:
         """The hits with hidden names replaced and, in a forum group, the topic names."""
@@ -460,6 +470,7 @@ async def search_in_voice(
     since: str | None = None,
     before: str | None = None,
     older_than: int | float | None = None,
+    any_word: bool = False,
     clock: Callable[[], float] = time.monotonic,
     now: datetime.datetime | None = None,
     budget: float = CALL_BUDGET,
@@ -467,9 +478,9 @@ async def search_in_voice(
     texts: VoiceTexts | None = None,
 ) -> VoiceSearchResult:
     """The voice messages and round videos of one chat, newest first, that say every one of
-    `words`. The inputs are checked before any connection; every refusal, and the answer
-    without a speech model, comes before any search."""
-    wanted = words_of(words)
+    `words`, or one of them with `any_word`. The inputs are checked before any connection;
+    every refusal, and the answer without a speech model, comes before any search."""
+    wanted = words_of(words, any_word)
     offset_id = cursor_of(older_than)
     continued = older_than is not None
     now = now or datetime.datetime.now(datetime.UTC)
@@ -511,7 +522,9 @@ async def search_in_voice(
                 or (query.sender_text is not None and target.kind is ChatKind.CHANNEL)
             ):
                 # Nothing can match.
-                return VoiceSearchResult(wanted, limited=limited, continued=continued)
+                return VoiceSearchResult(
+                    wanted, limited=limited, continued=continued, any_word=any_word
+                )
             run = _Run(
                 ctx,
                 waiter,
@@ -526,6 +539,7 @@ async def search_in_voice(
                 clock=clock,
                 budget=budget,
                 first_budget=first_budget,
+                any_word=any_word,
             )
             try:
                 await run.pages(sender_number, offset_id)
@@ -549,6 +563,7 @@ async def search_in_voice(
         run.offline,
         tuple(run.capped),
         None if since_hours is None else query.start,
+        any_word,
     )
 
 
@@ -568,6 +583,8 @@ def _hit_block(hit: VoiceHit) -> str:
     if message.topic is not None:
         name = display_name(message.topic.name or "") or None
         lines.append(INDENT + errors.topic_label(name, message.topic.number))
+    if hit.words:
+        lines.append(INDENT + errors.words_found(hit.words))
     for found in hit.found:
         passage = found.passage
         lines.append(
@@ -659,10 +676,11 @@ def search_in_voice_answer(result: VoiceSearchResult) -> Answer:
         elif not result.searched:  # never "not found" for what was not heard
             lines = ["No voice message was searched."]
         else:
-            lines = [
-                f'No voice message {searched_part} contains "{" ".join(result.words)}". '
-                "Speech recognition makes mistakes, so this is not proof."
-            ]
+            if result.any_word:
+                none = errors.none_of_words(result.words, f"voice message {searched_part}")
+            else:
+                none = f'No voice message {searched_part} contains "{" ".join(result.words)}".'
+            lines = [f"{none} Speech recognition makes mistakes, so this is not proof."]
         lines += _closing_lines(result, older_than)
         text = "\n".join(lines)
         if len(text) < MAX_ANSWER or shown <= 1:

@@ -26,7 +26,10 @@ from tg_reader.errors import (
     POSTS_WORDS_CANNOT_SEND_ONCE,
     POSTS_WORDS_NEED_PREMIUM,
     PUBLIC_SEARCH_TOO_SHORT,
+    READERS_TOO_LARGE,
+    READERS_TOO_OLD,
     SEARCH_NOT_SENT,
+    SIMILAR_REFUSED,
     ApiKeysRejected,
     ChatFactsRefused,
     ChatNotFound,
@@ -36,6 +39,7 @@ from tg_reader.errors import (
     ContentRefused,
     FloodWait,
     InvalidInput,
+    MessageNotFound,
     NextPartExpired,
     NoCommentSection,
     NotAnswering,
@@ -68,6 +72,7 @@ from tg_reader.readable import (
 )
 from tg_reader.secrets_store import Credentials
 from tg_reader.tags import tag_label
+from tg_reader.telegram.extras import buttons_of, preview_of, quote_of
 from tg_reader.telegram.models import (
     HIDDEN_FORWARD,
     UNKNOWN_TOPIC,
@@ -94,6 +99,7 @@ from tg_reader.telegram.models import (
     Hit,
     Link,
     Me,
+    Member,
     MentionsPage,
     MessageInfo,
     MessagePage,
@@ -116,18 +122,22 @@ from tg_reader.telegram.models import (
     PostsQuota,
     PublicChat,
     QrToken,
+    ReactedMessage,
     ReactionCountFacts,
     ReactionEntry,
     ReactionFacts,
     ReactionListPage,
+    ReadMark,
     SavedTag,
     ScheduledItem,
     SearchCursor,
     SharedContact,
+    SimilarChannels,
     TopicInfo,
     TopicsCursor,
     TopicSearchPage,
     TopicsPage,
+    UnreadReactionsPage,
     UnreadState,
     in_excluded_topic,
     message_link,
@@ -286,6 +296,28 @@ class TelegramPort(Protocol):
         """
         ...
 
+    async def read_marks(self, chat: Readable, *, message: int) -> tuple[ReadMark, ...]:
+        """Who read the owner's message of a small group (one
+        `messages.getMessageReadParticipants`, a read; spec 073): numbers and times, no names.
+        Raises `InvalidInput` when Telegram says the group is too large or the message too
+        old, `MessageNotFound`, `ChatNotFound`, `SessionEnded`."""
+        ...
+
+    async def member_names(self, chat: Readable, wanted: frozenset[int]) -> dict[int, Member]:
+        """The names of the people among `wanted` in a basic group or small supergroup (one
+        `messages.getFullChat` or one page of `channels.getParticipants`, a read; spec 073).
+        Every other member is dropped here. A refused list gives no names. Raises
+        `ChatNotFound`, `SessionEnded`."""
+        ...
+
+    async def unread_reactions(
+        self, chat: Readable, *, limit: int, offset_id: int = 0
+    ) -> UnreadReactionsPage:
+        """The newest messages of this chat with unread reactions, or with `offset_id` those
+        older than it (one `messages.getUnreadReactions`, a read; spec 074). Nothing is marked
+        as read. Raises `ChatNotFound`, `SessionEnded`, or `TgError`."""
+        ...
+
     async def reaction_list_page(
         self, chat: Readable, *, message: int, offset: str | None, limit: int
     ) -> ReactionListPage:
@@ -439,6 +471,13 @@ class TelegramPort(Protocol):
         """The public groups and channels Telegram finds for `words` (one `contacts.search`, a
         read; spec 062), in its order, each once. Raises `InvalidInput` for words that are too
         short for Telegram, `SessionEnded` if the sign-in was ended."""
+        ...
+
+    async def channel_recommendations(self, chat: Readable) -> SimilarChannels:
+        """The public channels Telegram names as similar to the channel `chat` (one
+        `channels.getChannelRecommendations` for this channel, a read; spec 075), in its order.
+        Nothing is joined. Raises `ChatNotFound` with no known peer, `InvalidInput` when
+        Telegram refuses the channel, `SessionEnded` if the sign-in was ended."""
         ...
 
     async def scheduled_messages(self, chat: Readable) -> tuple[ScheduledItem, ...]:
@@ -814,6 +853,7 @@ _NO_FACTS = (
     errors.ChatIdInvalidError,
     errors.PeerIdInvalidError,
 )
+_MEMBER_PAGE = 100  # spec 073: one page covers a group that Telegram keeps readers for
 # What the reader always asks `contacts.search` for (spec 062), so that a cut by access can
 # still fill the answer.
 _PUBLIC_SEARCH_LIMIT = 50
@@ -1357,6 +1397,99 @@ class TelethonReader:
             return None  # as `poll_facts`: a message of an excluded topic does not exist
         return facts
 
+    async def read_marks(self, chat: Readable, *, message: int) -> tuple[ReadMark, ...]:
+        peer = self._peers.get(chat.chat.chat_id)
+        if peer is None:
+            raise ChatNotFound(str(chat.chat.chat_id))
+        request = functions.messages.GetMessageReadParticipantsRequest(peer=peer, msg_id=message)
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except errors.ChatTooBigError as exc:
+                raise InvalidInput(READERS_TOO_LARGE) from exc
+            except errors.MsgTooOldError as exc:
+                raise InvalidInput(READERS_TOO_OLD) from exc
+            except errors.MsgIdInvalidError as exc:
+                raise MessageNotFound("MessageNotFound") from exc
+            except errors.PeerIdInvalidError as exc:
+                raise ChatNotFound(str(chat.chat.chat_id)) from exc
+        return tuple(ReadMark(row.user_id, row.date) for row in response)
+
+    async def member_names(self, chat: Readable, wanted: frozenset[int]) -> dict[int, Member]:
+        number = chat.chat.chat_id
+        request: Any
+        if chat.chat.kind is ChatKind.GROUP:
+            request = _full_chat_request(number)
+        else:
+            peer = self._peers.get(number)
+            if peer is None:
+                raise ChatNotFound(str(number))
+            request = functions.channels.GetParticipantsRequest(
+                channel=utils.get_input_channel(peer),
+                filter=types.ChannelParticipantsRecent(),
+                offset=0,
+                limit=_MEMBER_PAGE,
+                hash=0,
+            )
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except (*_NO_FACTS, errors.ChatAdminRequiredError):
+                return {}  # the list is not given: the readers stay without a name
+        found: dict[int, Member] = {}
+        for user in getattr(response, "users", ()):
+            if isinstance(user, types.User) and user.id in wanted:
+                source = _peer_info(types.PeerUser(user.id), user)
+                found[user.id] = Member(source, _person_name(user), _public_username(user))
+        return found
+
+    async def unread_reactions(
+        self, chat: Readable, *, limit: int, offset_id: int = 0
+    ) -> UnreadReactionsPage:
+        number = chat.chat.chat_id
+        peer = self._peers.get(number)
+        if peer is None:
+            raise ChatNotFound(str(number))
+        request = functions.messages.GetUnreadReactionsRequest(
+            peer=peer, offset_id=offset_id, add_offset=0, limit=limit, max_id=0, min_id=0
+        )
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except errors.PeerIdInvalidError as exc:
+                raise ChatNotFound(str(number)) from exc
+        if isinstance(response, types.messages.MessagesNotModified):
+            raise TgError("UnknownAnswerType")
+        users = {u.id: u for u in response.users if isinstance(u, types.User)}
+        chats = {utils.get_peer_id(c): c for c in response.chats}
+        entities = {utils.get_peer_id(x): x for x in (*response.users, *response.chats)}
+        items: list[ReactedMessage] = []
+        for msg in response.messages:
+            if isinstance(msg, types.MessageEmpty):
+                continue
+            _finish_init(self._client, msg, entities)
+            if not _of_this_chat(msg, chat.chat):
+                continue
+            rows = getattr(msg.reactions, "recent_reactions", None) or ()
+            found = tuple(
+                entry
+                for row in rows
+                if row.unread and (entry := _reaction_entry(row, users, chats)) is not None
+            )
+            items.append(ReactedMessage(_message_info(msg, chat.chat), found))
+        total = getattr(response, "count", 0) or 0
+        # `count` is of the whole chat: on an older page a short page is the last one.
+        full = total > len(response.messages) and (not offset_id or len(response.messages) >= limit)
+        numbers = [msg.id for msg in response.messages]
+        older = min(numbers) if full and numbers else None
+        return UnreadReactionsPage(tuple(items), full, older)
+
     async def reaction_list_page(
         self, chat: Readable, *, message: int, offset: str | None, limit: int
     ) -> ReactionListPage:
@@ -1586,7 +1719,7 @@ class TelethonReader:
             kwargs["offset_date"] = before.astimezone(datetime.UTC)
         found: list[MessageInfo] = []
         more = False
-        scanned = 0
+        scanned = skipped = 0
         scanned_until: datetime.datetime | None = None
         not_shown_at: datetime.datetime | None = None
         async with _translating():
@@ -1598,6 +1731,7 @@ class TelethonReader:
                 async for msg in stream:
                     if before is not None and msg.date >= before:
                         scanned += 1  # Telethon's limit holds it too
+                        skipped += 1
                         continue
                     if since is not None and msg.date < since:
                         break
@@ -1618,6 +1752,11 @@ class TelethonReader:
                         break
             except _ENDED as exc:
                 raise SessionEnded("SessionEnded") from exc
+        if before is not None and skipped >= scan_limit:
+            # Nothing older than `before` was looked at, and asking again would end here again:
+            # the next part leaves the last second before `before`, and a line names it.
+            more = True
+            scanned_until = (before - datetime.timedelta(microseconds=1)).replace(microsecond=0)
         return MessagePage(tuple(found), more, scanned_until, not_shown_at=not_shown_at)
 
     async def search_global_page(
@@ -1869,7 +2008,7 @@ class TelethonReader:
         basic = chat.chat.kind is ChatKind.GROUP
         request: Any
         if basic:
-            request = functions.messages.GetFullChatRequest(chat_id=-number)
+            request = _full_chat_request(number)
         else:
             peer = self._peers.get(number)
             if peer is None:
@@ -1912,6 +2051,32 @@ class TelethonReader:
             except (errors.QueryTooShortError, errors.SearchQueryEmptyError) as exc:
                 raise InvalidInput(PUBLIC_SEARCH_TOO_SHORT) from exc
         return _public_chats(response)
+
+    async def channel_recommendations(self, chat: Readable) -> SimilarChannels:
+        number = chat.chat.chat_id
+        peer = self._peers.get(number)
+        if peer is None:
+            raise ChatNotFound(str(number))
+        # Never without `channel`: that form answers for all joined channels (spec 075).
+        request = functions.channels.GetChannelRecommendationsRequest(
+            channel=utils.get_input_channel(peer)
+        )
+        async with _translating():
+            try:
+                response: Any = await self._client(request)
+            except _ENDED as exc:
+                raise SessionEnded("SessionEnded") from exc
+            except (errors.ChannelInvalidError, errors.ChannelPrivateError) as exc:
+                raise InvalidInput(SIMILAR_REFUSED) from exc
+        found: dict[int, PublicChat] = {}
+        for entity in response.chats:
+            item = _public_chat(entity)
+            if item is not None and item.chat.chat_id not in found:
+                found[item.chat.chat_id] = item
+        cut = isinstance(response, types.messages.ChatsSlice) and response.count > len(
+            response.chats
+        )
+        return SimilarChannels(tuple(found.values()), cut)
 
     async def scheduled_messages(self, chat: Readable) -> tuple[ScheduledItem, ...]:
         number = chat.chat.chat_id
@@ -2403,14 +2568,20 @@ class TelethonReader:
                             )
                         }
                         for msg in raw:
-                            last = msg
                             if isinstance(msg, types.MessageEmpty):
-                                continue
+                                continue  # no date: the page cap cannot name its moment
+                            last = msg
                             if before is not None and msg.date >= before:
                                 continue
                             if len(found) == limit:
                                 # The extra message (limit + 1): an older match exists.
-                                return MessagePage(tuple(found), True)
+                                second = msg.date.replace(microsecond=0)
+                                split = bool(found) and (
+                                    found[-1].date.replace(microsecond=0) == second
+                                )
+                                return MessagePage(
+                                    tuple(found), True, not_shown_at=second if split else None
+                                )
                             _finish_init(self._client, msg, entities)
                             info = _message_info(msg, chat.chat)
                             found.append(dataclasses.replace(info, tags=_tag_labels(msg, known)))
@@ -2565,6 +2736,7 @@ def _unread_state(dialog: Any, now: datetime.datetime) -> UnreadState:
         last_service=isinstance(last, types.MessageService),
         outbox_read_max=_outbox_marker(raw),
         inbox_read_max=_inbox_marker(raw),
+        reactions=_count(getattr(raw, "unread_reactions_count", 0)),
         last_call=_last_call(last),
     )
 
@@ -2772,26 +2944,35 @@ def _public_chats(response: Any) -> tuple[PublicChat, ...]:
     for peer in (*response.my_results, *response.results):
         if not isinstance(peer, types.PeerChannel):
             continue
-        entity = chats.get(peer.channel_id)
-        username = _public_username(entity)
-        if not isinstance(entity, types.Channel) or username is None:
-            continue
-        number = utils.get_peer_id(peer)
-        chat = ChatInfo(
-            chat_id=number,
-            kind=_chat_kind(entity),
-            name=entity.title or "",
-            username=username,
-            archived=False,
-            joined=False,
-            marks=_marks(entity),
-            protected=_is_protected(entity),
-            forum=_is_forum(entity),
-            usernames=_active_usernames(entity),
-        )
-        if number not in found:
-            found[number] = PublicChat(chat, _real_int(entity.participants_count))
+        item = _public_chat(chats.get(peer.channel_id))
+        if item is not None and item.chat.chat_id not in found:
+            found[item.chat.chat_id] = item
     return tuple(found.values())
+
+
+def _public_chat(entity: Any) -> PublicChat | None:
+    """One group or channel with a public @name, `None` for anything else."""
+    username = _public_username(entity)
+    if not isinstance(entity, types.Channel) or username is None:
+        return None
+    chat = ChatInfo(
+        chat_id=utils.get_peer_id(types.PeerChannel(entity.id)),
+        kind=_chat_kind(entity),
+        name=entity.title or "",
+        username=username,
+        archived=False,
+        joined=False,
+        marks=_marks(entity),
+        protected=_is_protected(entity),
+        forum=_is_forum(entity),
+        usernames=_active_usernames(entity),
+    )
+    return PublicChat(chat, _real_int(entity.participants_count))
+
+
+def _full_chat_request(number: int) -> Any:
+    """The facts and members of one basic group, by its marked number (specs 062, 073)."""
+    return functions.messages.GetFullChatRequest(chat_id=-number)
 
 
 def _person_name(user: Any) -> str:
@@ -3025,7 +3206,7 @@ def _reaction_facts(msg: Any) -> ReactionFacts:
     """The reaction summary of one message (spec 038). "Chosen" is unknown in a `min` summary."""
     summary = getattr(msg, "reactions", None)
     if summary is None:
-        return ReactionFacts(topic_id=_topic_id(msg))
+        return ReactionFacts(topic_id=_topic_id(msg), outgoing=msg.out is True)
     counts = []
     for row in summary.results or ():
         paid = isinstance(row.reaction, types.ReactionPaid)
@@ -3039,6 +3220,7 @@ def _reaction_facts(msg: Any) -> ReactionFacts:
         bool(getattr(summary, "can_see_list", False)),
         bool(getattr(summary, "reactions_as_tags", False)),
         _topic_id(msg),
+        msg.out is True,
     )
 
 
@@ -3213,9 +3395,12 @@ def _attachment_facts(msg: Any, chat: ChatInfo) -> AttachmentFacts:
     # The kind, not the label text: since spec 025 the labels carry a length and a size.
     kind = _media_kind(msg)
     has_file = kind in (_MediaKind.FILE, _MediaKind.VIDEO, _MediaKind.AUDIO)
-    speech: Literal["voice", "round", "audio"] | None = _SPEECH.get(kind)
+    speech: Literal["voice", "round", "audio", "video"] | None = _SPEECH.get(kind)
     if _is_audio_file(msg, kind):
         speech = "audio"
+    is_video = _is_video(msg, kind)
+    if is_video and speech is None:
+        speech = "video"
     file = msg.file if has_file else None
     ttl = getattr(msg.media, "ttl_seconds", None)
     return AttachmentFacts(
@@ -3229,6 +3414,8 @@ def _attachment_facts(msg: Any, chat: ChatInfo) -> AttachmentFacts:
         duration=_number_or_none(_file_part(msg, "duration")) if speech else None,
         speech_size=_count_or_none(_file_part(msg, "size")) if speech else None,
         picture=_picture_facts(msg, kind),
+        video=is_video,
+        silent=is_video and _is_silent(msg),
     )
 
 
@@ -3328,6 +3515,23 @@ def _is_audio_file(msg: Any, kind: _MediaKind) -> bool:
     if kind is not _MediaKind.FILE:
         return False
     return is_audio_type(msg.document.mime_type)
+
+
+_VIDEO_MIMES = ("video/mp4", "video/quicktime")
+
+
+def _is_video(msg: Any, kind: _MediaKind) -> bool:
+    """A video or round video message, or an MP4 or MOV file (spec 078). Not an animation."""
+    if kind in (_MediaKind.VIDEO, _MediaKind.VIDEO_MESSAGE):
+        return True
+    return kind is _MediaKind.FILE and (msg.document.mime_type or "").lower() in _VIDEO_MIMES
+
+
+def _is_silent(msg: Any) -> bool:
+    attributes = getattr(msg.document, "attributes", ()) if msg.document else ()
+    return any(
+        isinstance(a, types.DocumentAttributeVideo) and a.nosound is True for a in attributes
+    )
 
 
 def _file_part(msg: Any, attr: str) -> object:
@@ -3735,6 +3939,9 @@ def _message_info(msg: Any, chat: ChatInfo | None) -> MessageInfo:
         views=views,
         forwards=forwards,
         album=_real_int(msg.grouped_id),
+        quote=quote_of(msg, _reply_elsewhere(msg), partial(_peer_info, entity=None)),
+        preview=preview_of(msg),
+        buttons=buttons_of(msg),
     )
     return _with_rich(info, msg)
 

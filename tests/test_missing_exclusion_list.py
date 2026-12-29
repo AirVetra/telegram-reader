@@ -128,6 +128,7 @@ async def test_every_tool_answers_the_text_and_reaches_no_telegram(tmp_path: Pat
         "scheduled_messages": {},  # spec 062
         "morning_digest": {},  # spec 069
         "my_messages": {},  # spec 059
+        "chats_in_period": {"since": "2026-05-01"},  # spec 076
         "search_public_chats": {"words": "x"},  # spec 062
         "chat_info": {"chat": -1},  # spec 062
         "person_info": {"chat": -1},  # spec 071
@@ -157,6 +158,7 @@ async def test_every_tool_answers_the_text_and_reaches_no_telegram(tmp_path: Pat
         "poll_voters": {"chat": -4, "message": 1},
         # Changed on purpose by spec 038: `message_reactions` added.
         "message_reactions": {"chat": -4, "message": 1},
+        "new_reactions": {},  # spec 074
         # Changed on purpose by spec 028: the waiting overview.
         "waiting_chats": {},
         # Changed on purpose by spec 031: the mentions overview.

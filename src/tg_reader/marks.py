@@ -86,6 +86,30 @@ def _xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
     return bytes(a ^ b for a, b in zip(data, stream, strict=False))
 
 
+def seal_record(record: bytes, label: bytes, session: str) -> str:
+    """A short fixed record as opaque text, for the stateless positions of other tools: the
+    same seal as above, with `label` under the HMAC so that one kind never opens as another."""
+    key, nonce = _key(session), os.urandom(_NONCE)
+    body = nonce + _xor(key, nonce, record)
+    return base64.urlsafe_b64encode(body + _mac(key, label + body)).rstrip(b"=").decode()
+
+
+def sealed_record(text: str, size: int) -> bytes:
+    """The bytes of a `seal_record` text of a `size`-byte record. No key needed."""
+    length = _NONCE + size + _MAC
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", text) or len(text) != (length * 4 + 2) // 3:
+        raise MarkInvalid("bad mark")
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def open_record(raw: bytes, label: bytes, session: str) -> bytes:
+    key = _key(session)
+    body, mac = raw[:-_MAC], raw[-_MAC:]
+    if not hmac.compare_digest(mac, _mac(key, label + body)):
+        raise MarkInvalid("bad seal")
+    return _xor(key, body[:_NONCE], body[_NONCE:])
+
+
 def seal(data: MarkData, session: str) -> str:
     key, nonce = _key(session), os.urandom(_NONCE)
     tag = _normalize(data.tag, data.words).encode()

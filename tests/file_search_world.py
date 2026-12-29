@@ -78,6 +78,7 @@ class Searcher:
     """Text files are searched here; other kinds by the content: b"!notext" and so on."""
 
     seen: list[str] = field(default_factory=list)
+    any_word: bool = False  # spec 072: one of the words is enough
 
     async def __call__(
         self, kind: str, data: bytes, words: tuple[str, ...], remaining: float
@@ -91,7 +92,11 @@ class Searcher:
             raise errors[data]
         text = data.decode("utf-8")
         self.seen.append(kind)
-        return attachment_extract.Searched(text_match.find(text, words), len(text), None)
+        if not self.any_word:
+            return attachment_extract.Searched(text_match.find(text, words), len(text), None)
+        there, passages = text_match.find_any(text, words)
+        found = tuple(words.index(word) for word in there)
+        return attachment_extract.Searched(passages, len(text), None, found)
 
 
 def downloads(fake: FakeTelegram) -> list[int]:

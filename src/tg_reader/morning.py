@@ -25,10 +25,12 @@ from tg_reader.digest import _GONE_ERRORS, could_not_read_line
 from tg_reader.errors import (
     InvalidInput,
     LongWait,
+    NotAnswering,
     Offline,
     SessionEnded,
     SignInInvalid,
     TgError,
+    Unanswered,
 )
 from tg_reader.formatting import (
     NO_NAME,
@@ -530,11 +532,16 @@ async def _mentions(
                 raise  # nothing was read: the usual wait text
             groups.wait = exc.time_text
             return
-        except Offline:
+        except Offline as exc:
             if not work.units:
-                raise  # nothing was read: the usual connection text
+                if not isinstance(exc, (Unanswered, NotAnswering)):
+                    raise  # nothing was read: the usual connection text
+                # Telegram may never answer for this group, and it was the first read of the
+                # part: kept, it would stop every next part. It is counted as not checked.
+                groups.failed += 1
+                groups.position = str(chat.chat_id)
             groups.lost = True
-            return  # the group, also a half-checked one, is checked again in the next part
+            return  # else the group, also a half-checked one, is checked in the next part
         except TgError as exc:
             if type(exc) is not TgError:
                 raise

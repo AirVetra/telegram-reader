@@ -167,7 +167,7 @@ def asked(fake: Any) -> int:
 
 
 def not_looked(moment_shown: datetime.datetime) -> str:
-    return f"Some messages of {moment_shown:%Y-%m-%d %H:%M:%S} were not looked at."
+    return f"Some messages of {moment_shown:%Y-%m-%d %H:%M:%S} may not have been looked at."
 
 
 def full_second(count: int, mine: int | None = None) -> Any:

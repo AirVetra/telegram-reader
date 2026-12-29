@@ -333,13 +333,12 @@ async def test_before_alone_has_the_budget(fake: FakeTelegram) -> None:
     answer = await budgeted(fake, clock, before="2026-11-24 12:00:00")
     # Spec 059: the second of the one message looked at goes whole to the next part.
     assert ids(answer) == []
-    assert answer.startswith(
-        "No messages found in time; ask for results before 2026-11-24 11:15:01"
-    )
+    # That part saw a match, so it does not say that none was found.
+    assert answer == "More results may exist; ask for results before 2026-11-24 11:15:01."
     # That part stops inside the second again, so it says so and goes on before it.
     part = await budgeted(fake, clock, before="2026-11-24 11:15:01")
     assert ids(part) == [5]
-    assert "Some messages of 2026-11-24 11:15:00 were not looked at." in part
+    assert "Some messages of 2026-11-24 11:15:00 may not have been looked at." in part
     assert last_moment(part) == "2026-11-24 11:15:00"
 
 
@@ -860,3 +859,40 @@ async def test_a_sender_and_period_search_makes_only_read_requests(sfake: FakeTe
         "disconnect",
         "export_peers",
     }
+
+
+async def test_a_type_part_that_moved_its_match_does_not_say_that_none_was_found() -> None:
+    """The answer of a part whose only match goes to the next part."""
+    page = MessagePage((), True, at(20, 9, 30, 6), moved=True)
+    answer = formatting.search_chat_text(service.SearchResult(page, "invoice", True))
+    assert answer == "More results may exist; ask for results before 2026-11-20 09:30:06."
+
+
+async def test_a_second_of_before_over_the_limit_never_says_that_nothing_was_found() -> None:
+    """More matches in the second of `before` than one search looks at."""
+    crowd = [_msg(5000 - n) for n in range(3100)]
+    for message in crowd:
+        message.date = at(20)
+    older = _msg(1)
+    older.date = at(19)
+    reader = _reader_for(_search_client([*crowd, older]))
+
+    page = await reader.search_messages(_readable(GROUP), words="x", limit=20, before=at(20))
+
+    assert page.messages == () and page.more
+    assert page.scanned_until == at(20) - datetime.timedelta(seconds=1)
+    answer = formatting.search_chat_text(
+        service.SearchResult(service._end_of_words_page(page, at(20)), "x", True)
+    )
+    assert answer.startswith("Some messages of 2026-11-20 09:59:59 may not have been looked at.")
+    assert "ask for results before 2026-11-20 09:59:59" in answer
+
+
+async def test_fewer_of_that_second_than_the_limit_and_nothing_older_says_nothing_more() -> None:
+    message = _msg(2)
+    message.date = at(20)
+    reader = _reader_for(_search_client([message]))
+
+    page = await reader.search_messages(_readable(GROUP), words="x", limit=20, before=at(20))
+
+    assert page.messages == () and not page.more and page.scanned_until is None

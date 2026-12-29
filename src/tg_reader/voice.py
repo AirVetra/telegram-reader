@@ -52,6 +52,8 @@ def classify(facts: AttachmentFacts, chat_protected: bool) -> str | None:
         return errors.VOICE_TIMER
     if facts.speech is None:
         return errors.NOT_SPEECH
+    if facts.silent:
+        return errors.VIDEO_NO_SOUND
     if facts.duration is not None and facts.duration > MAX_SECONDS:
         return errors.VOICE_TOO_LONG
     if facts.speech_size is not None and facts.speech_size > MAX_AUDIO_BYTES:
@@ -182,12 +184,13 @@ class Tracks:
 
 class Session(Protocol):
     async def read(
-        self, audio: bytes, remaining: float, track: int | None = None
+        self, audio: bytes, remaining: float, track: int | None = None, *, video: bool = False
     ) -> Heard | Tracks:
         """The words of one message within `remaining` seconds. `track` `None`: the first sound
         track, without a look for others. `ASK` or a number from 1: the tracks are counted
         first; `Tracks` is returned for `ASK` and more than one, and for a number that is not
-        there. Raises `Unreadable`, `EngineStopped`, `TooMuchMemory` or `NoLimits`."""
+        there. `video` (spec 078): an MP4 with one of the allowed sound codecs, else
+        `Unreadable`. Raises `Unreadable`, `EngineStopped`, `TooMuchMemory` or `NoLimits`."""
         ...
 
     async def close(self) -> None: ...

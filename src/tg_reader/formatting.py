@@ -514,11 +514,13 @@ def message_block(
     cut_links: bool = False,
     max_text: int = MAX_TEXT,
     comment: bool = False,
+    extras: bool = False,
 ) -> str:
     """One message (tech spec 2.6). The time is shown in the Mac's local time zone.
     `full_text` (a pinned message, spec 037): the text is not cut at `max_text`.
     `cut_links` (a link search, spec 042): addresses that the cut took away are listed; it
-    counts from `MAX_TEXT`, so do not give it another `max_text`."""
+    counts from `MAX_TEXT`, so do not give it another `max_text`.
+    `extras` (the read tools, spec 077): the quote, preview and button lines."""
     when = msg.date.astimezone().strftime("%Y-%m-%d %H:%M")
     sender = display_name(msg.sender_name) or NO_NAME
     if msg.sender_username:
@@ -526,14 +528,14 @@ def message_block(
     lines = [f"#{msg.id}{SEPARATOR}{when}{SEPARATOR}{sender}"]
     if msg.topic is not None:  # spec 018: a forum group's message only
         lines.append(_topic_line(msg.topic))
-    body = message_body(msg, full_text, cut_links, max_text, comment)
+    body = message_body(msg, full_text, cut_links, max_text, comment, extras=extras)
     block = "\n".join([*lines, body])
     over = len(block) - _MAX_RICH_BLOCK
     if over > 0 and full_text and msg.rich:
         # A whole rich post can pass the answer limit: cut its text until the block fits.
         keep = max(0, len(msg.text) - over - len(SHORTENED) - len(errors.RICH_PART_NOT_SHOWN))
         shorter = replace(msg, text=msg.text[:keep] + SHORTENED, rich_incomplete=True)
-        return message_block(shorter, full_text=True, comment=comment)
+        return message_block(shorter, full_text=True, comment=comment, extras=extras)
     return block
 
 
@@ -609,6 +611,7 @@ def message_body(
     comment: bool = False,
     link_line: bool = True,
     scheduled: bool = False,
+    extras: bool = False,
 ) -> str:
     """The lines of `message_block` after the number, time, sender and topic (spec 058).
     `scheduled` (spec 062): the message is not in the chat yet, so there is no link line and
@@ -622,6 +625,8 @@ def message_body(
     lines.extend(_content_lines(msg, text))
     if msg.tags:  # only the tag search fills them (spec 024)
         lines.append(INDENT + "Tags: " + ", ".join(msg.tags))
+    if extras:  # spec 077
+        lines.extend(msg.extra_lines)
     lines.extend(
         _rich_notes(msg, empty=not text and not label, cut=cut, comment=comment or scheduled)
     )
@@ -777,7 +782,7 @@ def read_messages_answer(result: ReadResult) -> Answer:
         if scanned_to is not None:  # spec 018: the cap stopped a read that skipped topics
             return Answer(f"{empty}\n\n{errors.more_messages_exist(scanned_to)}{again}", 0)
         return Answer(empty, 0)
-    blocks = [message_block(msg, full_text=result.pinned) for msg in messages]
+    blocks = [message_block(msg, full_text=result.pinned, extras=True) for msg in messages]
 
     def closing(shown: int) -> str:
         if shown < len(messages) or scanned_to is None:
@@ -808,13 +813,13 @@ def read_around_answer(result: AroundResult) -> Answer:
     window reaches the newest message, the messages newest first with " (this message)" at the
     end of the target's first line, then the start line when the window reaches the start.
     """
-    target = message_block(result.target, full_text=result.target.rich)
+    target = message_block(result.target, full_text=result.target.rich, extras=True)
     first, _, rest = target.partition("\n")
     target = f"{first} {errors.THIS_MESSAGE}" + (f"\n{rest}" if rest else "")
     blocks = [
-        *(message_block(msg) for msg in result.newer),
+        *(message_block(msg, extras=True) for msg in result.newer),
         target,
-        *(message_block(msg) for msg in result.older),
+        *(message_block(msg, extras=True) for msg in result.older),
     ]
     target_index = len(result.newer)
 
@@ -877,11 +882,11 @@ def read_replies_answer(result: RepliesResult) -> Answer:
         )
     )
     title = errors.comments_header if result.comments else errors.replies_header
-    parts = [header(), "", title(result.target.id), message_block(result.target)]
+    parts = [header(), "", title(result.target.id), message_block(result.target, extras=True)]
     size = sum(len(part) for part in parts) + len(parts) - 1
     shown = 0
     for reply in result.replies:
-        block = message_block(reply, comment=result.comments)
+        block = message_block(reply, comment=result.comments, extras=True)
         if size + 2 + len(block) + closing_reserve > MAX_ANSWER:
             break
         parts += ["", block]
@@ -940,7 +945,9 @@ def search_chat_answer(result: SearchResult) -> Answer:
     again = _again(result.fixed_since)
     if not messages:
         if page.scanned_until is not None:
-            text = errors.no_messages_found_in_time(moment_text(page.scanned_until))
+            moment = moment_text(page.scanned_until)
+            found_one = errors.more_results_before(moment)
+            text = found_one if page.moved else errors.no_messages_found_in_time(moment)
             return Answer(_after_line(note, text) + again, 0)
         if result.content is not None:  # spec 042: the text names the type
             empty = errors.no_content(
@@ -1292,23 +1299,31 @@ def saved_by_tag_text(result: TaggedResult) -> str:
 
 def saved_by_tag_answer(result: TaggedResult) -> Answer:
     """The `saved_by_tag` answer (spec 024): header and message blocks with their `Tags:` lines,
-    or a no-match text without header. The closing line is the one of `search_chat_answer`."""
+    or a no-match text without header. The closing lines are those of `search_chat_answer`."""
     page = result.page
     messages = page.messages
+    note = _second_notes(page.not_looked_at, page.not_shown_at, result.higher_limit)
+    scanned_until = page.scanned_until
     if not messages:
-        if page.scanned_until is not None:
-            return Answer(errors.no_messages_found_in_time(moment_text(page.scanned_until)), 0)
+        if scanned_until is not None:
+            moment = moment_text(scanned_until)
+            found_one = errors.more_results_before(moment)
+            text = found_one if page.moved else errors.no_messages_found_in_time(moment)
+            return Answer(_after_line(note, text), 0)
         if result.words is not None:
             return Answer(errors.NO_SAVED_WITH_TAG_AND_WORDS, 0)
         return Answer(errors.NO_SAVED_WITH_TAG, 0)
-    scanned_until = page.scanned_until
 
     def closing(shown: int) -> str:
-        if shown < len(messages) or scanned_until is None:
+        if shown < len(messages):
             return errors.more_results_before(moment_text(messages[shown - 1].date))
-        return errors.more_results_before(moment_text(scanned_until))
+        moment = scanned_until or messages[-1].date
+        return _after_line(note, errors.more_results_before(moment_text(moment)))
 
-    return _answer_counted([message_block(msg) for msg in messages], page.more, closing)
+    blocks = [message_block(msg) for msg in messages]
+    reserve = _MORE_RESERVE + (0 if note is None else len(note) + 1)
+    dates = [m.date for m in messages]
+    return _content_counted(blocks, dates, page.more, closing, reserve)
 
 
 def chat_folders_text(result: FoldersResult) -> str:
@@ -1460,7 +1475,7 @@ def period_answer(result: PeriodResult) -> Answer:
     parts = [header(), title]
     for msg in result.messages:
         parts.append("")
-        parts.append(message_block(msg))
+        parts.append(message_block(msg, extras=True))
     parts.append("")
     parts.append(closing)
     return Answer("\n".join(parts), len(result.messages))
@@ -1688,6 +1703,8 @@ def _picture_block(item: PictureItem) -> list[_Chunk]:
     head, link = message_block(item.message).rsplit("\n", 1)
     if item.pages:
         return _pages_block(item, head, link)
+    if item.stills:
+        return _stills_block(item, head, link)
     lines = [head]
     if item.picture is not None:
         picture = item.picture
@@ -1728,6 +1745,42 @@ def _pages_block(item: PictureItem, head: str, link: str) -> list[_Chunk]:
         if last:
             if item.offer_pages:
                 lines.append(INDENT + errors.other_pages(item.total_pages))
+            lines.append(link)
+        if picture is not None or last:
+            chunks.append(("\n".join(lines), picture))
+            lines = []
+    return chunks
+
+
+def _stills_block(item: PictureItem, head: str, link: str) -> list[_Chunk]:
+    """The block of a video (spec 078): each still after its line, the link in the last text."""
+    length = voice.clock_words(item.length) if item.length else None
+    chunks: list[_Chunk] = []
+    lines = [head]
+    labels: dict[float, str] = {}  # the asked time of each shown frame, by its own time
+    for place, still in enumerate(item.stills):
+        picture = still.picture
+        wanted = voice.clock_words(still.wanted)
+        if still.result == "same" and still.at is not None:
+            earlier = labels.get(still.at) or voice.clock_words(still.at)
+            lines.append(INDENT + errors.still_the_same(wanted, earlier))
+        elif picture is None or still.at is None:
+            lines.append(INDENT + errors.still_not_shown(wanted, length, still.result))
+        else:
+            labels[still.at] = wanted
+            note = ""  # the frame's own time only when it is clearly another one
+            if still.wanted - still.at >= 1:
+                note = errors.on_screen_since(voice.clock_words(still.at))
+            elif still.at - still.wanted >= 1:
+                note = errors.first_picture_at(voice.clock_words(still.at))
+            shown = errors.still_shown(
+                wanted, length, _kind_word(picture), picture.width, picture.height, note
+            )
+            lines.append(INDENT + shown)
+            if still.smaller:
+                lines.append(INDENT + errors.STILL_SMALLER)
+        last = place == len(item.stills) - 1
+        if last:
             lines.append(link)
         if picture is not None or last:
             chunks.append(("\n".join(lines), picture))

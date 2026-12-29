@@ -28,6 +28,7 @@ TOOL_ORDER = (
     "search_public_chats",  # spec 062
     "scheduled_messages",  # spec 062
     "list_chats",  # spec 060
+    "chats_in_period",  # spec 076
     "read_messages",
     "read_around",
     "read_replies",
@@ -54,6 +55,7 @@ TOOL_ORDER = (
     "people_counts",
     "read_period",
     "poll_voters",
+    "new_reactions",  # spec 074
     "message_reactions",  # spec 038
     "waiting_chats",  # spec 028
     "unanswered_mentions",  # spec 031
@@ -68,7 +70,7 @@ def _days(words: Sequence[str]) -> int | None:
     if len(words) != 1:
         return None
     word = words[0].strip()
-    if not (word.isascii() and word.isdigit()):
+    if not (word.isascii() and word.isdigit()) or len(word) > 19:  # `int` may fail
         return None
     days = int(word)
     return days if MIN_DAYS <= days <= MAX_DAYS else None

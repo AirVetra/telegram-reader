@@ -78,9 +78,10 @@ def _composed(text: str) -> str:
     )
 
 
-def parse_words(text: str) -> tuple[str, ...]:
+def parse_words(text: str, any_word: bool = False) -> tuple[str, ...]:
     """The words of `text`, cleaned as file text is, without the signs around them, without
-    words that are only signs and without repeats."""
+    words that are only signs and without repeats. `any_word` (spec 072): a repeat differs
+    in capital letters only, because matching does not find "Strasse" for "Straße"."""
     words: dict[str, str] = {}
     # A joiner does not count: the pattern of a word steps over the joiners of the file.
     cleaned = _composed(normalize_text(text).translate(dict.fromkeys(map(ord, _JOINERS))))
@@ -90,7 +91,8 @@ def parse_words(text: str) -> tuple[str, ...]:
             continue
         if len(word) > MAX_WORD_CHARS:
             raise WordTooLong
-        key = word.casefold().replace("ё", "е").replace("\u2010", "-").replace("\u2011", "-")
+        key = word.lower() if any_word else word.casefold()
+        key = key.replace("ё", "е").replace("\u2010", "-").replace("\u2011", "-")
         words.setdefault(key, word)
         if len(words) > MAX_WORDS:
             raise TooManyWords
@@ -173,8 +175,9 @@ def _blank(text: str, marks: Sequence[tuple[int, int]]) -> str:
     return "".join(pieces)
 
 
-def _hits(text: str, words: tuple[str, ...]) -> list[list[tuple[int, int]]] | None:
-    """The places (start, end) of each word, in text order; `None` when a word is not there."""
+def _hits(text: str, words: tuple[str, ...], every: bool) -> list[list[tuple[int, int]]] | None:
+    """The places (start, end) of each word, in text order. `every`: `None` when a word is not
+    there; without it, that word has no places."""
     inside = _inside_marks(text)
     # Few texts have joiners, and only they pay for stepping over them. A few in one place are
     # enough, and a found word stays short.
@@ -189,7 +192,7 @@ def _hits(text: str, words: tuple[str, ...]) -> list[list[tuple[int, int]]] | No
             if len(found) == _MAX_HITS:
                 capped.append(number)
                 break
-        if not found:
+        if not found and every:
             return None
         places.append(found)
     # A common word has more places than are kept: look for it also near the other words.
@@ -341,10 +344,26 @@ def find(
     that many passages can hold them all; the one with the most words comes first. `marks`:
     the parts (start, end) that the reader wrote, in text order; no word is found in them."""
     text = text[:MAX_SEARCHED]
-    hits = _hits(_blank(text, marks), words)
-    if hits is None:
-        return ()
-    chosen = _choose(list(_places(hits)), (1 << len(words)) - 1)
+    hits = _hits(_blank(text, marks), words, every=True)
+    return () if hits is None else _passages(text, hits)
+
+
+def find_any(
+    text: str, words: tuple[str, ...], marks: Sequence[tuple[int, int]] = ()
+) -> tuple[tuple[str, ...], tuple[Passage, ...]]:
+    """As `find`, but one word is enough (spec 072): the words of `words` that are there, in
+    their order, and the passages of those words. Both are empty when none is there."""
+    text = text[:MAX_SEARCHED]
+    hits = _hits(_blank(text, marks), words, every=False) or []
+    there = [(word, places) for word, places in zip(words, hits, strict=True) if places]
+    if not there:
+        return (), ()
+    return tuple(w for w, _ in there), _passages(text, [places for _, places in there])
+
+
+def _passages(text: str, hits: list[list[tuple[int, int]]]) -> tuple[Passage, ...]:
+    """The passages of `text` for the places of the words that are there."""
+    chosen = _choose(list(_places(hits)), (1 << len(hits)) - 1)
     # Each passage may reach half of the way to its neighbours' words, so none overlap.
     ordered = sorted(chosen, key=lambda p: p.first)
     between = [(a.last + b.first) // 2 for a, b in zip(ordered, ordered[1:], strict=False)]
