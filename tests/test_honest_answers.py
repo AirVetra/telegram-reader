@@ -104,15 +104,26 @@ async def _run(
     return await text_of_call(make_server(fake, path, clock=clock), tool, args)
 
 
+# How many hours before now the periods of the calls below begin: an answer may name that minute.
+PERIOD_STARTS = (0, 700, 30 * 24)
+
+
 def without_now(text: str, began: datetime.datetime) -> str:
-    """`text` with the minutes from `began` until now as one word: an answer may name the
-    current minute, and it can change between the healthy run and the faulty one."""
+    """`text` with the minutes from `began` until now as one word, also those of the start of a
+    period: they can change between the healthy run and the faulty one."""
     moment, end = began, datetime.datetime.now(datetime.UTC)
     while moment.replace(second=0, microsecond=0) <= end:
-        minute = moment.astimezone().strftime("%Y-%m-%d %H:%M")
-        text = re.sub(rf"{minute}(?::\d\d)?", "<now>", text)
+        for hours in PERIOD_STARTS:
+            start = moment - datetime.timedelta(hours=hours)
+            minute = start.astimezone().strftime("%Y-%m-%d %H:%M")
+            text = re.sub(rf"{minute}(?::\d\d)?", "<now>", text)
         moment += datetime.timedelta(minutes=1)
     return text
+
+
+def without_offer(text: str) -> str:
+    """The offer of a morning task comes once, and not when the time is over: nothing unread."""
+    return text.split("After the digest, ask the person once")[0].rstrip()
 
 
 def says_what_was_not_read(healthy: str, text: str) -> bool:
@@ -133,9 +144,7 @@ def dishonest(healthy: str, failed: bool, text: str, method: str, fault: str) ->
     if text == healthy:
         # The same "nothing" although a content request did not answer.
         return method not in NO_CONTENT and fault != "slow" and bool(NOTHING.search(text))
-    # The offer of a morning task is left out when the time is over: nothing unread.
-    offer = "After the digest, ask the person once"
-    return healthy.split(offer)[0].rstrip() != text.split(offer)[0].rstrip()
+    return without_offer(healthy) != without_offer(text)
 
 
 @pytest.mark.parametrize("tool", sorted(CASES))
@@ -191,3 +200,33 @@ def test_a_new_minute_is_no_change_of_the_answer() -> None:
         assert first != second
         assert without_now(f"Before {first}: 3 chats.", began) == "Before <now>: 3 chats."
         assert without_now(f"Before {second}: 3 chats.", began) == "Before <now>: 3 chats."
+
+
+class _AnyDatetime(type):
+    def __instancecheck__(cls, value: object) -> bool:
+        return isinstance(value, REAL_DATETIME)
+
+
+REAL_DATETIME = datetime.datetime
+
+
+@pytest.mark.parametrize("tool", sorted(CASES))
+async def test_a_new_minute_changes_no_answer_of_a_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """The comparison above must hold when a minute begins between two runs: also the start of
+    a period ("from 30 days ago") moves with the clock."""
+    path = lists(tmp_path)
+    args = CASES[tool][0].args
+    began = datetime.datetime.now(datetime.UTC)
+    _, first = await _run(_world(False), Clock(), path, tool, args)
+
+    class Later(REAL_DATETIME, metaclass=_AnyDatetime):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> Any:
+            return REAL_DATETIME.now(tz) + datetime.timedelta(minutes=1)
+
+    monkeypatch.setattr(datetime, "datetime", Later)
+    _, second = await _run(_world(False), Clock(), path, tool, args)
+    before, after = (without_offer(without_now(text, began)) for text in (first, second))
+    assert before == after
