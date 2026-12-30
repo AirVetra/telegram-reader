@@ -487,10 +487,10 @@ def test_locked_fake_bomb_and_empty_presentations() -> None:
             read_pptx(data)
     bomb = files.bomb_pptx()
     assert len(bomb) < 1024 * 1024
-    started = time.monotonic()
+    started = time.process_time()  # the work of this process, so a busy computer does not count
     with pytest.raises(ex.TooBigOpened):
         read_pptx(bomb)
-    assert time.monotonic() - started < 30
+    assert time.process_time() - started < 30
     for data in (
         files.pptx({1: files.slide()}),
         files.pptx({1: files.slide(files.shape("x"), show="0")}),

@@ -173,6 +173,7 @@ class UnreadState:
     outbox_read_max: int | None = None  # highest own message the peer has read; None: unknown
     last_call: CallInfo | None = None  # the last message is a call: what it says (spec 025)
     inbox_read_max: int | None = None  # incoming messages up to here are read (spec 041)
+    reactions: int = 0  # unread reactions to the owner's messages (spec 074)
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +265,15 @@ class PublicChat:
 
 
 @dataclass(frozen=True, slots=True)
+class SimilarChannels:
+    """The channels Telegram names as similar to one channel (spec 075). `cut`: Telegram gave
+    a part of its list only (its count is not kept: it can include hidden channels)."""
+
+    chats: tuple[PublicChat, ...]
+    cut: bool
+
+
+@dataclass(frozen=True, slots=True)
 class Link:
     """An address carried by a message (spec 040). `hidden`: the words are not the address.
     `checked`: the hidden-chat rule has passed it; until then an address of a Telegram chat is
@@ -299,6 +309,38 @@ class RichLine:
     prefix: str
     body: str
     refs: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Quote:
+    """The quoted part of a reply (spec 077). `elsewhere`: the answered message is in another
+    chat; `source` is that chat and `writers` who wrote it, each as number and kind, as far as
+    the header names them."""
+
+    text: str
+    elsewhere: bool = False
+    source: "ChatInfo | None" = None
+    writers: "tuple[ChatInfo, ...]" = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Preview:
+    """The link preview of a message (spec 077)."""
+
+    url: str
+    title: str
+    description: str
+    kind: str = ""  # Telegram's type of the page, such as "telegram_message"
+
+
+@dataclass(frozen=True, slots=True)
+class Button:
+    """A button under a message (spec 077); `url` only for one that opens a web address,
+    `user` only for one that opens a profile."""
+
+    label: str
+    url: str | None = None
+    user: "ChatInfo | None" = None
 
 
 @dataclass(frozen=True)
@@ -370,6 +412,13 @@ class MessageInfo:
     album: int | None = None
     # Spec 061: the checklist the message carries.
     checklist: "ChecklistInfo | None" = None
+    # Spec 077: raw values until the hidden-chat rule turns them into `extra_lines`, which is
+    # all that is ever printed.
+    # Kept out of the text form of a message, so no log line can hold them.
+    quote: Quote | None = field(default=None, repr=False)
+    preview: Preview | None = field(default=None, repr=False)
+    buttons: tuple[Button, ...] = field(default=(), repr=False)
+    extra_lines: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,10 +477,12 @@ class AttachmentFacts:
     timer: bool  # the media disappears after it is opened (`ttl_seconds`)
     # Spec 044: a voice message or a round video message, with what Telegram states of it;
     # spec 047: also an audio file.
-    speech: Literal["voice", "round", "audio"] | None = None
+    speech: Literal["voice", "round", "audio", "video"] | None = None
     duration: float | None = None  # seconds
     speech_size: int | None = None  # bytes
     picture: PictureFacts | None = None  # spec 050
+    video: bool = False  # spec 078: a video, a round video message or an MP4 or MOV file
+    silent: bool = False  # spec 078: Telegram states that the video has no sound
 
 
 @dataclass(frozen=True)
@@ -448,6 +499,8 @@ class MessagePage:
     not_looked_at: datetime.datetime | None = None
     # Spec 042: the second the answer's limit cut in two, with a message of it left out.
     not_shown_at: datetime.datetime | None = None
+    # The part saw a match and holds none: its whole last second goes to the next part.
+    moved: bool = False
 
 
 @dataclass(frozen=True)
@@ -813,6 +866,43 @@ class ReactionFacts:
     can_see_list: bool = False
     tags: bool = False
     topic_id: int | None = None
+    outgoing: bool = False  # spec 073: the owner sent the message
+
+
+@dataclass(frozen=True)
+class ReadMark:
+    """One reader of a message of a small group (spec 073): Telegram gives no name."""
+
+    user_id: int
+    date: datetime.datetime | None
+
+
+@dataclass(frozen=True)
+class Member:
+    """The name of one reader (spec 073), and the number and kind for the hidden test."""
+
+    source: ChatInfo
+    name: str
+    username: str | None
+
+
+@dataclass(frozen=True)
+class ReactedMessage:
+    """One message of the owner's with unread reactions (spec 074); `reactions`: the unread
+    ones Telegram names, maybe none."""
+
+    message: "MessageInfo"
+    reactions: tuple["ReactionEntry", ...]
+
+
+@dataclass(frozen=True)
+class UnreadReactionsPage:
+    """One page of them (spec 074). `full`: Telegram holds more than the page; `older`: then
+    the `offset_id` of the next, older page."""
+
+    items: tuple[ReactedMessage, ...]
+    full: bool
+    older: int | None = None
 
 
 @dataclass(frozen=True)

@@ -333,7 +333,7 @@ def test_the_readme_describes_the_tool() -> None:
         "at the start of a word",
         "a word split by a hyphen at the end of a line",
         "mcp__telegram-reader__search_in_files",
-        "thirty-seven tools",
+        "thirty-nine tools",
     ):
         assert words in readme, words
     assert "twenty-seven" not in readme

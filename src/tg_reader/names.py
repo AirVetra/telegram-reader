@@ -53,6 +53,12 @@ def display_name(text: str) -> str:
     return " ".join(clean_name(text).split())
 
 
+def comparable(text: str) -> str:
+    """The form in which names are compared, never shown: `display_name`, composed (NFC, so an
+    accent typed as its own sign equals the composed letter), then `casefold`."""
+    return unicodedata.normalize("NFC", display_name(text)).casefold()
+
+
 # --- Alphabet folding (spec 033) ---------------------------------------------------------------
 #
 # Cyrillic letters to the Latin letters a person would use for them. "ё" is a choice point
@@ -191,5 +197,9 @@ def folds(text: str) -> frozenset[str]:
     """The folded forms of `text` as a set (spec 033): Cyrillic and Latin spellings of the
     same word agree, "ё" gives "yo" and "e", "-ий" gives "iy" and "y", "-ия" gives "ia"
     and "iya". Empty after the single spaces rule gives the empty set; so does a text
-    whose every folded form has no visible character ("ь", "ь ь")."""
-    return frozenset(fold_variants(text))
+    whose every folded form has no visible character ("ь", "ь ь").
+
+    The forms of the composed text (NFC) are added to those of the text as it is, so an
+    accent typed as its own sign equals the composed letter and no earlier match is lost."""
+    composed = unicodedata.normalize("NFC", text)
+    return frozenset(fold_variants(text)) | frozenset(fold_variants(composed))

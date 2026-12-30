@@ -5,12 +5,13 @@ Synthetic names and tags only.
 """
 
 import datetime
+import re
 from pathlib import Path
 
 import pytest
 from fakes import FakeTelegram
 
-from tg_reader import errors, secrets_store, service
+from tg_reader import errors, formatting, secrets_store, service
 from tg_reader.access import FolderRule
 from tg_reader.errors import (
     ChatExcluded,
@@ -21,7 +22,14 @@ from tg_reader.errors import (
     TgError,
 )
 from tg_reader.secrets_store import Credentials
-from tg_reader.telegram.models import HIDDEN_FORWARD, ChatInfo, ChatKind, MessageInfo, SavedTag
+from tg_reader.telegram.models import (
+    HIDDEN_FORWARD,
+    ChatInfo,
+    ChatKind,
+    MessageInfo,
+    MessagePage,
+    SavedTag,
+)
 from tg_reader.waits import FloodWaiter
 
 CREDS = Credentials(api_id=1, api_hash="h" * 32, session="s")
@@ -202,3 +210,83 @@ async def test_chat_not_found_from_reader_names_saved_messages() -> None:
     fake.errors["search_tagged"] = TgError("ChatNotFound")
     with pytest.raises(ChatNotFound):
         await run(fake)
+
+
+# --- A second is never read in part without a word about it ----------------------------------
+
+
+def tagged(msg_id: int, seconds_ago: int, text: str = "Note") -> MessageInfo:
+    return MessageInfo(
+        msg_id, NOW - datetime.timedelta(seconds=seconds_ago), "Test User", None, text
+    )
+
+
+def tagged_scene(*messages: MessageInfo) -> FakeTelegram:
+    fake = scene()
+    fake.messages[SAVED.chat_id] = list(messages)
+    fake.message_tags = {m.id: ("e:⭐",) for m in messages}
+    return fake
+
+
+def shown(text: str) -> list[int]:
+    return [int(number) for number in re.findall(r"(?m)^#(\d+) ", text)]
+
+
+def moment(seconds_ago: int) -> str:
+    return formatting.moment_text(NOW - datetime.timedelta(seconds=seconds_ago))
+
+
+async def answer(fake: FakeTelegram, *, limit: int = 20, before: str | None = None) -> str:
+    return formatting.saved_by_tag_text(await run(fake, limit=limit, before=before))
+
+
+async def test_a_second_cut_by_the_limit_moves_whole_to_the_next_part() -> None:
+    fake = tagged_scene(tagged(9, 10), tagged(8, 20), tagged(7, 20), tagged(6, 30))
+
+    first = await answer(fake, limit=2)
+    second = await answer(fake, limit=2, before=moment(19))
+
+    assert shown(first) == [9]
+    assert first.endswith(f"More results may exist; ask for results before {moment(10)}.")
+    assert shown(await answer(fake, limit=2, before=moment(10))) == [8, 7]
+    assert shown(second) == [8, 7]
+    assert "are not shown" not in first + second
+
+
+@pytest.mark.parametrize(("limit", "advice"), [(3, "; ask with a higher limit."), (50, ".")])
+async def test_a_second_with_more_messages_than_the_limit_is_named(limit: int, advice: str) -> None:
+    fake = tagged_scene(*(tagged(100 - n, 20) for n in range(limit + 2)), tagged(1, 30))
+
+    first = await answer(fake, limit=limit)
+
+    assert len(shown(first)) == limit
+    assert f"Some messages of {moment(20)} are not shown{advice}" in first
+    assert first.endswith(f"More results may exist; ask for results before {moment(20)}.")
+    assert shown(await answer(fake, limit=limit, before=moment(20))) == [1]
+
+
+async def test_a_second_cut_by_the_size_of_the_answer_goes_to_the_next_part() -> None:
+    long = "word " * 800
+    newer = [tagged(100 - n, 10 + n, long) for n in range(12)]
+    same = [tagged(50 - n, 40, long) for n in range(12)]
+    fake = tagged_scene(*newer, *same)
+
+    first = await answer(fake, limit=50)
+
+    assert shown(first) == [m.id for m in newer]
+    assert first.endswith(f"More results may exist; ask for results before {moment(39)}.")
+
+
+async def test_a_second_cut_by_the_page_cap_goes_to_the_next_part() -> None:
+    fake = tagged_scene()
+    page = MessagePage((tagged(9, 10), tagged(8, 20)), True, tagged(8, 20).date)
+
+    async def capped(*args: object, **kwargs: object) -> MessagePage:
+        return page
+
+    fake.search_tagged = capped  # type: ignore[method-assign]
+
+    first = await answer(fake)
+
+    assert shown(first) == [9]
+    assert first.endswith(f"More results may exist; ask for results before {moment(19)}.")

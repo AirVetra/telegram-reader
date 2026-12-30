@@ -836,7 +836,7 @@ async def test_a_second_larger_than_the_cap_is_named_as_not_looked_at(
     )
 
     assert not is_error, text
-    assert f"Some messages of {second} were not looked at." in text
+    assert f"Some messages of {second} may not have been looked at." in text
     assert "higher limit" not in text
     assert f"ask for results before {second}" in text
     assert shown(text) == ([9, 8] if newer else [])

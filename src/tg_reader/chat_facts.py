@@ -64,7 +64,17 @@ _DOMAIN_TAIL = re.compile(r"\.[^\W\d_]")  # "@name.ru"
 _WEB_ADDRESS = re.compile(r"https?://[^/?#]*([^?#]*)", re.IGNORECASE)
 # A Telegram host before a name, also written with spaces around the "/".
 _HOST = r"(?<![A-Za-z0-9])(?:https?://)?(?:t\.me|telegram\.(?:me|dog)|telesco\.pe)\s*/\s*"
-_HOSTS_AND_NAMES = tuple(re.compile(rf"{_HOST}[@＠]?{run}", re.IGNORECASE) for run in _RUNS)
+# Spaces and unseen signs together: one sign between two spaces still shows as a gap.
+_GAP = rf"[\s{_UNSEEN[1:-1]}]*"
+# The second reading of `_HOST`: also with unseen signs between the letters of the host.
+_SPELLED_HOSTS = "|".join(
+    f"(?:{_UNSEEN})*".join(map(re.escape, host))
+    for host in ("t.me", "telegram.me", "telegram.dog", "telesco.pe")
+)
+_HOSTS = (_HOST, rf"(?<![A-Za-z0-9])(?:https?://)?(?:{_SPELLED_HOSTS}){_GAP}/{_GAP}")
+_HOSTS_AND_NAMES = tuple(
+    re.compile(rf"{host}[@＠]?{run}", re.IGNORECASE) for host in _HOSTS for run in _RUNS
+)
 _TELEGRAM_ADDRESS = re.compile(rf"(?:{_HOST}|tg:/*)[A-Za-z0-9_@＠+/?=&%#.\-]*", re.IGNORECASE)
 # Scripts written without spaces between words: a name may stand right next to other letters.
 _NO_SPACES = ("CJK", "HIRAGANA", "KATAKANA", "HANGUL", "THAI")
@@ -99,6 +109,7 @@ class PublicChatsResult:
     shown: tuple[PublicChat, ...]
     more: int  # more chats that may be shown
     limit: int
+    cut: bool = False  # spec 075: Telegram gave a part of its list only
 
 
 @dataclass(frozen=True)
@@ -191,19 +202,18 @@ def clean_about(
     by_number: dict[int, ChatInfo],
     text: str,
     linked_hidden: ChatInfo | None,
+    hidden_names: frozenset[str] | None = None,
 ) -> str:
     """The description, or a bio (spec 071), with every address of a hidden chat replaced.
     Telegram sends no link positions with it, so it is searched as text. Every rule reads the
     same original text and gives places; then each place is replaced once. No rule sees what
     another one changed.
-    The cut is made last, so it cannot leave a part of a hidden @name."""
+    The cut is made last, so it cannot leave a part of a hidden @name.
+    `hidden_names`: what `hidden_usernames` gave, for a caller that cleans many texts."""
     about = clean_text(text)
-    hidden = {
-        name.casefold()
-        for chat in by_number.values()
-        if (chat.username or chat.usernames) and service._chat_hidden(access, by_number, (chat,))
-        for name in _usernames(chat)
-    }
+    if hidden_names is None:
+        hidden_names = hidden_usernames(access, by_number)
+    hidden = set(hidden_names)
     spans: list[tuple[int, int]] = []
     web_paths: list[range] = []  # of other sites: an "@name" there is a page of that site
     for part in re.finditer(r"\S+", about):
@@ -219,6 +229,19 @@ def clean_about(
     if linked_hidden is not None:
         hidden |= {name.casefold() for name in _usernames(linked_hidden)}
         spans += _linked_places(about, linked_hidden)
+    spans += (
+        span
+        for span, start in _name_spans(about, hidden)
+        if start is None or not any(start in path for path in web_paths)
+    )
+    spans += _composed_places(about, hidden, linked_hidden, web_paths)
+    about = _replaced(about, spans).strip()
+    return about if len(about) <= MAX_TEXT else about[:MAX_TEXT] + SHORTENED
+
+
+def _name_spans(about: str, hidden: set[str]) -> Iterator[tuple[tuple[int, int], int | None]]:
+    """Where an "@name" or a Telegram address of a hidden username stands. The second value is
+    the start of an "@name", which is not one inside the path of another site; else `None`."""
     at_names = [*_AT_NAMES]
     hosts_and_names = [*_HOSTS_AND_NAMES]
     # A pattern costs time to build, so only for the names whose letters are there in this order.
@@ -226,27 +249,88 @@ def clean_about(
     plain = re.sub(_UNSEEN, "", about).replace("\u0130", "i").replace("\u0131", "i").casefold()
     for name in (name for name in hidden if name in plain):
         at_names.append(re.compile(rf"(?<![A-Za-z0-9])[@＠]{_spelled(name)}", re.IGNORECASE))
-        hosts_and_names.append(re.compile(rf"{_HOST}[@＠]?{_spelled(name)}", re.IGNORECASE))
+        hosts_and_names += (
+            re.compile(rf"{host}[@＠]?{_spelled(name)}", re.IGNORECASE) for host in _HOSTS
+        )
     for found in (m for p in at_names for m in _every(p, about)):
-        if (
-            _plain_name(found[1]) in hidden
-            and not (found[1][-1] != "_" and _DOMAIN_TAIL.match(about, found.end()))
-            and not any(found.start() in path for path in web_paths)
+        if _plain_name(found[1]) in hidden and not (
+            found[1][-1] != "_" and _DOMAIN_TAIL.match(about, found.end())
         ):
-            spans.append(found.span())
-    spans += (
-        m.span() for p in hosts_and_names for m in _every(p, about) if _plain_name(m[1]) in hidden
+            yield found.span(), found.start()
+    for p in hosts_and_names:
+        for found in _every(p, about):
+            if _plain_name(found[1]) in hidden:
+                yield found.span(), None
+
+
+def _joins(piece: str, char: str) -> bool:
+    """True when NFKC makes of `piece` and `char` something else than of each alone."""
+    alone = unicodedata.normalize("NFKC", piece) + unicodedata.normalize("NFKC", char)
+    return unicodedata.normalize("NFKC", piece + char) != alone
+
+
+def _composed(text: str) -> tuple[str, list[int], list[int]]:
+    """`text` in NFKC (accent signs joined to their letters, full width made plain), and for
+    each of its characters where the piece of `text` that gave it starts and ends."""
+    folded: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    start = 0
+    while start < len(text):
+        end = start + 1
+        # A piece is normalised once, not once per mark: a long run of marks stays cheap.
+        while end < len(text) and (
+            unicodedata.combining(text[end]) or _joins(text[start:end], text[end])
+        ):
+            end += 1
+        piece = unicodedata.normalize("NFKC", text[start:end])
+        folded.append(piece)
+        starts += [start] * len(piece)
+        ends += [end] * len(piece)
+        start = end
+    return "".join(folded), starts, ends
+
+
+def _composed_places(
+    about: str, hidden: set[str], linked_hidden: ChatInfo | None, web_paths: list[range]
+) -> list[tuple[int, int]]:
+    """The places that only a composed, plain width reading of the text and of the hidden
+    linked chat's name finds, as places of `about`. The text around them does not change."""
+    name = None if linked_hidden is None else unicodedata.normalize("NFKC", linked_hidden.name)
+    plain_name = linked_hidden is None or name == linked_hidden.name
+    if plain_name and unicodedata.is_normalized("NFKC", about):
+        return []
+    folded, starts, ends = _composed(about)
+    found = [
+        span
+        for span, start in _name_spans(folded, hidden)
+        if start is None or not any(starts[start] in path for path in web_paths)
+    ]
+    if linked_hidden is not None and name is not None:
+        found += _linked_places(folded, replace(linked_hidden, name=name))
+    return [(starts[first], ends[last - 1]) for first, last in found]
+
+
+def hidden_usernames(access: Access, by_number: dict[int, ChatInfo]) -> frozenset[str]:
+    """The @names, casefolded, of the chats of the list that are excluded or closed."""
+    return frozenset(
+        name.casefold()
+        for chat in by_number.values()
+        if (chat.username or chat.usernames) and service._chat_hidden(access, by_number, (chat,))
+        for name in _usernames(chat)
     )
-    about = _replaced(about, spans).strip()
-    return about if len(about) <= MAX_TEXT else about[:MAX_TEXT] + SHORTENED
 
 
 def _spelled(name: str) -> str:
     """A pattern for `name` with unseen signs anywhere in it, up to the first other sign that no
     username holds. Both run readings miss it when one sign stands inside the name and another
     joins a word to it."""
-    signs = f"(?:{_UNSEEN})*"
-    return rf"{signs}({signs.join(map(re.escape, name))})_*(?![A-Za-z0-9_])"
+    return rf"(?:{_UNSEEN})*({_signed(name)})_*(?![A-Za-z0-9_])"
+
+
+def _signed(chars: str) -> str:
+    """A pattern for `chars` with unseen signs anywhere between them."""
+    return f"(?:{_UNSEEN})*".join(map(re.escape, chars))
 
 
 def _usernames(chat: ChatInfo) -> list[str]:
@@ -300,6 +384,10 @@ def _linked_places(about: str, chat: ChatInfo) -> list[tuple[int, int]]:
     if number > 0:
         written = re.compile(rf"(?<![0-9])(?:-?100)?{number}(?![0-9])")
         spans += (found.span() for found in written.finditer(about))
+        signs = f"(?:{_UNSEEN})*"
+        prefix = rf"(?:(?:-{signs})?{_signed('100')}{signs})?"
+        signed = re.compile(rf"(?<![0-9]){prefix}{_signed(str(number))}(?![0-9])")
+        spans += (m.span() for m in _every(signed, about) if re.search(_UNSEEN, m[0]))
     return spans + _name_places(about, display_name(chat.name))
 
 
@@ -318,9 +406,10 @@ def _one_word(left: str, right: str) -> bool:
 
 
 def _name_places(about: str, name: str) -> list[tuple[int, int]]:
-    """The full name of a chat, in any case and spacing. Not where it is a part of a longer
-    word or username, of an "@name", or of a Telegram address: a hidden username or address
-    has its own rule. A name without a letter or digit is not searched."""
+    """The full name of a chat, in any case and spacing, also with unseen signs inside it. Not
+    where it is a part of a longer word or username, of an "@name", or of a Telegram address: a
+    hidden username or address has its own rule. A name without a letter or digit is not
+    searched."""
     if not any(char.isalnum() for char in name):
         return []
     inner: set[int] = set()  # the places inside a username, where no name starts or ends
@@ -330,8 +419,16 @@ def _name_places(about: str, name: str) -> list[tuple[int, int]]:
             inner.update(range(signs[0] + 1, signs[-1] + 1))
     addresses = [found.span() for found in _TELEGRAM_ADDRESS.finditer(about)]
     pattern = re.compile(r"\s*".join(map(re.escape, name.split())), re.IGNORECASE)
+    matches = list(_every(pattern, about))
+    # A second reading, only where the text or the name holds an unseen sign: else the first
+    # one is as before.
+    in_name = re.search(_UNSEEN, name)
+    words = [word for word in (re.sub(_UNSEEN, "", word) for word in name.split()) if word]
+    if any(char.isalnum() for word in words for char in word):
+        signed = re.compile(_GAP.join(map(_signed, words)), re.IGNORECASE)
+        matches += (m for m in _every(signed, about) if in_name or re.search(_UNSEEN, m[0]))
     spans: list[tuple[int, int]] = []
-    for found in _every(pattern, about):
+    for found in matches:
         start, end = found.span()
         if (
             start in inner
@@ -421,17 +518,25 @@ async def search_public_chats(
             found = await waiter.call(lambda: ctx.client.search_public_chats(wanted))
         except SessionEnded as exc:
             raise SignInInvalid("SignInInvalid") from exc
-        listed = {c.chat_id for c in ctx.chats}
-        if any(item.chat.chat_id not in listed for item in found):
-            ctx = await service.refresh_context(ctx)  # it may be a chat joined a moment ago
-        by_number = {c.chat_id: c for c in ctx.chats}
-        open_chats: list[PublicChat] = []
-        for item in found:
-            known = by_number.get(item.chat.chat_id)
-            chat = item.chat if known is None else replace(known, marks=item.chat.marks)
-            if ctx.access.try_check(chat) is not None:
-                open_chats.append(PublicChat(chat, item.members))
-    return PublicChatsResult(tuple(open_chats[:limit]), max(0, len(open_chats) - limit), limit)
+        shown, more = await _open_public_chats(ctx, found, limit)
+    return PublicChatsResult(shown, more, limit)
+
+
+async def _open_public_chats(
+    ctx: service.Context, found: tuple[PublicChat, ...], limit: int
+) -> tuple[tuple[PublicChat, ...], int]:
+    """The first `limit` of the chats that may be shown, and how many more may be."""
+    listed = {c.chat_id for c in ctx.chats}
+    if any(item.chat.chat_id not in listed for item in found):
+        ctx = await service.refresh_context(ctx)  # it may be a chat joined a moment ago
+    by_number = {c.chat_id: c for c in ctx.chats}
+    open_chats: list[PublicChat] = []
+    for item in found:
+        known = by_number.get(item.chat.chat_id)
+        chat = item.chat if known is None else replace(known, marks=item.chat.marks)
+        if ctx.access.try_check(chat) is not None:
+            open_chats.append(PublicChat(chat, item.members))
+    return tuple(open_chats[:limit]), max(0, len(open_chats) - limit)
 
 
 def _public_line(item: PublicChat) -> str:

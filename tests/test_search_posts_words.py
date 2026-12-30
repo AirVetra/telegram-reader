@@ -960,7 +960,7 @@ async def test_a_weak_position_that_is_free_is_requested() -> None:
 
 @pytest.mark.parametrize("quota", [NOT_FREE, FREE], ids=["not free", "free"])
 async def test_a_next_part_from_a_weak_position_asks_first(quota: PostsQuota) -> None:
-    fake = Weak(many(60))
+    fake = a_full_part(Weak(many(60)), FREE)
     mark = next_mark(text_of(await search(serve(fake), limit=15)))
     assert mark is not None
     fake.calls.clear()
@@ -987,3 +987,128 @@ async def test_the_look_beyond_the_page_asks_before_a_weak_position(tmp_path: Pa
     assert len(requests(fake)) == 1 and questions(fake) == 2
     # spec 069: the next part would be refused, so no line promises it
     assert next_mark(text) is None
+
+
+# --- spec 069: no next part is named that would be refused ----------------------------------
+
+
+def a_full_part(fake: Sliced, quota: PostsQuota | None) -> Sliced:
+    """The first search is free; the question about the next position answers `quota`."""
+
+    def second() -> None:
+        if questions(fake) == 2:
+            fake.quota = quota
+
+    fake.on_posts_quota = second
+    return fake
+
+
+@pytest.mark.parametrize("quota", [NOT_FREE, None], ids=["not free", "unclear"])
+async def test_a_weak_position_that_may_count_gets_no_next_part(quota: PostsQuota | None) -> None:
+    # A full first page and a limit that ends the answer with more behind it.
+    fake = a_full_part(Weak(many(60), cap=5), quota)
+
+    text = text_of(await search(serve(fake), limit=5))
+
+    assert numbers(text) == open_numbers(5)
+    assert next_mark(text) is None and errors.STOPPED_MAY_COUNT in text
+    assert len(requests(fake)) == 1 and questions(fake) == 2
+
+
+async def test_a_weak_position_that_is_free_keeps_its_next_part() -> None:
+    fake = a_full_part(Weak(many(60), cap=5), FREE)
+
+    text = text_of(await search(serve(fake), limit=5))
+
+    assert next_mark(text) is not None and errors.STOPPED_MAY_COUNT not in text
+    assert len(requests(fake)) == 1 and questions(fake) == 2
+
+
+async def test_a_question_that_fails_gives_no_next_part() -> None:
+    fake = Weak(many(60), cap=5)
+
+    def second() -> None:
+        if questions(fake) == 2:
+            raise TgError("Rpc")
+
+    fake.on_posts_quota = second
+
+    text = text_of(await search(serve(fake), limit=5))
+
+    assert numbers(text) == open_numbers(5)
+    assert next_mark(text) is None and errors.STOPPED_MAY_COUNT in text
+
+
+async def test_a_position_that_names_a_channel_asks_nothing_more() -> None:
+    fake = Sliced(many(60), cap=5)
+
+    text = text_of(await search(serve(fake), limit=5))
+
+    assert next_mark(text) is not None
+    assert names(fake) == ["posts_quota", "search_posts_words_page"]
+
+
+async def test_a_weak_position_that_was_asked_is_not_asked_again() -> None:
+    """The limit ends inside a page whose position Telegram already called free."""
+    fake = a_full_part(Weak(many(60), cap=5), FREE)
+
+    text = text_of(await search(serve(fake), limit=8))
+
+    assert next_mark(text) is not None
+    assert names(fake) == [
+        "posts_quota",
+        "search_posts_words_page",
+        "posts_quota",
+        "search_posts_words_page",
+    ]
+
+
+async def test_review_mode_says_that_it_stopped_at_a_weak_position(tmp_path: Path) -> None:
+    fake = a_full_part(Weak(many(60)), NOT_FREE)
+    path = lists(tmp_path, opened="mode: review\n")
+
+    text = text_of(await search(serve(fake, path), limit=5))
+
+    assert numbers(text) == open_numbers(5)
+    assert next_mark(text) is None and errors.STOPPED_MAY_COUNT in text
+    assert len(requests(fake)) == 1 and questions(fake) == 2
+
+
+BROKEN = [
+    (FloodWait(5000), "Telegram asks to wait 1 hour 24 minutes before the next page."),
+    (Offline("ConnectionError"), "the connection to Telegram failed at the next page."),
+]
+
+
+def fails_at(fake: Sliced, number: int, error: TgError) -> Sliced:
+    """The first search is free, the next questions too; question `number` raises `error`."""
+
+    def ask() -> None:
+        if questions(fake) == 2:
+            fake.quota = FREE
+        if questions(fake) == number:
+            raise error
+
+    fake.on_posts_quota = ask
+    return fake
+
+
+@pytest.mark.parametrize(("error", "why"), BROKEN, ids=["wait", "offline"])
+@pytest.mark.parametrize(
+    ("number", "limit", "mode"),
+    [(3, 20, ""), (2, 5, ""), (2, 5, "mode: review\n")],
+    ids=["a later position", "the closing question", "the look in review mode"],
+)
+async def test_after_a_wait_or_a_loss_nothing_is_asked_again_and_the_mark_stays(
+    tmp_path: Path, number: int, limit: int, mode: str, error: TgError, why: str
+) -> None:
+    fake = fails_at(Weak(many(60), cap=5), number, error)
+
+    path = lists(tmp_path, opened=mode)
+    text = text_of(await search(serve(fake, path), limit=limit))
+
+    assert next_mark(text) is not None, text
+    assert questions(fake) == number
+    assert errors.STOPPED_MAY_COUNT not in text
+    if not mode:  # the look in review mode adds no line, as before
+        assert f"Stopped early: {why}" in text

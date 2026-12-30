@@ -5,6 +5,7 @@ import dataclasses
 import datetime
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from tg_reader import secrets_store
 from tg_reader.access import FolderRule, Readable
@@ -27,6 +28,7 @@ from tg_reader.telegram.models import (
     GlobalPage,
     GroupSuccessors,
     Me,
+    Member,
     MentionsPage,
     MessageInfo,
     MessagePage,
@@ -45,13 +47,16 @@ from tg_reader.telegram.models import (
     ReactionEntry,
     ReactionFacts,
     ReactionListPage,
+    ReadMark,
     SavedTag,
     ScheduledItem,
     SearchCursor,
+    SimilarChannels,
     TopicInfo,
     TopicsCursor,
     TopicSearchPage,
     TopicsPage,
+    UnreadReactionsPage,
     UnreadState,
     topic_of,
 )
@@ -255,6 +260,10 @@ class FakeTelegram:
         # Spec 071: the facts of a person by chat number.
         self.person_facts_by: dict[int, PersonFacts] = {}
         self.public_chats: tuple[PublicChat, ...] = ()  # spec 062: the answer of any words
+        self.similar_by: dict[int, SimilarChannels] = {}  # spec 075
+        self.read_by: dict[tuple[int, int], tuple[ReadMark, ...]] = {}  # spec 073
+        self.members_by: dict[int, dict[int, Member]] = {}
+        self.reaction_pages: dict[int, Any] = {}  # spec 074: page, error or {offset_id: page}
         self.scheduled: dict[int, tuple[ScheduledItem, ...]] = {}  # spec 062, by chat number
         # Spec 038: the people of each message, in Telegram's order, paged by a number offset.
         self.reaction_lists: dict[tuple[int, int], list[ReactionEntry]] = {}
@@ -710,6 +719,10 @@ class FakeTelegram:
         self._record("search_public_chats", words)
         return self.public_chats
 
+    async def channel_recommendations(self, chat: Readable) -> SimilarChannels:
+        self._record("channel_recommendations", chat.chat.chat_id)
+        return self.similar_by.get(chat.chat.chat_id, SimilarChannels((), False))
+
     async def scheduled_messages(self, chat: Readable) -> tuple[ScheduledItem, ...]:
         self._record("scheduled_messages", chat.chat.chat_id)
         return self.scheduled.get(chat.chat.chat_id, ())
@@ -791,7 +804,9 @@ class FakeTelegram:
             if before is not None and m.date >= before:
                 continue
             if len(found) == limit:
-                return MessagePage(tuple(found), True)
+                second = m.date.replace(microsecond=0)
+                split = bool(found) and found[-1].date.replace(microsecond=0) == second
+                return MessagePage(tuple(found), True, not_shown_at=second if split else None)
             labels = tuple(tag_label(t) for t in known if t.key in keys)
             found.append(dataclasses.replace(m, tags=labels))
         return MessagePage(tuple(found), False)
@@ -822,6 +837,26 @@ class FakeTelegram:
         if facts is not None and (facts.topic_id or 1) in chat.skip_topics:
             return None  # as the reader
         return facts
+
+    async def read_marks(self, chat: Readable, *, message: int) -> tuple[ReadMark, ...]:
+        self._record("read_marks", chat.chat.chat_id, message)
+        return self.read_by.get((chat.chat.chat_id, message), ())
+
+    async def member_names(self, chat: Readable, wanted: frozenset[int]) -> dict[int, Member]:
+        self._record("member_names", chat.chat.chat_id, wanted)
+        known = self.members_by.get(chat.chat.chat_id, {})
+        return {n: m for n, m in known.items() if n in wanted}
+
+    async def unread_reactions(
+        self, chat: Readable, *, limit: int, offset_id: int = 0
+    ) -> UnreadReactionsPage:
+        self._record("unread_reactions", chat.chat.chat_id, limit, offset_id)
+        found = self.reaction_pages.get(chat.chat.chat_id, UnreadReactionsPage((), False))
+        if isinstance(found, dict):  # one page per `offset_id`
+            found = found.get(offset_id, UnreadReactionsPage((), False))
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     async def reaction_list_page(
         self, chat: Readable, *, message: int, offset: str | None, limit: int

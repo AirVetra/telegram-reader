@@ -85,6 +85,10 @@ REQUESTS = {
     "GetFullChatRequest": "spec 062: facts of a basic group",
     "GetScheduledHistoryRequest": "spec 062: the schedule of one chat",
     "GetFullUserRequest": "spec 071: bio and contact state of one person",
+    "GetMessageReadParticipantsRequest": "spec 073: who read the owner's message",
+    "GetParticipantsRequest": "spec 073: one page, only to name the readers of a small group",
+    "GetUnreadReactionsRequest": "spec 074: unread reactions of one chat, marks nothing",
+    "GetChannelRecommendationsRequest": "spec 075: similar channels of ONE channel only",
     "GetUsersRequest": "sign-in check: the same request that get_me already sends",
 }
 
@@ -97,6 +101,10 @@ QUALIFIED_REQUESTS = {
     ("channels", "SearchPostsRequest"),
     ("channels", "CheckSearchPostsFloodRequest"),
     ("channels", "GetFullChannelRequest"),
+    ("channels", "GetChannelRecommendationsRequest"),
+    ("channels", "GetParticipantsRequest"),
+    ("messages", "GetMessageReadParticipantsRequest"),
+    ("messages", "GetUnreadReactionsRequest"),
     ("contacts", "ResolveUsernameRequest"),
     ("contacts", "SearchRequest"),
     ("messages", "GetChatsRequest"),
@@ -203,6 +211,7 @@ CALLED_ATTRIBUTES = {
     "InputNotifyChats",
     "InputNotifyUsers",
     "InputPeerChannel",
+    "ChannelParticipantsRecent",  # spec 073
     "InputUserSelf",  # the argument of the sign-in check's GetUsersRequest
     "PeerChannel",  # spec 043: the number of the discussion group of a post
     "InputPeerEmpty",

@@ -1124,3 +1124,34 @@ async def test_d36_waiting_chats_before_anything_was_read(tmp_path: Path) -> Non
     fake.sequences["read_messages"] = [lost()]
     is_error, text = await call(serve(fake, tmp_path), "waiting_chats", per_chat=3)
     assert is_error and text == errors.CONNECTION_LOST
+
+
+@pytest.mark.parametrize(
+    "error",
+    [NotAnswering("NotAnswering"), Unanswered(errors.LOST_CONNECTION)],
+    ids=["not-answering", "unanswered"],
+)
+@pytest.mark.parametrize("people", [True, False], ids=["people", "no-people"])
+async def test_d40_a_group_that_never_answers_does_not_stop_the_next_parts(
+    tmp_path: Path, people: bool, error: Offline
+) -> None:
+    fake = busy_world()
+    if not people:
+        fake.dialogs = [one for one in fake.dialogs if one.kind is not ChatKind.PERSON]
+    page_of = fake.mentions_page
+
+    async def silent_for_one(group: Readable, **asked: Any) -> MentionsPage:
+        if group.chat.chat_id == FAMILY - 1:  # the first group, by chat number
+            raise error
+        return await page_of(group, **asked)
+
+    fake.mentions_page = silent_for_one  # type: ignore[method-assign]
+    server = serve(fake, tmp_path)
+    parts = [await digest(server)]
+    while (cursor := cursor_of(parts[-1])) is not None and len(parts) < 5:
+        parts.append(await digest(server, continue_from=cursor))
+
+    whole = "\n".join(parts)
+    assert cursor_of(parts[-1]) is None, parts[-1]
+    assert "cake for Family Test?" in whole and len(covered(parts[-1])) > 0
+    assert errors.could_not_check(1) in whole

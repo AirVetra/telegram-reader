@@ -14,7 +14,8 @@ Entry: `python -I -B -m tg_reader.attachment_child`. Standard input holds one he
 To search a file (spec 052) the header is `search <kind> <words>`, the words as a JSON list
 without spaces, and the answer holds `"passages": [[position, "text"], ...]` in place of
 `"text"`. Plain text is searched here too, so that a slow search can be stopped. The parent
-side is `search_in_child`.
+side is `search_in_child`. With `searchany <kind> <words>` (spec 072) one word is enough, and the
+answer also holds `"found": [n, ...]`, the positions of the words that are there.
 
 To show pages of a PDF (spec 066) the header is `draw <bytes> <pages>`, the bytes the pictures
 may take together and the page numbers as a JSON list without spaces. The answer is
@@ -23,12 +24,19 @@ stays when a later one fails or the time runs out. When the child dies or is sto
 was at gets that reason and a new child draws the pages after it, within the time left. The
 parent side is `draw_in_child`; it
 watches the memory of the child on macOS and Linux, which set no limit of their own.
+
+To show stills of a video (spec 078) the header is `stills <bytes> <times>`, the times a JSON
+list of whole seconds or `null` for stills spread over the video. The answer is
+`{"ok": true, "length": seconds, "count": n}` and then one line per still; the same limits and
+memory watch as for `draw`. The parent side is `stills_in_child`.
 """
 
 import asyncio
 import base64
 import binascii
 import contextlib
+import functools
+import importlib
 import json
 import logging
 import os
@@ -43,6 +51,7 @@ from tg_reader import (
     pictures,
     platforms,
     text_match,
+    video,
     windows_job,
 )
 
@@ -55,6 +64,8 @@ WATCH_EVERY = 0.02  # seconds between two looks at the memory
 MAX_PAGES_STATED = 10_000_000  # more pages than a file of 20 MB can hold
 # The failures a drawing child can name before its first page; any other word is a bad end.
 _DRAW_WHY = ("password", "damaged", "too_big", "no_limits", "unsupported")
+_STILL_WHY = ("codec", "no_video", "huge", "damaged")  # of a video that is not read
+_NO_PICTURE = ("after_end", "not_drawn", "too_large", "shared")
 
 
 class Unsupported(Exception):
@@ -149,26 +160,33 @@ def _answer(kind: str, data: bytes, start: int) -> dict[str, object]:
     return answer
 
 
-def _search_answer(kind: str, data: bytes, words: tuple[str, ...]) -> dict[str, object]:
+def _search_answer(
+    kind: str, data: bytes, words: tuple[str, ...], any_word: bool = False
+) -> dict[str, object]:
     try:
         if kind not in ("pdf", "docx", "xlsx", "pptx", "text"):
             raise attachment_extract.Damaged
         extracted = attachment_extract.extract(
             cast(attachments.Kind, kind), data, window=text_match.MAX_SEARCHED
         )
-        passages = text_match.find(extracted.text, words, extracted.marks)
+        more: dict[str, object] = {}
+        if any_word:
+            there, passages = text_match.find_any(extracted.text, words, extracted.marks)
+            more["found"] = [words.index(word) for word in there]
+        else:
+            passages = text_match.find(extracted.text, words, extracted.marks)
     except Exception as exc:  # noqa: BLE001 - as in `_answer`
         return _failure(exc)
     total = len(extracted.text) if extracted.total is None else extracted.total
     found = [[passage.position, passage.text] for passage in passages]
-    return {"ok": True, "total": total, "pages": extracted.pages, "passages": found}
+    return {"ok": True, "total": total, "pages": extracted.pages, "passages": found} | more
 
 
-def _header_words(text: str) -> tuple[str, ...]:
+def _header_words(text: str, any_word: bool) -> tuple[str, ...]:
     words = json.loads(text)
     if not isinstance(words, list) or not all(isinstance(word, str) for word in words):
         raise ValueError
-    return text_match.parse_words(" ".join(words))
+    return text_match.parse_words(" ".join(words), any_word)
 
 
 def _emit(answer: dict[str, object]) -> None:
@@ -190,6 +208,25 @@ def _draw(header: list[str], data: bytes) -> None:
         _emit(_failure(exc))
 
 
+def _stills(header: list[str], data: bytes) -> None:
+    try:
+        budget, times = int(header[1]), json.loads(header[2])
+        chosen = None if times is None else tuple(float(n) for n in times)
+        try:
+            from tg_reader import video_stills  # here: only the child loads FFmpeg
+
+            importlib.import_module("av")
+        except ImportError as exc:
+            raise Unsupported from exc
+        video_stills.draw(data, budget, chosen, _emit)
+    except video.NotRead as exc:
+        _emit({"ok": False, "why": exc.why})
+    except MemoryError:
+        _emit({"ok": False, "why": "too_big"})
+    except Exception as exc:  # noqa: BLE001 - as in `_answer`
+        _emit(_failure(exc))
+
+
 def main() -> None:
     try:
         set_limits()
@@ -202,10 +239,14 @@ def main() -> None:
     if header[:1] == ["draw"]:
         _draw(header, data)
         return
+    if header[:1] == ["stills"]:
+        _stills(header, data)
+        return
     answer: dict[str, object]
     try:
-        if header[:1] == ["search"]:
-            answer = _search_answer(header[1], data, _header_words(header[2]))
+        if header[:1] in (["search"], ["searchany"]):
+            any_word = header[0] == "searchany"
+            answer = _search_answer(header[1], data, _header_words(header[2], any_word), any_word)
         else:
             kind, start = header[0], int(header[1])
             answer = _answer(kind, data, max(start, 1))
@@ -282,7 +323,20 @@ def _empty_pages(
     return tuple(ranges), more
 
 
-def _parse_search(line: bytes) -> attachment_extract.Searched:
+def _found_words(value: object, count: int, hit: bool) -> tuple[int, ...]:
+    """The positions of the found words: in order, inside the list of `count` words, and some
+    exactly when there is a passage."""
+    if not isinstance(value, list) or bool(value) is not hit:
+        raise ValueError
+    last = -1
+    for item in value:
+        if type(item) is not int or not last < item < count:
+            raise ValueError
+        last = item
+    return tuple(value)
+
+
+def _parse_search(line: bytes, any_of: int = 0) -> attachment_extract.Searched:
     """The child read a file of a stranger: its answer is checked against the bounds of a good
     one, and the text is cleaned as file text is."""
     answer = _answer_of(line)
@@ -302,8 +356,9 @@ def _parse_search(line: bytes) -> attachment_extract.Searched:
         if not 1 <= position <= end - len(text) + 1:
             raise ValueError
         passages.append(text_match.Passage(position, attachments.normalize_text(text)))
+    words = _found_words(answer["found"], any_of, bool(passages)) if any_of else ()
     return attachment_extract.Searched(
-        tuple(passages), cast(int, answer["total"]), cast("int | None", answer["pages"])
+        tuple(passages), cast(int, answer["total"]), cast("int | None", answer["pages"]), words
     )
 
 
@@ -373,12 +428,20 @@ async def run_in_child(
 
 
 async def search_in_child(
-    kind: attachments.Kind, data: bytes, words: tuple[str, ...], remaining: float
+    kind: attachments.Kind,
+    data: bytes,
+    words: tuple[str, ...],
+    remaining: float,
+    *,
+    any_word: bool = False,
 ) -> attachment_extract.Searched:
     """The passages of one file that hold `words` (from `text_match.parse_words`), found in a
-    child process within `remaining` seconds. Failures and the deadline as in `run_in_child`."""
-    header = f"search {kind} {json.dumps(list(words), separators=(',', ':'))}"
-    return await _run(header, data, remaining, _parse_search)
+    child process within `remaining` seconds. Failures and the deadline as in `run_in_child`.
+    `any_word`: one of the words is enough, and `found` names those that are there."""
+    verb = "searchany" if any_word else "search"
+    header = f"{verb} {kind} {json.dumps(list(words), separators=(',', ':'))}"
+    parse = functools.partial(_parse_search, any_of=len(words) if any_word else 0)
+    return await _run(header, data, remaining, parse)
 
 
 # --- the parent: pages as pictures (spec 066) -----------------------------------------------------
@@ -548,6 +611,188 @@ async def draw_in_child(
             raise attachment_extract.Damaged
         pages += more
     return Drawn(total, tuple(pages))
+
+
+# --- the parent: stills of a video (spec 078) -----------------------------------------------------
+
+
+def _is_seconds(value: object) -> bool:
+    return type(value) in (int, float) and 0 <= value <= video.MAX_LENGTH + 60  # type: ignore[operator]
+
+
+def _parse_clip(line: bytes) -> tuple[float, int]:
+    """The length and the number of stills, or the exception of the failure the line names."""
+    answer = json.loads(line)
+    if not isinstance(answer, dict) or not isinstance(answer.get("ok"), bool):
+        raise ValueError
+    if not answer["ok"]:
+        why = answer.get("why")
+        if why in _STILL_WHY:
+            raise video.NotRead(why)
+        if why in ("too_big", "no_limits", "unsupported"):
+            raise _RAISE[why]
+        raise ValueError
+    length, count = answer.get("length"), answer.get("count")
+    if not _is_seconds(length) or type(count) is not int or not 1 <= count <= video.MAX_STILLS:
+        raise ValueError
+    return float(cast(float, length)), count
+
+
+def _parse_still(line: bytes, wanted: float, left: int) -> video.Still:
+    """The still of the time `wanted`: exact form, and a picture that is a JPEG of at most
+    `video.MAX_SIDE` pixels on a side and `left` bytes, cleaned by the parser of `pictures`."""
+    answer = json.loads(line)
+    if not isinstance(answer, dict) or answer.get("wanted") != wanted:
+        raise ValueError
+    result = answer.get("result")
+    if result in _NO_PICTURE and len(answer) == 2:
+        return video.Still(wanted, cast(video.Result, result))
+    if result == "same" and set(answer) == {"wanted", "result", "at"}:
+        if not _is_seconds(answer["at"]):
+            raise ValueError
+        return video.Still(wanted, "same", float(answer["at"]))
+    if result != "shown" or set(answer) != {"wanted", "result", "at", "jpeg", "smaller"}:
+        raise ValueError
+    at, encoded, smaller = answer["at"], answer["jpeg"], answer["smaller"]
+    if not _is_seconds(at) or not isinstance(encoded, str) or type(smaller) is not bool:
+        raise ValueError
+    try:
+        picture = pictures.clean(base64.b64decode(encoded, validate=True))
+    except (binascii.Error, pictures.BadStructure) as exc:
+        raise ValueError from exc
+    if (
+        picture.mime != "image/jpeg"
+        or max(picture.width, picture.height) > video.MAX_SIDE
+        or len(picture.data) > left
+    ):
+        raise ValueError
+    return video.Still(wanted, "shown", float(at), picture, smaller)
+
+
+@dataclass
+class _Pass:
+    """What one child gave: the length and the times it was to show (`None`: no first line),
+    the stills it finished, why it stopped before the last one (`None`: it did not)."""
+
+    length: float | None
+    wanted: tuple[float, ...]
+    stills: list[video.Still]
+    stop: _Stop | None
+
+
+async def _stills_once(
+    data: bytes, times: tuple[float, ...] | None, budget: int, remaining: float
+) -> _Pass:
+    proc = await asyncio.create_subprocess_exec(
+        *_argv(),
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=_environment(),
+        limit=MAX_ANSWER,
+    )
+    assert proc.stdin is not None and proc.stdout is not None  # noqa: S101 - PIPE was asked
+    asked = None if times is None else list(times)
+    header = f"stills {budget} {json.dumps(asked, separators=(',', ':'))}"
+    feeder = asyncio.create_task(_feed(proc.stdin, header.encode("ascii") + b"\n" + data))
+    watch = _Watch(proc)
+    length: float | None = None
+    wanted: tuple[float, ...] = ()
+    stills: list[video.Still] = []
+    left = budget
+    late = False
+    try:
+        async with asyncio.timeout(remaining):
+            while length is None or len(stills) < len(wanted):
+                line = await proc.stdout.readline()
+                if not line.endswith(b"\n"):  # the child ended
+                    break
+                if length is None:
+                    length, count = _parse_clip(line)
+                    # The parent's own list: the child cannot change what was asked.
+                    wanted = video.default_times(length) if times is None else times
+                    if count != len(wanted):
+                        raise ValueError
+                    continue
+                still = _parse_still(line, wanted[len(stills)], left)
+                if still.picture is not None:
+                    left -= len(still.picture.data)
+                stills.append(still)
+    except TimeoutError:
+        late = True
+    except (ValueError, KeyError, TypeError, RecursionError):  # also a line over the cap
+        _log.warning(BAD_END)
+        raise video.NotRead("damaged") from None
+    finally:
+        feeder.cancel()
+        watch.task.cancel()
+        await _stop(proc)
+    if length is not None and len(stills) == len(wanted):
+        return _Pass(length, wanted, stills, None)
+    stop: _Stop = "time" if late else "too_large" if watch.over else "not_drawn"
+    if stop == "not_drawn":
+        _log.warning(BAD_END)
+    return _Pass(length, wanted, stills, stop)
+
+
+def _without_still(second: float, length: float, why: video.Result) -> video.Still:
+    return video.Still(second, "after_end" if length and second > length + 0.5 else why)
+
+
+def _not_again(stills: list[video.Still], more: list[video.Still]) -> list[video.Still]:
+    """`more` of a new child, which does not know what the children before it have shown."""
+    seen = [s.at for s in stills if s.picture is not None and s.at is not None]
+    return [
+        video.Still(s.wanted, "same", s.at)
+        if s.picture is not None and any(abs(cast(float, s.at) - at) < 0.001 for at in seen)
+        else s
+        for s in more
+    ]
+
+
+async def stills_in_child(
+    data: bytes, times: tuple[int, ...] | None, budget: int, remaining: float
+) -> video.Clip:
+    """The stills of a video at `times` (`None`: spread over it), of at most `budget` bytes
+    together, made in a child process within `remaining` seconds.
+
+    Stills that were finished stay. When a child stops early, the still it was at is "time",
+    "too_large" (it needed too much memory) or "not_drawn" (it ended), and a new child makes
+    the stills after it; so each is tried once. With no time left they are "untried". A time
+    past the end is "after_end" in every case. Before the first line the failures are
+    `video.NotRead`, `TooBigOpened`, `NoLimits`, `Unsupported` and `TimeoutError`."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + remaining
+    first = await _stills_once(data, times, budget, remaining)
+    if first.length is None:
+        if first.stop == "time":
+            raise TimeoutError
+        if first.stop == "too_large":
+            raise attachment_extract.TooBigOpened
+        raise video.NotRead("damaged")
+    length, wanted, stills, stop = first.length, first.wanted, first.stills, first.stop
+    while stop is not None:
+        stills.append(_without_still(wanted[len(stills)], length, stop))
+        rest = wanted[len(stills) :]
+        seconds = deadline - loop.time()
+        if not rest:
+            break
+        if stop == "time" or seconds <= 0:
+            stills += [_without_still(second, length, "untried") for second in rest]
+            break
+        left = budget - sum(len(s.picture.data) for s in stills if s.picture is not None)
+        try:
+            again = await _stills_once(data, rest, left, seconds)
+        except attachment_extract.TooBigOpened:  # no memory to open the file once more
+            again = _Pass(None, rest, [], "too_large")
+        except video.NotRead:
+            again = _Pass(None, rest, [], "not_drawn")
+        if again.length is None and again.stop == "time":  # the new child did not start in time
+            stills += [_without_still(second, length, "untried") for second in rest]
+            break
+        stills += _not_again(stills, again.stills)
+        stop = again.stop
+    return video.Clip(length, tuple(stills))
 
 
 if __name__ == "__main__":

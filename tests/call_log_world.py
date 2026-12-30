@@ -32,6 +32,7 @@ ACTIONS = (
     "search_chat",
     "search_all_chats",
     "my_messages",  # spec 059
+    "chats_in_period",  # spec 076
     "search_public_posts",
     "unread_chats",
     "unanswered_chats",

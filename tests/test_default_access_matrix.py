@@ -51,6 +51,7 @@ from tg_reader import (
     link_input,
     morning,
     my_messages,
+    period_chats,
     secrets_store,
     service,
     waiting,
@@ -407,6 +408,9 @@ ROWS: tuple[Row, ...] = (
     # Spec 071: a card of a new person is refused; of a known one it is given.
     Row("card_of_new_person_by_number", "person_info", {"chat": Y_PERSON.chat_id}, refused=True),
     Row("card_of_a_person", "person_info", {"chat": ANNA.chat_id}),
+    # Spec 074: new reactions of all chats, and of a new one.
+    Row("new_reactions_of_all", "new_reactions"),
+    Row("new_reactions_in_new_group", "new_reactions", {"chat": Y_GROUP.chat_id}, refused=True),
     Row("public_chats_by_words", "search_public_chats", {"words": "News"}),
     Row("reminders", "scheduled_messages"),
     # spec 069: without the offer, which the two worlds would not share
@@ -891,6 +895,7 @@ ROWS: tuple[Row, ...] = (
     ),
     # spec 059: the owner's own messages; an excluded chat changes nothing.
     Row("my_messages_default", "my_messages"),
+    Row("chats_in_period_default", "chats_in_period", {"since": "2026-12-01"}),  # spec 076
     Row(
         "my_messages_folder_excluded_folder",
         "my_messages",
@@ -1031,7 +1036,7 @@ def one_moment(monkeypatch: pytest.MonkeyPatch) -> None:
     module = types.ModuleType("datetime")
     module.__dict__.update(datetime.__dict__)
     module.datetime = Frozen  # type: ignore[attr-defined]
-    for target in (digest, morning, my_messages, service, waiting):
+    for target in (digest, morning, my_messages, period_chats, service, waiting):
         monkeypatch.setattr(target, "datetime", module)
 
 

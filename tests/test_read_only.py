@@ -271,6 +271,13 @@ _REQUESTS_ALLOWED = {
     "GetFullChatRequest",
     # Spec 062: the schedule of one chat.
     "GetScheduledHistoryRequest",
+    # Changed on purpose by spec 075.
+    "GetChannelRecommendationsRequest",
+    # Changed on purpose by spec 073.
+    "GetMessageReadParticipantsRequest",
+    "GetParticipantsRequest",
+    # Changed on purpose by spec 074.
+    "GetUnreadReactionsRequest",
 }
 
 

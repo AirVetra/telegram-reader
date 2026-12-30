@@ -5,6 +5,7 @@ Fake Telegram only.
 """
 
 import datetime
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -256,3 +257,27 @@ async def test_an_error_before_the_answer_is_full_is_still_raised() -> None:
     fake.sequences["search_global_page"] = [None, Offline("Offline")]
     with pytest.raises(Offline):
         await all_chats(fake, 5)
+
+
+async def test_a_topic_second_over_the_cap_never_names_the_same_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """More messages of one second than one part looks at."""
+    monkeypatch.setattr(service, "MAX_SCANNED", 200)
+    fake = fake_with()
+    group = ChatInfo(-1, ChatKind.SUPERGROUP, "Test Group 1", None, False, forum=True)
+    fake.dialogs = [group]
+    fake.topics[group.chat_id] = {4: FakeTopic("Test Topic")}
+    crowd = [replace(msg(1000 - n, 0), topic_id=4) for n in range(300)]
+    fake.messages = {group.chat_id: [*crowd, replace(msg(1, -30), topic_id=4)]}
+    moment = formatting.moment_text(T + datetime.timedelta(seconds=1))
+    for _ in range(4):
+        result = await one_chat(fake, 20, moment, topic=4)
+        answer = formatting.search_chat_text(result)
+        line = lines(answer)[-1]
+        if "ask for results before " not in line:
+            break
+        following = line.split("ask for results before ")[1][:19].rstrip(".,")
+        assert following < moment, answer
+        moment = following
+    assert numbers(answer) == [1]

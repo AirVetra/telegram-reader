@@ -65,10 +65,6 @@ async def test_an_audio_file_with_no_name_has_no_name_in_its_line() -> None:
     ("attrs", "mime"),
     [
         ((), "text/plain"),
-        ((), "video/mp4"),
-        ((VIDEO,), "video/mp4"),
-        ((VIDEO,), "audio/mp4"),  # a video file stays refused, whatever its type says
-        ((VIDEO, AUDIO), "video/mp4"),
         ((types.DocumentAttributeAnimated(),), "audio/mpeg"),
     ],
 )
@@ -180,9 +176,7 @@ async def test_an_audio_file_of_an_excluded_topic_is_not_fetched(
 
 
 def test_the_refusal_names_all_three_kinds() -> None:
-    assert errors.NOT_SPEECH == (
-        "This message is not a voice message, a round video or an audio file."
-    )
+    assert errors.NOT_SPEECH == ("This message is not a voice message, a video or an audio file.")
 
 
 def test_the_question_is_true_for_an_audio_file() -> None:
@@ -195,7 +189,7 @@ async def test_the_tool_description_covers_audio_files(tmp_path: Path) -> None:
     server = server_of(scene(), engine_for_scene(), lists(tmp_path))
     tool = next(t for t in await server.list_tools() if t.name == "voice_text")
     description = tool.description or ""
-    for words in ('"[audio: ...]"', "audio files", "Music gives no useful text", "Video files"):
+    for words in ('"[audio: ...]"', "audio files", "Music gives no useful text", "MP4 or MOV"):
         assert words in description
 
 

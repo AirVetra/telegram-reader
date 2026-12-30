@@ -306,7 +306,7 @@ lists folder to Cowork.
 
 ## Tools
 
-The server exposes thirty-seven tools. None of them changes anything in Telegram. All are
+The server exposes thirty-nine tools. None of them changes anything in Telegram. All are
 read-only except `voice_model_download`, which writes the speech model files to your
 computer. `morning_digest` keeps one small file with your answer to the morning question:
 
@@ -315,13 +315,14 @@ computer. `morning_digest` keeps one small file with your answer to the morning 
 - `morning_digest`: what is new, in one short answer (see "Every morning")
 - `my_messages`: your own messages of a period, chat by chat (see "What you wrote, and to
   whom")
+- `chats_in_period`: the chats of a past period (see "Whom you wrote with in a past period")
 - `unread_chats`, `unanswered_chats`, `unanswered_mentions`, `sent_chats`, `waiting_chats`
 - `saved_tags`, `saved_by_tag`, `chat_folders`, `folder_chats`
 - `attachment_text`, `list_topics`, `people_counts`, `read_period`, `poll_voters`
-- `view_picture`: the picture of a message or the pages of a PDF, so your AI app can look at
-  them (see "Pictures")
+- `view_picture`: the picture of a message, the pages of a PDF or stills of a video, so your
+  AI app can look at them (see "Pictures" and "Videos")
 - `search_in_files`: finds words inside the files of one chat (see "Words inside files")
-- `voice_text`: the words of voice messages, round videos and audio files. The first time,
+- `voice_text`: the words of voice messages, videos and audio files. The first time,
   Claude asks whether to download the speech model (see "Voice text")
 - `search_in_voice`: finds words inside the voice messages and round videos of one chat
   (see "Search inside voice messages")
@@ -330,9 +331,12 @@ computer. `morning_digest` keeps one small file with your answer to the morning 
 - `chat_info`: facts about one group or channel
 - `person_info`: who one person is, with the bio and the groups you share (see "Who is this
   person")
-- `search_public_chats`: finds public groups and channels by words
+- `search_public_chats`: finds public groups and channels by words, or channels similar to one
+  channel
 - `scheduled_messages`: your scheduled messages and reminders
-- `message_reactions`: who reacted to one message, with which reaction and when
+- `message_reactions`: who reacted to one message, with which reaction and when, or who read
+  your message in a small group (see "Who read my message")
+- `new_reactions`: new reactions to your messages (see "New reactions to my messages")
 - `folder_digest`: the latest messages of every chat of one Telegram folder
 - `status`: call it first when another tool fails. It reports whether a sign-in
   is stored, whether the lists were found, and the server version, and says what
@@ -412,6 +416,23 @@ Excluded and closed chats are never read, listed or counted, and nothing is mark
 New messages in an excluded topic can make its group count as active, but the topic is not
 named.
 
+### Whom you wrote with in a past period
+
+New in version 1.19.0. Ask "With whom did I write in the first week of May?". Claude calls
+`chats_in_period` with `since` and `until`. It lists the chats that have messages in that
+period, with the time of the newest one and whether you wrote there. It shows no message text.
+
+- **Chats:** one-to-one chats with people, or with `chat_type` groups or channels. Bots are not
+  listed. A period can be at most 366 days.
+- **Parts:** one call asks Telegram about at most 100 chats, for about 35 seconds. The answer
+  says how to get the next part.
+- **"you wrote: not checked"** means that the period can hold more messages than the newest 100
+  that were looked at. For your own posts in a channel, or as an anonymous admin, the line can
+  say "no".
+
+Excluded and closed chats are never listed or counted. For a group with topics, the line "you
+wrote" can show that an excluded topic was busy, but the topic is not named.
+
 ### Places and shared contacts
 
 - A venue shows its name and address, for example
@@ -472,8 +493,9 @@ A linked chat that you excluded or have not opened shows as "a hidden chat". In 
 description, the @name or address of such a chat is replaced by the same words, and for a
 hidden linked chat also its full name and its number. A description is free text, so some
 forms are not recognized: a nickname, a part of a name, look-alike letters, a name split
-by spaces, an invite link that the admins wrote there, or the @name of an excluded chat
-that is neither in your chat list nor linked. Do not rely on this to keep a chat secret.
+by spaces, a name with an invisible sign between a letter and its accent, an invite link
+that the admins wrote there, or the @name of an excluded chat that is neither in your chat
+list nor linked. Do not rely on this to keep a chat secret.
 
 ### Who is this person
 
@@ -502,6 +524,12 @@ joined, and it joins nothing. **The words are sent to Telegram**, so use general
 never private text from your chats. Telegram compares them with names and @names, not with
 descriptions or posts, and it chooses the results, so the list may not be complete.
 People, bots, and excluded and closed chats are left out.
+
+**Similar channels** (from version 1.19.0): give `similar_to` one channel, by number, @name or
+t.me link, in place of the words. The answer lists the public channels that Telegram calls
+similar, chosen from shared subscribers. Telegram learns which channel you asked about. The
+reader never asks for recommendations from all your channels. An excluded or closed channel is
+refused, and hidden channels are not shown or counted.
 
 ### Searching posts of public channels
 
@@ -572,6 +600,20 @@ so an old post had more time to collect them.
 **Checklists and other media.** A checklist shows its title, how many items are done, and
 each item as done or open. The reader never reads who marked an item. A story, paid media,
 a giveaway, its results and dice show as a label only, for example "[story]".
+
+### Quotes, link previews and buttons
+
+From version 1.19.0, `read_messages`, `read_period`, `read_around` and `read_replies` also show,
+under a message:
+
+- the quoted part of a reply ("Quote:" or "Quote from another chat:");
+- the title, the short description and the address of a link preview;
+- the buttons under a post, at most 8. The reader shows a button and never presses it.
+
+Searches, digests and overviews do not show these lines. A quote or a preview that could point
+to an excluded or closed chat is left out. A name that somebody typed as ordinary words is not
+recognised there, as in message text. Known secrets in addresses are masked by their shape, so a
+secret that does not look like one can stay.
 
 ### Unread count of one chat
 
@@ -656,8 +698,8 @@ count can still appear.
 `view_picture` takes a `chat` and 1 to 3 message numbers and returns the pictures
 themselves, so your AI app can look at a screenshot, a receipt or a chart. It shows
 Telegram photos (the largest size with a longer side of at most 1,600 pixels) and JPEG or
-PNG images sent as files (up to 3,000 pixels). Other types, such as WEBP, GIF, HEIC, stickers
-and video, are not shown.
+PNG images sent as files (up to 3,000 pixels). Other types, such as WEBP, GIF, HEIC and
+stickers, are not shown. For a video see "Videos".
 
 - The pictures of one answer share a limit of 600,000 bytes. When a picture does not fit, a
   smaller copy made by Telegram is shown, and the answer says so. A photo asked for alone
@@ -694,15 +736,40 @@ Chrome) to draw the page and `pillow` (MIT-CMU) to write the JPEG. A separate sh
 process with limits on time and memory opens the PDF. It is not a full sandbox, so keep the
 packages up to date.
 
+### Videos
+
+New in version 1.19.0. Ask "What does this video show, and what do they say?". It works for a
+video message, a round video message, and an MP4 or MOV file. GIF animations, video stickers
+and stories are not opened.
+
+- **Pictures:** `view_picture`, asked for this one message, gives 4 stills spread over the
+  video, or up to 6 at the `times` you name. Something shown between two stills is not seen.
+- **Words:** `voice_text` turns the sound into text on your computer, up to 5 minutes. When a
+  video has several sound tracks, Claude asks which one to read. `search_in_voice` does not
+  search videos.
+- **Limits:** 20 MB for each video, about 2 minutes 40 seconds at 1 Mbit/s. A larger one is not
+  downloaded. The picture must be H.264 or HEVC, at most 4096×2304, and the sound AAC, MP3 or
+  Opus.
+- **Never opened:** view-once and timer videos, protected videos, and videos of excluded chats
+  and topics. Nothing is marked as read or played.
+
+The video is held in memory only and opened in a separate short-lived process with limits on
+time and memory. It is not a full sandbox. The stills go to your AI app and its provider, and
+the app can keep them.
+
 ### Words inside files
 
 `search_in_files` finds words inside the PDF, DOCX, XLSX, PPTX and plain text files of one
 chat, for example to find the contract that holds a clause. Inputs are `chat` and `words`
-(1 to 10; one file must hold all of them). Optional inputs are `sender`, `topic`,
-`since_hours` or `since`, `before`, and `older_than`, which goes on with older files. Each
-file found is shown with up to 3 short passages and their positions, and `attachment_text`
+(1 to 10; one file must hold all of them, or at least one with `any_word`). Optional inputs
+are `sender`, `topic`, `since_hours` or `since`, `before`, and `older_than`, which goes on
+with older files. Each file found is shown with up to 3 short passages and their positions, and `attachment_text`
 with `start` reads on from there.
 
+- **Any of the words** (from version 1.19.0): with `any_word`, a file with at least one of the
+  words is found, so "lease or rental or tenancy" needs one call. The line "words found: " says
+  which ones. `search_in_voice` takes `any_word` too. To go on with `older_than`, give `words`
+  and `any_word` again.
 - A word is found at the start of a word: "terminat" finds "termination", but "art" does not
   find "start". Other word forms, file names and captions are not searched, and a word
   split by a hyphen at the end of a line is not found.
@@ -791,6 +858,34 @@ the reaction and the time. In channels, and in some large groups, Telegram gives
 only the numbers, and the answer says so. Excluded people are counted and never
 named. The people who reacted get no sign that their reaction was read.
 
+### New reactions to my messages
+
+New in version 1.19.0. `new_reactions` answers "Who reacted to my messages since I last looked?".
+"New" means not yet seen in a Telegram app. A second call shows the same reactions until you
+open them in Telegram.
+
+- It reads all chats with unread reactions, or one `chat`: at most 10 chats and 20 messages of
+  each chat in one call. While chats are left, the last line says how to go on.
+- Excluded people are never named, and excluded and closed chats and topics are not shown or
+  counted. When a chat could not be read, the answer names it under "Could not check".
+- The reader sends no request that marks reactions as read. In a check on a real account the
+  reaction stayed new after the call.
+
+### Who read my message
+
+New in version 1.19.0. `message_reactions` with `seen_by` says who has read a message that you
+sent to a small group, and when.
+
+- **Telegram sets the limits:** about 100 members and 7 days. For a larger group or an older
+  message the answer says why there is no list. Channels, one-to-one chats (ask
+  `sent_chats`) and messages of other people are refused.
+- **Names:** Telegram gives only user numbers. When a reader is not in your chat list, the
+  reader asks once for the members of the group, keeps the names of those who read the message
+  and drops the others at once.
+- Excluded people are never named. They are one number together with the readers whose name is
+  not known. A person who is not in the answer may still have read the message.
+- Nothing is marked as read. Telegram's pages do not say whether anyone learns of this question.
+
 ### Reaction counts
 
 A message with reactions has a line with the counts wherever the reader shows the
@@ -802,7 +897,7 @@ the answer.
 
 ### Voice text
 
-`voice_text` gives the words of 1 to 3 voice messages, round videos or audio files. A speech
+`voice_text` gives the words of 1 to 3 voice messages, videos or audio files. A speech
 model on your computer makes the text, so you do not need Telegram Premium, and the
 audio does not go to a speech service. The audio is held in memory only. The text goes
 to your AI app, like every message the reader shows. Limits: 5 minutes and 20 MB for
@@ -816,9 +911,9 @@ one voice message and one round video still showed as not played after the call.
 
 **Audio files** are files that Telegram marks as audio, for example a recorded call or a
 lecture. Such a message shows "[audio: ...]". The reader reads mp3, m4a, aac, ogg, opus,
-wav, flac and amr. It does not read webm, wma, aiff, caf or video files. The limits are
+wav, flac and amr. It does not read webm, wma, aiff or caf. For a video see "Videos". The limits are
 those of voice messages. Music gives no useful text. For any other message the answer is:
-"This message is not a voice message, a round video or an audio file."
+"This message is not a voice message, a video or an audio file."
 
 **Several sound tracks:** some call recorders store each side of a call on its own sound
 track. For such a file the reader first lists the tracks, and Claude asks you which one to
@@ -932,8 +1027,8 @@ Searched 30 voice messages and round videos (14 minutes of sound).
 Older messages were not searched yet. To go on, ask again with older_than 4201.
 ```
 
-- **Matching:** every word must be said in the same message. A word is found at the start
-  of a word ("meet" finds "meeting"), capital letters do not matter, and "е" equals "ё".
+- **Matching:** every word must be said in the same message, or at least one with `any_word`.
+  A word is found at the start of a word ("meet" finds "meeting"), capital letters do not matter, and "е" equals "ё".
   Other word forms and other alphabets are not matched. Speech recognition makes mistakes,
   mostly in names and numbers ("8" may be written for "eight"), so "not found" is not
   proof.

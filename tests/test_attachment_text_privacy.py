@@ -237,6 +237,7 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
     "scheduled_messages": {},  # spec 062
     "morning_digest": {},  # spec 069
     "my_messages": {},  # spec 059
+    "chats_in_period": {"since": "2026-05-01"},  # spec 076
     "search_public_chats": {"words": "x"},  # spec 062
     "chat_info": {"chat": -1},  # spec 062
     "person_info": {"chat": -1},  # spec 071
@@ -256,6 +257,7 @@ OTHER_TOOL_ARGS: dict[str, dict[str, object]] = {
     "poll_voters": {"chat": ANNA_SCENE.chat_id, "message": 1},  # changed on purpose by spec 026
     # changed on purpose by spec 038
     "message_reactions": {"chat": ANNA_SCENE.chat_id, "message": 1},
+    "new_reactions": {},  # spec 074
     "waiting_chats": {},  # changed on purpose by spec 028
     "unanswered_mentions": {},  # changed on purpose by spec 031
     "status": {},

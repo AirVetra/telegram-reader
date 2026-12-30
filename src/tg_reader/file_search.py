@@ -7,6 +7,7 @@ text of a file is searched in the reader process. Nothing is stored.
 
 import asyncio
 import datetime
+import functools
 import math
 import time
 from collections.abc import Awaitable, Callable
@@ -92,11 +93,13 @@ type Searcher = Callable[
 
 @dataclass(frozen=True)
 class FileHit:
-    """A file that holds every word: `total` is the length of its text."""
+    """A file that holds every word, or one of them with `any_word`: `total` is the length of
+    its text, `words` the words that are there (only with `any_word`)."""
 
     message: MessageInfo
     passages: tuple[text_match.Passage, ...]
     total: int
+    words: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,11 +127,12 @@ class FileSearchResult:
     offline: bool = False  # Telegram could not be reached, and that ended the call
     continued: bool = False  # `older_than` was given: earlier calls looked at newer files
     fixed_since: datetime.datetime | None = None  # the start, when `since_hours` was given
+    any_word: bool = False  # one of the words was enough (spec 072)
 
 
-def words_of(text: str) -> tuple[str, ...]:
+def words_of(text: str, any_word: bool = False) -> tuple[str, ...]:
     try:
-        return text_match.parse_words(text)
+        return text_match.parse_words(text, any_word)
     except text_match.TooManyWords as exc:
         raise InvalidInput(errors.TOO_MANY_WORDS.format(count=text_match.MAX_WORDS)) from exc
     except text_match.WordTooLong as exc:
@@ -331,7 +335,8 @@ class _Run:
             if found.total > text_match.MAX_SEARCHED:
                 self.cut.append(number)
             if found.passages:
-                self.hits.append(FileHit(facts.message, found.passages, found.total))
+                words = tuple(self.words[number] for number in found.found)
+                self.hits.append(FileHit(facts.message, found.passages, found.total, words))
         return True
 
     async def shown_hits(self) -> tuple[FileHit, ...]:
@@ -362,15 +367,17 @@ async def search_in_files(
     since: str | None = None,
     before: str | None = None,
     older_than: int | float | None = None,
+    any_word: bool = False,
     searcher: Searcher | None = None,
     clock: Callable[[], float] = time.monotonic,
     now: datetime.datetime | None = None,
     budget: float = CALL_BUDGET,
     file_budget: float = FILE_BUDGET,
 ) -> FileSearchResult:
-    """The documents of one chat, newest first, that hold every one of `words`. The inputs are
-    checked before any connection, and every refusal comes before any file is downloaded."""
-    wanted = words_of(words)
+    """The documents of one chat, newest first, that hold every one of `words`, or one of them
+    with `any_word`. The inputs are checked before any connection, and every refusal comes
+    before any file is downloaded."""
+    wanted = words_of(words, any_word)
     offset_id = cursor_of(older_than)
     continued = older_than is not None
     now = now or datetime.datetime.now(datetime.UTC)
@@ -406,7 +413,7 @@ async def search_in_files(
             or (query.sender_text is not None and target.kind is ChatKind.CHANNEL)
         ):
             # Nothing can match.
-            return FileSearchResult(wanted, limited=limited, continued=continued)
+            return FileSearchResult(wanted, limited=limited, continued=continued, any_word=any_word)
         run = _Run(
             ctx,
             waiter,
@@ -416,7 +423,8 @@ async def search_in_files(
             topic=number,
             since=query.start,
             before=query.before_at,
-            searcher=searcher or attachment_child.search_in_child,
+            searcher=searcher
+            or functools.partial(attachment_child.search_in_child, any_word=any_word),
             clock=clock,
             budget=budget,
             file_budget=file_budget,
@@ -436,6 +444,7 @@ async def search_in_files(
         run.offline,
         continued,
         None if since_hours is None else query.start,
+        any_word,
     )
 
 
@@ -460,6 +469,8 @@ def _hit_block(hit: FileHit) -> str:
     if message.topic is not None:
         name = display_name(message.topic.name or "") or None
         lines.append(INDENT + errors.topic_label(name, message.topic.number))
+    if hit.words:
+        lines.append(INDENT + errors.words_found(hit.words))
     for passage in hit.passages:
         lines.append(f"{INDENT}at character {passage.position}:")
         text = clean_text(passage.text)
@@ -526,6 +537,8 @@ def search_in_files_answer(result: FileSearchResult) -> Answer:
     while True:
         if result.hits:
             lines = blocks[:shown]
+        elif result.any_word:
+            lines = [errors.none_of_words(result.words, f"file {searched_part}")]
         else:
             lines = [f'No file {searched_part} contains "{" ".join(result.words)}".']
         lines = [*lines, *_closing_lines(result, older_than)]

@@ -37,6 +37,7 @@ WHOLE_CHAT_TOOLS = {
     "person_info": {},  # spec 071
     "scheduled_messages": {},  # spec 062
     "unanswered_mentions": {},
+    "new_reactions": {},  # spec 074
 }
 TOPIC_TOOLS = {"read_messages", "search_chat", "search_in_files", "search_in_voice"}
 
@@ -55,7 +56,7 @@ async def test_every_tool_with_a_chat_is_in_one_group() -> None:
     server = build_server()
     found = {t.name for t in await server.list_tools() if "chat" in t.input_schema["properties"]}
     assert found == set(MESSAGE_TOOLS) | set(WHOLE_CHAT_TOOLS)
-    assert len(found) == 19
+    assert len(found) == 20  # spec 074: new_reactions
 
 
 async def test_the_schemas_ask_for_chat_and_not_for_message() -> None:
@@ -65,7 +66,8 @@ async def test_the_schemas_ask_for_chat_and_not_for_message() -> None:
         required = tool.input_schema.get("required", [])
         assert "message" not in required, tool.name
         # spec 062: without `chat`, scheduled_messages reads Saved Messages
-        if tool.name not in ("unread_chats", "unanswered_mentions", "scheduled_messages"):
+        optional = ("unread_chats", "unanswered_mentions", "scheduled_messages", "new_reactions")
+        if tool.name not in optional:
             assert "chat" in required, tool.name
         assert "t.me link" in tool.input_schema["properties"]["chat"]["description"], tool.name
 

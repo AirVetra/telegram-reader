@@ -302,3 +302,28 @@ async def test_search_sends_no_other_request_class() -> None:
     client = _PagedClient(_full_page(500, 1), [_msg(300, 200, _star())])
     await _search(client, words="Pasta", limit=50)
     assert {type(r) for r in client.requests} == {functions.messages.SearchRequest}
+
+
+@pytest.mark.parametrize(("minutes", "cut"), [((5, 6, 6), True), ((5, 6, 7), False)])
+async def test_search_tagged_says_when_the_limit_cuts_a_second(
+    minutes: tuple[int, int, int], cut: bool
+) -> None:
+    client = _PagedClient([_msg(30 - n, m, _star()) for n, m in enumerate(minutes)])
+
+    page = await _search(client, limit=2)
+
+    assert page.more
+    assert page.not_shown_at == (NOW - datetime.timedelta(minutes=6) if cut else None)
+
+
+async def test_the_page_cap_names_a_moment_when_its_last_message_is_empty() -> None:
+    pages = [_full_page(10_000 - 100 * n, 1 + 100 * n) for n in range(MAX_TAG_PAGES + 1)]
+    dated = pages[MAX_TAG_PAGES - 1][-2].date
+    pages[MAX_TAG_PAGES - 1][-1] = types.MessageEmpty(
+        id=pages[MAX_TAG_PAGES - 1][-1].id, peer_id=types.PeerUser(OWNER)
+    )
+
+    page = await _search(_PagedClient(*pages), words="Note", limit=2000)
+
+    assert page.more
+    assert page.scanned_until == dated

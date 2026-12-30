@@ -3,7 +3,9 @@
 unseen signs, so both rules are checked on many texts:
 
 1. whatever the reading of the narrow set hid is still hidden;
-2. every sign of the wide set inside a username is hidden with the username.
+2. every sign of the wide set inside a username is hidden with the username;
+3. so is every sign inside the full name or number of a hidden linked chat, and between the
+   spaces of a t.me address.
 
 @spec: 071-person-card
 """
@@ -13,7 +15,7 @@ import re
 
 import pytest
 
-from tg_reader import access, chat_facts, links
+from tg_reader import access, chat_facts, errors, links
 from tg_reader.formatting import clean_text
 from tg_reader.telegram.models import ChatInfo, ChatKind
 
@@ -176,3 +178,95 @@ def test_patterns_are_built_only_for_names_in_the_text(monkeypatch: pytest.Monke
     about = "See join\u3164@HIDDEN_\ufe0f7_x\u3164now"
     assert "HIDDEN" not in chat_facts.clean_about(rules, many, about, None)
     assert set(built) == {"hidden_7_x"}
+
+
+def _signed_word(rng: random.Random, word: str) -> str:
+    """`word` with one to three signs inside it."""
+    chars = list(word)
+    for _ in range(rng.choice((1, 1, 2, 3))):
+        chars.insert(rng.randrange(1, len(chars)), rng.choice(SIGNS))
+    return "".join(chars)
+
+
+@pytest.mark.parametrize(
+    "written", [TITLE, TITLE.replace(" ", ""), TITLE.upper(), str(NUMBER), f"-100{NUMBER}"]
+)
+def test_a_sign_inside_the_name_or_number_of_a_linked_chat(
+    written: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = random.Random(73)  # noqa: S311
+    around = [*" ,!?:;()\n", "😀", "❤️"]
+    for _ in range(600):
+        middle = _signed_word(rng, written)
+        about = clean_text(_side(rng, around) + " " + middle + " " + _side(rng, around))
+        start = about.index(middle)
+        missed = set(range(start, start + len(middle))) - _hidden_places(about, True, monkeypatch)
+        assert not missed, (ascii(about), sorted(missed))
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_a_sign_between_the_spaces_of_an_address(
+    linked: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = random.Random(74)  # noqa: S311
+    for _ in range(1500):
+        gaps = [
+            "".join(rng.choice([" ", " ", "\n", *SIGNS[:8], rng.choice(SIGNS)]) for _ in range(n))
+            for n in (rng.randrange(4), rng.randrange(4))
+        ]
+        sign = rng.choice(SIGNS)
+        gaps[rng.randrange(2)] += f" {sign} "
+        name = _sprinkled(rng, USERNAME, SIGNS)
+        prefix = rng.choice(("t.me", "https://t.me", "telegram.me", "telesco.pe"))
+        address = f"{prefix}{gaps[0]}/{gaps[1]}{rng.choice(('', '@'))}{name}"
+        about = clean_text(f"see {address} today")
+        start = about.index(name)
+        missed = set(range(start, start + len(name))) - _hidden_places(about, linked, monkeypatch)
+        assert not missed, (ascii(about), sorted(missed))
+
+
+NORMAL = [
+    "Secret\u200b plans for the test of May",
+    "A secret plan\ufe0fs testers meeting",
+    "Secret Plans Tes\u200bting starts",
+    "Call 1000\u200b0000091 or 9\u200b91000000009x",
+    "Phone +1 000\u200b 000 010",
+    "t.me \u200b / another_group_test and t.me\u200b today / tomorrow",
+    "Write to us \u200b / later, or t. me / nobody",
+    "❤️ 1️⃣0️⃣ years of the club 👨‍👩‍👧",
+]
+
+
+@pytest.mark.parametrize("about", NORMAL, ids=range(len(NORMAL)))
+def test_normal_text_with_signs_is_not_hidden(about: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert not _hidden_places(clean_text(about), True, monkeypatch), ascii(about)
+
+
+@pytest.mark.parametrize(
+    ("title", "written"),
+    [
+        ("\u2764\ufe0f Heart Club", "\u2764 Heart Club"),
+        ("Co\u200bvert Ops", "Covert Ops"),
+        ("Covert Ops\ufe0f", "covert  ops"),
+    ],
+    ids=["emoji", "zero width", "at the end"],
+)
+def test_a_title_with_a_sign_written_without_it(title: str, written: str) -> None:
+    chat = ChatInfo(SECRET.chat_id, ChatKind.SUPERGROUP, title, None, False)
+    rules = access.Access(access.parse(f"{chat.chat_id}\n"))
+
+    cleaned = chat_facts.clean_about(rules, {chat.chat_id: chat}, f"Join {written} now", chat)
+
+    assert cleaned == f"Join {errors.HIDDEN_CHAT} now"
+
+
+@pytest.mark.parametrize(
+    "host", ["t.m\ufe07e", "t\u200b.me", "tele\u200bgram.dog", "https://tele\ufe0fsco.pe"]
+)
+def test_a_sign_inside_the_host_of_a_spaced_address(host: str) -> None:
+    rules = access.Access(access.parse(f"{SECRET.chat_id}\n"))
+    about = f"see {host} / {USERNAME} today"
+
+    cleaned = chat_facts.clean_about(rules, {SECRET.chat_id: SECRET}, about, None)
+
+    assert USERNAME not in cleaned, ascii(cleaned)

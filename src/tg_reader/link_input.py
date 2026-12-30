@@ -18,7 +18,7 @@ MAX_MESSAGE = 2_147_483_647
 _MAX_CHANNEL = 999_999_999_999
 _CHANNEL_BASE = 10**12  # chat number -100<id>, as in `models.message_link`
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,31}")  # the rule of `service._PUBLIC_NAME`
-_DIGITS = re.compile(r"[0-9]+")
+_DIGITS = re.compile(r"[0-9]{1,19}")  # a longer one is no number of Telegram
 # Reserved on https://core.telegram.org/api/links (read 26 Dec 2026), the words of the technical
 # spec and the words that `links` knows to name no chat.
 _RESERVED = (

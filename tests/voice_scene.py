@@ -46,6 +46,7 @@ class FakeEngine:
     sessions: int = 0
     closed: int = 0
     looks: list[int | None] = field(default_factory=list)
+    videos: list[bool] = field(default_factory=list)  # spec 078: read as a video
 
     def problem(self) -> str | None:
         return self.broken
@@ -60,11 +61,12 @@ class FakeSession:
         self.engine = engine
 
     async def read(
-        self, audio: bytes, remaining: float, track: int | None = None
+        self, audio: bytes, remaining: float, track: int | None = None, *, video: bool = False
     ) -> voice.Heard | voice.Tracks:
         engine = self.engine
         engine.heard.append(audio)
         engine.looks.append(track)
+        engine.videos.append(video)
         script = engine.spoken[audio]
         count = len(script.tracks) or 1
         looked = count if track is not None else 1
