@@ -946,11 +946,14 @@ From version 1.19.1, a voice message, video or audio file can have up to 60 minu
 Before, the limit was 5 minutes.
 
 - One call reads at most 10 minutes of a message. A shorter message comes back whole, unless
-  the 90 seconds of the call end first, as they can on a slow computer.
+  the 90 seconds of the call end first, as they can on a slow computer, or its text is longer
+  than 30,000 characters (10,000 for each message when you ask for several).
 - When there is more, the last line says which part was read and how to go on, for example
   "Read from 0:00 to 9:59 of 42:10. To read on, call voice_text with only message 57 and start
   "9:59".". Claude then calls again with `start`.
 - A part ends in a pause. Where there is none, the next part repeats the last 2 seconds.
+- A message that states no length, or a false short one, is read the same way, and
+  nothing past 60 minutes is read.
 - When the sound that could be read ends well before the length the file states, the answer
   says where it ends.
 

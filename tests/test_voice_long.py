@@ -219,7 +219,7 @@ def test_a_start_after_the_sound_gives_nothing() -> None:
     assert run_loop(Parts(300, [(0, 300)]), 600) == [{"total": 0.0}, {"end": True}]
 
 
-# --- more cases for long recordings --------------------------------------------------------------------
+# --- more cases for long recordings -----------------------------------------------------------
 
 
 def test_the_last_part_before_60_minutes_is_read_to_its_end() -> None:
