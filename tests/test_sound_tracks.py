@@ -136,7 +136,10 @@ async def test_a_track_partly_read_says_where_it_stopped(
     )
     _, text = await ask(fake, engine, tmp_path, [60], track="all")
     assert "half of it" in text
-    assert errors.stopped_after("1:00", "2:00", "track") in text
+    assert (
+        "Read from 0:00 to 1:00 of 2:00, because the time ran out. To read on, call voice_text "
+        'with only message 60, track 2 and start "0:58".'
+    ) in text
 
 
 async def test_a_failed_track_does_not_stop_the_others(
@@ -336,7 +339,7 @@ async def test_the_tool_description_and_the_readme(tmp_path: Path) -> None:
     server = server_of(scene(), engine_for_scene(), lists(tmp_path))
     tool = next(t for t in await server.list_tools() if t.name == "voice_text")
     assert "several sound tracks" in (tool.description or "")
-    assert set(tool.input_schema["properties"]) == {"chat", "messages", "track"}
+    assert set(tool.input_schema["properties"]) == {"chat", "messages", "track", "start"}
     assert tool.input_schema["required"] == ["chat"]
     readme = README.read_text(encoding="utf-8")
     assert "only the first is read" not in readme and "`track`" in readme

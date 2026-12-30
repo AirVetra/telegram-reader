@@ -536,6 +536,12 @@ _JWT = re.compile(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
 _BOT = re.compile(r"(?i)bot[0-9]+:")
 _SLUG_CODE = re.compile(r"(?i)tg:/*(?:addlist|giftcode)\b")  # its `slug` is the code
 _USERINFO = re.compile(r"//[^/?#]*@")
+# Without a scheme, two forms of "…:…@…" hold no password: a label of an address before a name
+# of letters ("mail:anna@host"), and a label with nothing behind the ":" before an @name
+# ("word:@name"). Both only when the host has no port and nothing follows it.
+_LABELLED = re.compile(r"(?i)(?:e-?mail|mail|xmpp|jabber|sips?):[^\W\d_]+(?:[._-][^\W\d_]+)*")
+_LABEL_ALONE = re.compile(r"[^\W\d_]+:")
+_PLAIN_HOST = re.compile(r"[\w-]+(?:\.[\w-]+)*[.,;!?)\]]*")
 _PARAMETER = re.compile(r"(?:^|[?#&;/])([^=?#&;/]*)=")
 # "scheme://", or one of the schemes written without "//"; anything else starts at the host.
 _HEAD = re.compile(r"(?i)https?:[/\\]*|[a-z][a-z0-9+.-]*://|(?:mailto|tel|tg|data|javascript):")
@@ -588,6 +594,15 @@ def _mask_segment(segment: str) -> str:
     return _mask_parameter(segment)
 
 
+def _is_labelled(authority: str) -> bool:
+    userinfo, _, host = authority.rpartition("@")
+    if not _PLAIN_HOST.fullmatch(host) or _JWT.search(host):
+        return False
+    if _LABELLED.fullmatch(userinfo):
+        return True
+    return bool(_LABEL_ALONE.fullmatch(userinfo) and _USERNAME.fullmatch(host))
+
+
 def mask(address: str) -> str:
     """`address` as one line without spaces, with "…" in place of what may be secret: a user
     name and password, a secret-looking parameter, a web or bot token, a chat invite code.
@@ -602,7 +617,7 @@ def mask(address: str) -> str:
     if not opaque:
         authority = re.split(r"[/\\?#]", rest, maxsplit=1)[0]
         rest = rest[len(authority) :]
-        if "@" in authority:
+        if "@" in authority and (head or rest or not _is_labelled(authority)):
             authority = "…@" + authority.rsplit("@", 1)[1]
         if _JWT.search(_plain(authority)):
             authority = _JWT.sub("…", authority) if "%" not in authority else "…"

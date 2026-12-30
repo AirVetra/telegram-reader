@@ -160,7 +160,7 @@ async def test_a_closed_chat_gets_todays_text_and_no_request(tmp_path: Path) -> 
     [
         ({"protected": True}, "saving is switched off"),
         ({"timer": True}, "it has a timer"),
-        ({"duration": 301}, "too long"),
+        ({"duration": 3601}, "too long"),
         ({"size": 20 * 1024 * 1024 + 1}, "too large"),
     ],
 )
@@ -180,7 +180,7 @@ async def test_a_message_of_an_excluded_topic_is_never_touched(tmp_path: Path) -
     fake.dialogs.append(FORUM)
     fake.topics[FORUM.chat_id] = {1: FakeTopic("General"), 3: FakeTopic("Medical")}
     say(fake, engine, 7, "deposit canary", chat=FORUM, topic=3)
-    say(fake, engine, 8, "the deposit", chat=FORUM, duration=301)
+    say(fake, engine, 8, "the deposit", chat=FORUM, duration=3601)
     _, text = await search(
         fake, engine, tmp_path, chat=FORUM, excluded=f"topic: {FORUM.chat_id} 3\n"
     )
@@ -233,7 +233,9 @@ async def test_words_without_speech_and_damage_are_said(tmp_path: Path) -> None:
     _, text = await search(fake, engine, tmp_path, "penguin")
     lines = text.splitlines()
     assert "1 message had no words." in lines
-    assert "Only the first 5 minutes of message 2 were searched." in lines
+    assert (
+        "Only the first 10 minutes of message 2 were searched; voice_text reads the rest in parts."
+    ) in lines
     assert "Some of the sound of message 3 could not be read." in lines
     assert "looked at" not in text
 
@@ -308,7 +310,7 @@ async def test_seventy_messages_take_three_calls_with_no_repeat(tmp_path: Path) 
 async def test_more_than_one_page_of_telegram(tmp_path: Path) -> None:
     fake, engine = world()
     for number in range(1, 131):
-        say(fake, engine, number, duration=301)  # refused from the facts: no download
+        say(fake, engine, number, duration=3601)  # refused from the facts: no download
     _, text = await search(fake, engine, tmp_path)
     assert "and 120 more" in text and "looked at" not in text
     assert [page[4] for page in searches(fake)] == [0, 31]
@@ -365,7 +367,9 @@ async def test_a_message_too_slow_alone_is_searched_as_far_as_heard(tmp_path: Pa
     server = server_of(fake, engine, lists(tmp_path))
     _, text = await search(fake, engine, tmp_path, server=server)
     assert "#2  " in text
-    assert "Message 2 was searched only up to 3:20." in text.splitlines()
+    assert (
+        "Message 2 was searched only up to 3:20; voice_text reads all of it." in text.splitlines()
+    )
     assert older_than(text) == 2
     _, rest = await search(fake, engine, tmp_path, server=server, older_than=2)
     assert "#1  " in rest
@@ -414,7 +418,7 @@ async def test_a_wait_or_no_connection_keeps_what_was_found(
 async def test_a_wait_on_the_second_search_page(tmp_path: Path) -> None:
     fake, engine = world()
     for number in range(1, 131):
-        say(fake, engine, number, duration=301)
+        say(fake, engine, number, duration=3601)
     say(fake, engine, 200, "the deposit")
     fake.sequences["content_page"] = [None, FloodWait(600)]  # type: ignore[list-item]
     _, text = await search(fake, engine, tmp_path)
@@ -425,7 +429,7 @@ async def test_three_thousand_messages_at_most(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(voice_search, "MAX_SEARCH_PAGES", 1)
     fake, engine = world()
     for number in range(1, 131):
-        say(fake, engine, number, duration=301)
+        say(fake, engine, number, duration=3601)
     _, text = await search(fake, engine, tmp_path)
     assert older_than(text) == 31
 
@@ -535,7 +539,7 @@ async def test_a_message_heard_only_in_part_is_not_kept(tmp_path: Path) -> None:
 
 async def test_a_text_longer_than_the_reader_keeps_is_said(tmp_path: Path) -> None:
     fake, engine = world()
-    say(fake, engine, 1, "word " * 4_000)
+    say(fake, engine, 1, "word " * 9_000)
     _, text = await search(fake, engine, tmp_path, "penguin")
     assert "Only the start of the text of message 1 was searched." in text.splitlines()
     assert "looked at" not in text
@@ -543,7 +547,7 @@ async def test_a_text_longer_than_the_reader_keeps_is_said(tmp_path: Path) -> No
 
 async def test_nothing_searched_is_not_called_not_found(tmp_path: Path) -> None:
     fake, engine = world()
-    say(fake, engine, 7, "the deposit", duration=301)
+    say(fake, engine, 7, "the deposit", duration=3601)
     _, text = await search(fake, engine, tmp_path)
     assert text.splitlines() == [
         "No voice message was searched.",
@@ -571,8 +575,8 @@ async def test_a_message_stopped_part_way_counts_only_what_was_heard(tmp_path: P
     _, text = await search(fake, engine, tmp_path, "penguin")
     lines = text.splitlines()
     assert "Searched 1 voice message or round video (less than 1 minute of sound)." in lines
-    assert "Message 2 was searched only up to 0:30." in lines
-    assert "no words" not in text and "first 5 minutes" not in text
+    assert "Message 2 was searched only up to 0:30; voice_text reads all of it." in lines
+    assert "no words" not in text and "first 10 minutes" not in text
 
 
 async def test_an_expired_view_once_message_is_named(tmp_path: Path) -> None:
@@ -708,7 +712,7 @@ async def test_a_wait_before_the_first_message_is_not_counted(tmp_path: Path) ->
 async def test_no_next_page_when_the_time_is_up(tmp_path: Path) -> None:
     fake, engine = world()
     for number in range(1, 131):
-        say(fake, engine, number, duration=301)
+        say(fake, engine, number, duration=3601)
     say(fake, engine, 200, cost=90)
     _, text = await search(fake, engine, tmp_path)
     assert len(searches(fake)) == 1 and older_than(text) == 32
@@ -757,3 +761,15 @@ async def test_a_first_message_with_a_dropped_connection_is_not_passed(tmp_path:
     fake.files[(ANNA.chat_id, 2)] = FakeFile(b"audio-2", fail=error)
     is_error, text = await search(fake, engine, tmp_path)
     assert is_error and text.endswith(errors.CONNECTION_LOST), text
+
+
+@pytest.mark.parametrize(("duration", "searched"), [(600, True), (601, False), (3600, False)])
+async def test_a_message_is_searched_up_to_ten_minutes(
+    tmp_path: Path, duration: int, searched: bool
+) -> None:
+    fake, engine = world()
+    say(fake, engine, 7, "the deposit", duration=duration)
+    _, text = await search(fake, engine, tmp_path)
+    named = "Not searched: message 7 (longer than 10 minutes; voice_text reads it in parts)."
+    assert (named in text.splitlines()) is not searched
+    assert bool(engine.heard) is searched

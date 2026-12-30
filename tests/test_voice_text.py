@@ -115,7 +115,7 @@ async def test_a_number_given_twice_is_answered_once(fake, engine, tmp_path: Pat
 @pytest.mark.parametrize(
     ("kwargs", "line"),
     [
-        ({"duration": 301}, errors.VOICE_TOO_LONG),
+        ({"duration": 3601}, errors.VOICE_TOO_LONG),
         ({"size": 20 * 1024 * 1024 + 1}, errors.VOICE_TOO_LARGE),
         ({"timer": True}, errors.VOICE_TIMER),
         ({"speech": "round", "timer": True}, errors.VOICE_TIMER),
@@ -196,7 +196,10 @@ async def test_time_runs_out(fake, engine, tmp_path: Path) -> None:  # type: ign
     newest, middle, oldest = text.split("\n\n")[1:]
     assert "    first and newest" in newest
     assert "    only this part" in middle
-    assert f"  {errors.stopped_after('0:30', '1:05')}" in middle.splitlines()
+    assert (
+        "  Read from 0:00 to 0:30 of 1:05, because the time ran out. To read on, call "
+        'voice_text with only message 58 and start "0:28".'
+    ) in middle.splitlines()
     assert f"  {errors.NOT_READ_TIME}" in oldest.splitlines()
     # Spec 064: every recording is downloaded before recognition, so 57 is fetched although no
     # time is left for it later. Its line is the same as before.
@@ -210,9 +213,9 @@ async def test_a_message_with_no_piece_done_is_not_read(fake, engine, tmp_path: 
 
 
 async def test_long_text_is_cut(fake, engine, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
-    engine.spoken[b"audio-57"] = Spoken("w" * 12_000, total=1)
+    engine.spoken[b"audio-57"] = Spoken("w" * 32_000, total=1)
     _, text = await ask(fake, engine, tmp_path, 57)
-    assert "    " + "w" * 10_000 + "… [shortened]" in text.splitlines()
+    assert "    " + "w" * 30_000 + "… [shortened]" in text.splitlines()
 
 
 async def test_three_long_messages_stay_under_the_answer_limit(
@@ -323,21 +326,26 @@ async def test_the_tool_never_downloads_the_model(  # type: ignore[no-untyped-de
 
 
 async def test_a_cut_sound_says_so_after_the_text(fake, engine, tmp_path: Path) -> None:  # type: ignore[no-untyped-def]
-    engine.spoken[b"audio-57"] = Spoken("the start", total=305, cut=True)
-    engine.spoken[b"audio-58"] = Spoken("", total=305, cut=True)
+    engine.spoken[b"audio-57"] = Spoken("the start", total=600, cut=True, resume=598)
+    engine.spoken[b"audio-58"] = Spoken("", total=600, cut=True, resume=598)
     _, text = await ask(fake, engine, tmp_path, 57, 58)
     newest, older = text.split("\n\n")[1:]
-    assert older.splitlines()[-3:-1] == ["    the start", f"  {errors.VOICE_CUT}"]
-    assert f"  {errors.NO_WORDS}" in newest.splitlines()
-    assert f"  {errors.VOICE_CUT}" in newest.splitlines()
+    line = (
+        "  Read from 0:00 to 10:00; the recording goes on after that. To read on, call "
+        'voice_text with only message {} and start "9:58".'
+    )
+    assert older.splitlines()[-3:-1] == ["    the start", line.format(57)]
+    assert newest.splitlines()[-3:-1] == [f"  {errors.NO_WORDS_PART}", line.format(58)]
 
 
-async def test_a_cut_sound_that_runs_out_of_time_says_only_where_it_stopped(
+async def test_a_cut_sound_that_runs_out_of_time_says_where_it_stopped(
     fake, engine, tmp_path: Path
 ) -> None:  # type: ignore[no-untyped-def]
     engine.spoken[b"audio-57"] = Spoken(
-        cost=voice.VOICE_BUDGET * 2, part="the start", done=60, total=305, cut=True
+        cost=voice.VOICE_BUDGET * 2, part="the start", done=60, total=600, cut=True
     )
     _, text = await ask(fake, engine, tmp_path, 57)
-    assert f"  {errors.stopped_after('1:00', '5:05')}" in text.splitlines()
-    assert errors.VOICE_CUT not in text
+    assert (
+        "  Read from 0:00 to 1:00, because the time ran out; the recording goes on after that. "
+        'To read on, call voice_text with only message 57 and start "0:58".'
+    ) in text.splitlines()

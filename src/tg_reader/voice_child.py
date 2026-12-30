@@ -10,13 +10,14 @@ connections.
 Entry: `python -I -B -m tg_reader.voice_child`. Standard input: one JSON line
 (`{"model": <folder>}`), then for each message a line with a length and that many bytes. The
 line ends with `video` for a video (spec 078): only an MP4 with an allowed sound codec is read.
+A last word `from=<seconds>` asks for the part that starts there (else at 0).
 After the length the line can hold a sound track (spec 049): a number from 1, or `voice.ASK`. Then
 the tracks that can be decoded are counted first. When `ASK` finds more than one, or the number
 is above the count, the answer is one line `{"list": [...], "count": n}` and nothing is read.
-Standard output: for each message `{"total": seconds}` (with `"cut": true` when the sound is
-longer than is decoded, `"gaps": true` when a part could not be read and `"tracks": n` when
-several were counted), one
-`{"piece": text, "done": seconds}` per piece and `{"end": true}`, or
+Standard output: for each message `{"total": seconds}` of the part (with `"cut": true` when the
+sound goes on after it, `"gaps": true` when a part could not be read and `"tracks": n` when several
+were counted), one `{"piece": text, "done": seconds}` per piece and `{"end": true}`, after a cut
+with `"read"`, where the part really ended, and `"resume"`, where the next one starts; or
 `{"fail": "unreadable" | "no_limits"}`. The pieces done stay with the parent when it kills the
 process at the deadline. The parent side is `ChildSession`; on macOS and Linux it also watches
 the memory of the child and kills it above a limit (spec 047).
@@ -48,7 +49,6 @@ MAX_PIECE_TEXT = voice.MAX_TEXT + 1  # enough to see that a text must be shorten
 MAX_ANSWER = 256 * 1024  # bytes of one answer line the parent accepts
 MAX_PIECES = 64  # of one message; the cuts give far fewer
 MAX_TAG_TEXT = 500  # characters of a track's title or language the child passes on
-MAX_KEPT_TEXT = 2 * voice.MAX_TEXT  # characters of one message the parent keeps
 # Silence put before the sound for the voice detector only (16 of its windows, 0.5 s): without
 # it a word that starts at once, "No" or "Yes" alone, is not found.
 VAD_PAD = 16 * 512
@@ -65,7 +65,7 @@ MAX_SHAPES = 32  # changes of rate or channels in one file, as in files joined t
 # The parent's limits on macOS and Linux (Windows has its job limit). While a file is opened
 # and decoded the child may grow by this much; a model already loaded is not counted again.
 DECODE_GROWTH = 384 * 1024**2
-MEMORY_CEILING = 2560 * 1024**2  # with the model; the peak seen is 1.6 GB
+MEMORY_CEILING = 2560 * 1024**2  # with the model; the peak seen is 1.8 GB (mp3)
 WATCH_EVERY = 0.02  # seconds between two looks
 MAX_ZERO_TAIL = 64 * 1024  # bytes of zeros at the end of a stream that may be no sound
 # Seconds by which the clock of a file may run ahead of the sound before a part is called
@@ -90,10 +90,10 @@ class Parts(Protocol):
         """(index, what the file states) of each sound track that can be decoded."""
         ...
 
-    def decode(self, data: bytes, index: int = 0, *, video: bool = False) -> Any:
-        """One channel of samples at `voice.RATE` of the audio stream `index`;
-        `voice.Unreadable` if there is none. One sample more than `voice.DECODE_SECONDS` says
-        that sound was dropped."""
+    def decode(self, data: bytes, index: int = 0, *, video: bool = False, start: int = 0) -> Any:
+        """One channel of samples at `voice.RATE` of the audio stream `index`, from the second
+        `start`; empty if the sound ends before it, `voice.Unreadable` if there is none. One
+        sample more than `voice.window(start)` reads says that the sound goes on."""
         ...
 
     def pauses(self, samples: Any) -> list[tuple[int, int]]:
@@ -110,6 +110,7 @@ class SherpaParts:
         self.model = model
         self._recognizer: Any = None
         self.gaps = False
+        self._decoded = 0  # samples of the last `decode`, also those before the part
 
     def _open(self, av: Any, data: bytes, demuxer: str) -> Any:
         # The demuxer is forced: a file cannot make FFmpeg treat it as a playlist that
@@ -144,8 +145,9 @@ class SherpaParts:
         except Exception as exc:  # noqa: BLE001 - any failure of a foreign file is that file's
             raise voice.Unreadable from exc
 
-    def decode(self, data: bytes, index: int = 0, *, video: bool = False) -> Any:
+    def decode(self, data: bytes, index: int = 0, *, video: bool = False, start: int = 0) -> Any:
         self.gaps = False
+        self._decoded = 0
         data, demuxer = voice_check.prepare(data)
         if video and demuxer != "mp4":
             raise voice.Unreadable
@@ -154,7 +156,8 @@ class SherpaParts:
             self.gaps = True
         av: Any = importlib.import_module("av")
         np: Any = importlib.import_module("numpy")
-        cap = voice.DECODE_SECONDS * voice.RATE
+        skip = start * voice.RATE  # decoded and dropped: no container needs a seek
+        cap = voice.window(start)[1] * voice.RATE
         chunks: list[Any] = []
         try:
             with self._open(av, data, demuxer) as container:
@@ -163,23 +166,33 @@ class SherpaParts:
                 if video and stream.codec_context.name not in rules.SOUND_CODECS:
                     raise voice.Unreadable
                 table = _plain_mp4(data, demuxer)
-                self._decode_stream(av, container, stream, chunks, cap, table)
+                self._decode_stream(av, container, stream, chunks, skip, skip + cap, table)
         except av.error.MemoryError as exc:  # FFmpeg's word for "too many streams" too
             raise voice.Unreadable from exc
         except (MemoryError, voice.Unreadable):
             raise
         except Exception as exc:  # noqa: BLE001 - any failure of a foreign file is that file's
-            if not chunks:
+            if not self._decoded:
                 raise voice.Unreadable from exc
             self.gaps = True  # what was read before the damage is kept
-        if not chunks:
+        if not self._decoded:
             raise voice.Unreadable
+        if not chunks:
+            return np.zeros(0, np.float32)
         return np.concatenate(chunks)[: cap + 1].astype(np.float32) / 32768
 
     def _decode_stream(
-        self, av: Any, container: Any, stream: Any, chunks: list[Any], cap: int, table: bool
+        self,
+        av: Any,
+        container: Any,
+        stream: Any,
+        chunks: list[Any],
+        skip: int,
+        cap: int,
+        table: bool,
     ) -> None:
-        """Add the samples of the audio stream to `chunks`, up to just over `cap`. A
+        """Add the samples of the audio stream from `skip` on to `chunks`, up to just over
+        the sample `cap`. A
         packet that cannot be decoded is skipped. `table`: one table of the file states the
         time and length of every packet, so it can show a pause of the recorder (spec 051)."""
         resampler: Any = None
@@ -201,16 +214,19 @@ class SherpaParts:
         # Opus states its priming, and its packets are all of one length. So a damaged packet
         # that says it holds less is seen among the first ones and where a pause follows.
         opus = table and stream.codec_context.name in ("opus", "libopus")
-        skip = _pre_skip(stream.codec_context.extradata) if opus else 0.0
-        may_prime = min(MAX_PRIMING, skip + SHORT_PACKET) if opus else MAX_PRIMING
+        pre_skip = _pre_skip(stream.codec_context.extradata) if opus else 0.0
+        may_prime = min(MAX_PRIMING, pre_skip + SHORT_PACKET) if opus else MAX_PRIMING
         heard = longest = 0.0  # sound of the packet before, and the most of any packet
         holder = float("inf")  # the least sound of a packet that holds a pause
 
         def take(frames: list[Any]) -> None:
             nonlocal count
             for out in frames:
-                chunks.append(out.to_ndarray()[0])
-                count += len(chunks[-1])
+                samples = out.to_ndarray()[0]
+                before, count = count, count + len(samples)
+                self._decoded = count
+                if count > skip:
+                    chunks.append(samples[max(0, skip - before) :])
 
         for packet in container.demux(stream):
             packets += packet.size > 0  # the last one is empty and ends the stream
@@ -277,7 +293,7 @@ class SherpaParts:
                     full = True
                 owed = _missing(packet, frames)
                 if opus and packets == 1:  # the edit list can leave out more than the priming
-                    may_prime = min(MAX_PRIMING, max(skip, -_start_of(packet)) + SHORT_PACKET)
+                    may_prime = min(MAX_PRIMING, max(pre_skip, -_start_of(packet)) + SHORT_PACKET)
                 heard = _heard(frames)
                 longest = max(longest, heard)
                 if frames:
@@ -452,6 +468,9 @@ def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
 
     while header := source.readline():
         length, *chosen = header.split()
+        start = 0
+        if chosen and chosen[-1].startswith(b"from="):
+            start = int(chosen.pop().removeprefix(b"from="))
         video = chosen[-1:] == [b"video"]
         if video:
             chosen.pop()
@@ -469,22 +488,36 @@ def serve(source: IO[bytes], out: TextIO, parts: Parts) -> None:
                     say(list=listed, count=count)
                     continue
                 index = found[max(want, 1) - 1][0]
-            samples = parts.decode(data, index, video=True) if video else parts.decode(data, index)
+            asked: dict[str, Any] = {"video": True} if video else {}
+            if start:
+                asked["start"] = start
+            samples = parts.decode(data, index, **asked)
         except voice.Unreadable:
             say(fail="unreadable")
             continue
-        cap = voice.DECODE_SECONDS * voice.RATE
-        cut = len(samples) > cap
-        samples = samples[:cap]
+        part, most = voice.window(start)
+        cut = len(samples) > most * voice.RATE
+        if cut:
+            samples = samples[: part * voice.RATE]
         marks = {"cut": cut, "gaps": parts.gaps}
         said: dict[str, object] = {name: True for name, on in marks.items() if on}
         if count > 1:
             said["tracks"] = count
         say(total=len(samples) / voice.RATE, **said)
-        for start, end in voice.cut_ranges(parts.pauses(samples), len(samples)):
-            text = parts.recognize(samples[start:end])[:MAX_PIECE_TEXT]
-            say(piece=text, done=end / voice.RATE)
-        say(end=True)
+        speech = parts.pauses(samples)
+        ended: dict[str, object] = {}
+        if cut:
+            if start + part == voice.MAX_SECONDS:  # no part follows: no pause is looked for
+                last, resume = len(samples), float(part)
+            else:
+                last, resume = voice.border(speech, len(samples))
+            samples = samples[:last]
+            speech = [(a, min(b, last)) for a, b in speech if a < last]
+            ended = {"read": last / voice.RATE, "resume": resume}
+        for first, last in voice.cut_ranges(speech, len(samples)):
+            text = parts.recognize(samples[first:last])[:MAX_PIECE_TEXT]
+            say(piece=text, done=last / voice.RATE)
+        say(end=True, **ended)
 
 
 def set_limits() -> None:
@@ -631,7 +664,13 @@ class ChildSession:
         return proc
 
     async def read(
-        self, audio: bytes, remaining: float, track: int | None = None, *, video: bool = False
+        self,
+        audio: bytes,
+        remaining: float,
+        track: int | None = None,
+        *,
+        video: bool = False,
+        start: int = 0,
     ) -> voice.Heard | voice.Tracks:
         """The words of one message within `remaining` seconds. A failure to start the
         process (`OSError`) is not caught: it is not the file's fault."""
@@ -642,18 +681,21 @@ class ChildSession:
         header = f"{len(audio)}" if track is None else f"{len(audio)} {track}"
         if video:
             header += " video"
+        if start:
+            header += f" from={start}"
         feeder = asyncio.create_task(_send(proc.stdin, f"{header}\n".encode(), audio))
         pieces: list[str] = []
         ends: list[float] = []  # of each kept piece (spec 057)
         count = kept = 0
         tracks = 1
-        done = total = 0.0
+        done = total = resume = 0.0
         cut = gaps = keep = False
         watch = _Watch(proc)
 
         def heard(done: float, complete: bool) -> voice.Heard:
             timed = tuple(zip(ends, pieces, strict=True))
-            return voice.Heard("\n".join(pieces), done, total, complete, cut, gaps, tracks, timed)
+            text = "\n".join(pieces)
+            return voice.Heard(text, done, total, complete, cut, gaps, tracks, timed, resume)
 
         try:
             async with asyncio.timeout(remaining):
@@ -666,8 +708,8 @@ class ChildSession:
                         count += 1
                         if not isinstance(text, str) or count > MAX_PIECES:
                             raise ValueError
-                        if kept < MAX_KEPT_TEXT:
-                            pieces.append(text[: MAX_KEPT_TEXT - kept])
+                        if kept < voice.MAX_KEPT_TEXT:
+                            pieces.append(text[: voice.MAX_KEPT_TEXT - kept])
                             ends.append(done)
                             kept += len(pieces[-1]) + 1
                     elif "total" in answer:
@@ -686,6 +728,9 @@ class ChildSession:
                         keep = not watch.over
                         return found
                     elif answer.get("end") is True:
+                        if cut:
+                            total = _seconds(answer["read"])
+                            resume = _seconds(answer["resume"])
                         keep = not watch.over
                         return heard(total, complete=True)
                     elif answer["fail"] == "unreadable":

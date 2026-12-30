@@ -72,7 +72,7 @@ from tg_reader.readable import (
 )
 from tg_reader.secrets_store import Credentials
 from tg_reader.tags import tag_label
-from tg_reader.telegram.extras import buttons_of, preview_of, quote_of
+from tg_reader.telegram.extras import buttons_of, preview_of, quote_of, utf16_slice
 from tg_reader.telegram.models import (
     HIDDEN_FORWARD,
     UNKNOWN_TOPIC,
@@ -3828,16 +3828,10 @@ def _names_owner(msg: Any, owner_id: int, owner_username: str | None) -> bool:
         if (
             wanted is not None
             and isinstance(entity, types.MessageEntityMention)
-            and _utf16_slice(msg.message or "", entity.offset, entity.length).casefold() == wanted
+            and utf16_slice(msg.message or "", entity.offset, entity.length).casefold() == wanted
         ):
             return True
     return False
-
-
-def _utf16_slice(text: str, offset: int, length: int) -> str:
-    """Telegram counts entity offsets in UTF-16 code units."""
-    units = text.encode("utf-16-le")
-    return units[2 * offset : 2 * (offset + length)].decode("utf-16-le", errors="replace")
 
 
 def _entity_links(msg: Any) -> tuple[Link, ...]:
@@ -3854,8 +3848,8 @@ def _links_in(text: str, entities: Sequence[Any]) -> tuple[Link, ...]:
             types.MessageEntityTextUrl | types.MessageEntityUrl | types.MessageEntityEmail,
         ):
             continue
-        words = _utf16_slice(text, entity.offset, entity.length)
-        end = len(_utf16_slice(text, 0, entity.offset + entity.length))
+        words = utf16_slice(text, entity.offset, entity.length)
+        end = len(utf16_slice(text, 0, entity.offset + entity.length))
         if isinstance(entity, types.MessageEntityTextUrl):
             hidden = not is_visible(words, entity.url)
             found.append(Link(entity.url, words, hidden=hidden, end=end))

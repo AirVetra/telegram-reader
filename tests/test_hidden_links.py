@@ -82,3 +82,55 @@ JWT = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.c2ln"
 )
 def test_ac_30_31_what_an_address_shows(address: str, shown: str) -> None:
     assert mask(address) == shown
+
+
+# --- A label before an @name or an address is no user name and password -------------------
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "word:@name",
+        "Слово:@name_test",
+        "mail:anna@example.org",
+        "Email:anna.test@example.org",
+        "e-mail:anna@example.org.",
+        "xmpp:anna@example.org",
+        "sip:anna@example.org",
+    ],
+)
+def test_a_label_before_a_name_is_not_masked(address: str) -> None:
+    assert mask(address) == address
+
+
+@pytest.mark.parametrize(
+    ("address", "shown"),
+    [
+        ("anna:secretword@example.org", "…@example.org"),
+        ("anna:pw123@example.org", "…@example.org"),
+        ("anna:@example.org", "…@example.org"),
+        ("ghp16abc:@name", "…@name"),
+        ("word:@example.org", "…@example.org"),
+        ("word:@name:443", "…@name:443"),
+        ("mail:pw123@example.org", "…@example.org"),
+        ("mail:pa$word@example.org", "…@example.org"),
+        ("mail:pa%24word@example.org", "…@example.org"),
+        ("mail:anna:secretword@example.org", "…@example.org"),
+        ("sip:anna:secretword@example.org", "…@example.org"),
+        ("mail:anna@secretword@example.org", "…@example.org"),
+        ("jabber:qwerty@db.example.org:5432/prod", "…@db.example.org:5432/prod"),
+        ("mail:hunter@example.org:25", "…@example.org:25"),
+        ("sip:hunter@example.org/", "…@example.org/"),
+        ("xmpp:hunter@example.org?a=1", "…@example.org?a=1"),
+        ("mail:hunter@example.org#x", "…@example.org#x"),
+        ("mail:hunter@example.org%3A5432", "…@example.org%3A5432"),
+        ("mail:hunter@example.org%2Fprod", "…@example.org%2Fprod"),
+        ("word:@name/prod", "…@name/prod"),
+        ("xmpp:word@eyJa.b.c", "…@…"),
+        ("https://word:@name", "https://…@name"),
+        ("https://mail:anna@example.org", "https://…@example.org"),
+        ("ftp://sip:anna@example.org", "ftp://…@example.org"),
+    ],
+)
+def test_a_user_name_and_password_stay_masked(address: str, shown: str) -> None:
+    assert mask(address) == shown

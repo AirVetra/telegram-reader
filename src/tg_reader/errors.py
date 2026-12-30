@@ -1991,7 +1991,7 @@ def went_on_after(moment: str | None) -> str:
 VOICE_PROTECTED = "Saving is switched off for this message, so its audio is not read."
 VOICE_TIMER = "This message can be played only once or has a timer, so the reader does not open it."
 NOT_SPEECH = "This message is not a voice message, a video or an audio file."
-VOICE_TOO_LONG = "This message is too long to turn into text. The limit is 5 minutes."
+VOICE_TOO_LONG = "This message is too long to turn into text. The limit is 60 minutes."
 VOICE_TOO_LARGE = "This message is too large to read. The limit is 20 MB."
 NO_WORDS = "No words were found in this message."
 SOUND_NOT_READ = "The sound of this message could not be read."
@@ -2052,7 +2052,7 @@ VOICE_EXPLANATION = (
     "What it is: Parakeet, a speech recognition program by NVIDIA, a set of files of about "
     "672 MB, free, stored on the computer that runs the reader. It only turns speech into text; "
     "it is not a chat model. When it runs: only while a recording is being read, then it "
-    "stops; during that time it uses up to about 1.6 GB of memory. One command deletes it (see "
+    "stops; during that time it uses up to about 1.8 GB of memory. One command deletes it (see "
     "the README). How fast: a short message takes a few seconds; 5 minutes of sound take about "
     "7 seconds on a Mac with an M4 Pro and 30 to 44 seconds on 4-core Windows and Linux "
     "computers. The download took 14 seconds on a fast connection and takes minutes on a slow "
@@ -2108,7 +2108,6 @@ def voice_earlier_failed(reason: str) -> str:
     )
 
 
-VOICE_CUT = "Only the first 5 minutes of this message were read."
 VOICE_GAPS = "Some of the sound of this message could not be read and is missing from the text."
 VOICE_TOO_MUCH_MEMORY = (
     "This message was not read, because it needed more memory than the reader allows."
@@ -2116,10 +2115,80 @@ VOICE_TOO_MUCH_MEMORY = (
 VOICE_TEXT_LABEL = "Voice text (made on this computer, may contain errors):"
 
 
-def stopped_after(done: str, total: str, ask_for: str = "message") -> str:
+# Spec 044, 2.8: a recording longer than one part.
+VOICE_START_WRONG = 'start must be a time "m:ss" below 60:00, such as "10:00".'
+VOICE_START_ONE_MESSAGE = (
+    "A start can be given for one message only. Ask again with one message number."
+)
+NO_WORDS_PART = "No words were found in this part."
+TIME_OUT = "because the time ran out"
+TEXT_FULL = "because the text of one answer is full"
+
+
+def part_read(
+    first: str,
+    until: str,
+    whole: str | None,
+    why: str | None,
+    following: str | None,
+    message: int,
+    track: int | None,
+) -> str:
+    """Which part was read and how to get the next one. `whole` `None`: the length is not
+    known. `following` `None`: the next part is past what is ever read."""
+    line = f"Read from {first} to {until}"
+    if whole is not None:
+        line += f" of {whole}"
+    if why is not None:
+        line += f", {why}"
+    if whole is None:
+        line += "; the recording goes on after that"
+    if following is None:
+        return f"{line}. Only the first 60 minutes of a message are read."
+    which = "" if track is None else f", track {track}"
     return (
-        f"Stopped after {done} of {total}, because the time ran out. Ask for this {ask_for} alone."
+        f"{line}. To read on, call voice_text with only message {message}{which} "
+        f'and start "{following}".'
     )
+
+
+def read_to_end(first: str, until: str) -> str:
+    return f"Read from {first} to {until}, the end of the recording."
+
+
+def short_sound(ends: str, stated: str) -> str:
+    return f"The sound that could be read ends at {ends}; the file states {stated}."
+
+
+def read_to_short_end(first: str, ends: str, stated: str) -> str:
+    return (
+        f"Read from {first} to {ends}. The sound that could be read ends there; "
+        f"the file states {stated}."
+    )
+
+
+def not_read_again(start: str, track: int | str | None) -> str:
+    which = (
+        ""
+        if track is None
+        else f'track "{track}" and '
+        if track == "all"
+        else f"track {track} and "
+    )
+    return (
+        "Not read, because the time ran out. Ask again for this message with "
+        f'{which}start "{start}".'
+    )
+
+
+def track_not_read_again(start: str) -> str:
+    return f'Not read, because the time ran out. Ask for this track alone with start "{start}".'
+
+
+def no_sound_at(first: str, stated: str | None = None) -> str:
+    if stated is not None:  # the file states more sound than could be read
+        return f"No sound could be read at or after {first}; the file states {stated}."
+    return f"There is no sound at or after {first} in this recording."
 
 
 # --- search_in_files (spec 052) ------------------------------------------------------------------

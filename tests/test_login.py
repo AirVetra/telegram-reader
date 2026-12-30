@@ -712,3 +712,17 @@ def test_failures_at_later_steps_end_with_exit_1_and_store_nothing(
     assert capsys.readouterr().out.endswith(text + "\n")
     assert ("log_out" in [n for n, _ in fake.calls]) is log_out
     assert keyring.get_password(*KEY) is None
+
+
+def test_an_api_id_of_thousands_of_digits_is_asked_again(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """More digits than Python turns into a number."""
+    log: list[str] = []
+    answers = ["9" * 6000, "7", "h", "+10000001234", "55555"]
+
+    assert login.run(scripted(answers, log), factory_for(FakeTelegram()), use_code=True) == 0
+
+    assert log[:2] == [f"shown:{errors.PROMPT_API_ID}"] * 2
+    assert json.loads(keyring.get_password(*KEY) or "")["api_id"] == 7
+    assert "99999" not in capsys.readouterr().out

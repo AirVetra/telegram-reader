@@ -258,7 +258,8 @@ def test_a_pause_is_still_said_when_the_reading_stops_at_the_cap(
 ) -> None:
     """Not every packet was looked at, so the pause rule cannot hold."""
     data = recording("ipod", "aac", pause_at=1.0)
-    monkeypatch.setattr(voice, "DECODE_SECONDS", 3)
+    monkeypatch.setattr(voice, "PART_SECONDS", 3)
+    monkeypatch.setattr(voice, "PART_SLACK", 0)
     assert read(data)[1]
 
 

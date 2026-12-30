@@ -7,7 +7,7 @@ import datetime
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 
 from tg_reader import errors, pictures, readable, voice
@@ -1752,17 +1752,35 @@ def _pages_block(item: PictureItem, head: str, link: str) -> list[_Chunk]:
     return chunks
 
 
+def _still_clock(length: float, seconds: Iterable[float]) -> Callable[[float], str]:
+    """How the seconds of a video's stills are written. A video under 2 seconds gets tenths,
+    in whole seconds its stills would all read 0:00, and finer parts when two of the asked
+    `seconds` would still read the same."""
+    if not 0 < length < 2:
+        return voice.clock_words
+
+    def parts(value: float, digits: int) -> str:
+        # Cut, as `clock_words` cuts; the second and its part come from one number.
+        whole, part = divmod(int(round(value * 10**digits, 2)), 10**digits)
+        return f"{voice.clock_words(whole)}.{part:0{digits}}"
+
+    asked = set(seconds)
+    digits = next((d for d in (1, 2) if len({parts(v, d) for v in asked}) == len(asked)), 3)
+    return lambda value: parts(value, digits)
+
+
 def _stills_block(item: PictureItem, head: str, link: str) -> list[_Chunk]:
     """The block of a video (spec 078): each still after its line, the link in the last text."""
-    length = voice.clock_words(item.length) if item.length else None
+    clock = _still_clock(item.length or 0, (still.wanted for still in item.stills))
+    length = clock(item.length) if item.length else None
     chunks: list[_Chunk] = []
     lines = [head]
     labels: dict[float, str] = {}  # the asked time of each shown frame, by its own time
     for place, still in enumerate(item.stills):
         picture = still.picture
-        wanted = voice.clock_words(still.wanted)
+        wanted = clock(still.wanted)
         if still.result == "same" and still.at is not None:
-            earlier = labels.get(still.at) or voice.clock_words(still.at)
+            earlier = labels.get(still.at) or clock(still.at)
             lines.append(INDENT + errors.still_the_same(wanted, earlier))
         elif picture is None or still.at is None:
             lines.append(INDENT + errors.still_not_shown(wanted, length, still.result))
@@ -1770,9 +1788,9 @@ def _stills_block(item: PictureItem, head: str, link: str) -> list[_Chunk]:
             labels[still.at] = wanted
             note = ""  # the frame's own time only when it is clearly another one
             if still.wanted - still.at >= 1:
-                note = errors.on_screen_since(voice.clock_words(still.at))
+                note = errors.on_screen_since(clock(still.at))
             elif still.at - still.wanted >= 1:
-                note = errors.first_picture_at(voice.clock_words(still.at))
+                note = errors.first_picture_at(clock(still.at))
             shown = errors.still_shown(
                 wanted, length, _kind_word(picture), picture.width, picture.height, note
             )
@@ -1853,10 +1871,10 @@ def _voice_words(part: VoiceItem | TrackText) -> list[str]:
         lines.extend(f"{INDENT * 2}{line}" for line in part.text.split("\n"))
     if part.notice is not None:
         lines.append(INDENT + part.notice)
-    if part.cut:
-        lines.append(INDENT + errors.VOICE_CUT)
     if part.gaps:
         lines.append(INDENT + errors.VOICE_GAPS)
+    if part.go_on is not None:
+        lines.append(INDENT + part.go_on)
     return lines
 
 

@@ -11,10 +11,17 @@ from typing import Protocol
 from tg_reader import attachments, errors
 from tg_reader.telegram.models import AttachmentFacts
 
-MAX_SECONDS = 300  # the length Telegram states
-DECODE_SECONDS = MAX_SECONDS + 5  # sound longer than stated is not decoded past this
+MAX_SECONDS = 60 * 60  # the length Telegram states, and how far into a recording is read
+PART_SECONDS = 10 * 60  # one call reads at most this much of a message
+PART_SLACK = 5  # a rest this short is read with the part before it
+DECODE_SECONDS = PART_SECONDS + PART_SLACK  # the most sound of one reading
+BORDER_SEARCH_SECONDS = 20  # a part ends in a pause this close to its full length
+PART_OVERLAP = 2  # seconds repeated when a part ends where no pause was found
 MAX_AUDIO_BYTES = attachments.MAX_FILE_BYTES  # exactly 20 MB is read
-MAX_TEXT = 10_000  # characters of one message
+MAX_TEXT = 10_000  # characters of one message, when several are asked
+MAX_ONE_TEXT = 30_000  # characters of one message asked alone
+# Characters of one message the engine side keeps: more than any limit, so none is lost unsaid.
+MAX_KEPT_TEXT = MAX_ONE_TEXT + MAX_TEXT + 1
 VOICE_BUDGET = 90.0  # seconds for download and recognition of one call
 RATE = 16_000  # samples per second the engine gets
 MAX_PIECE_SECONDS = 30
@@ -80,6 +87,29 @@ def cut_ranges(speech: list[tuple[int, int]], total: int) -> list[tuple[int, int
         within = [pause for pause in pauses if low <= pause[1] <= high]
         starts.append(max(within)[1] if within else high)
     return list(zip(starts, [*starts[1:], total], strict=True))
+
+
+def window(start: int) -> tuple[int, int]:
+    """(seconds of the part that starts at `start`, most seconds read of it). Nothing past
+    `MAX_SECONDS` is a part."""
+    part = min(PART_SECONDS, MAX_SECONDS - start)
+    return part, part + PART_SLACK
+
+
+def border(speech: list[tuple[int, int]], total: int) -> tuple[int, float]:
+    """Where a part of `total` samples ends when more sound follows: (its last sample, the
+    second of the part where the next one starts). The longest pause near the end is used, so
+    that no word is cut; without one, the next part repeats the last seconds."""
+    reach = total - BORDER_SEARCH_SECONDS * RATE
+    pauses = []
+    for before, after in pairwise([(0, 0), *speech, (total, total)]):
+        low, high = max(before[1], reach), min(after[0], total)
+        if high - low >= MIN_SILENCE * RATE:
+            pauses.append((high - low, (low + high) // 2))
+    if not pauses:
+        return total, total / RATE - PART_OVERLAP
+    end = max(pauses)[1]
+    return end, end / RATE
 
 
 def container_format(data: bytes) -> str | None:
@@ -155,12 +185,13 @@ class Heard:
     done: float
     total: float
     complete: bool
-    cut: bool = False  # sound past `DECODE_SECONDS` was not decoded
+    cut: bool = False  # the sound goes on after this part
     gaps: bool = False  # a damaged part of the sound was not decoded
     tracks: int = 1  # the sound tracks of the file, if they were looked for (spec 049)
     # Spec 057: the parts of `text` with the second each one ends at. A part starts where the
     # one before it ends.
     pieces: tuple[tuple[float, str], ...] = field(default=(), compare=False)
+    resume: float = 0.0  # with `cut`: the second of this part where the next one starts
 
 
 @dataclass(frozen=True)
@@ -184,9 +215,16 @@ class Tracks:
 
 class Session(Protocol):
     async def read(
-        self, audio: bytes, remaining: float, track: int | None = None, *, video: bool = False
+        self,
+        audio: bytes,
+        remaining: float,
+        track: int | None = None,
+        *,
+        video: bool = False,
+        start: int = 0,
     ) -> Heard | Tracks:
-        """The words of one message within `remaining` seconds. `track` `None`: the first sound
+        """The words of one message within `remaining` seconds, of the part that begins at the
+        second `start`; all times of the answer count from there. `track` `None`: the first sound
         track, without a look for others. `ASK` or a number from 1: the tracks are counted
         first; `Tracks` is returned for `ASK` and more than one, and for a number that is not
         there. `video` (spec 078): an MP4 with one of the allowed sound codecs, else

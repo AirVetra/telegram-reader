@@ -20,7 +20,16 @@ from test_excluded_topic_by_number import FORUM
 from test_excluded_topic_by_number import world as forum
 from test_view_picture import fetches, view
 
-from tg_reader import attachment_child, attachments, errors, pictures, video, video_stills, voice
+from tg_reader import (
+    attachment_child,
+    attachments,
+    errors,
+    formatting,
+    pictures,
+    video,
+    video_stills,
+    voice,
+)
 from tg_reader.telegram.models import AttachmentFacts, MessageInfo
 
 ANNA = ANNA_SCENE.chat_id
@@ -264,3 +273,38 @@ async def test_the_stills_are_made_after_the_connection_is_released(
     monkeypatch.setattr(attachment_child, "stills_in_child", spy)
     _, _, images, _ = await view(fake, tmp_path, VIDEO)
     assert len(images) == 4 and before.index("fetch_file") < before.index("disconnect")
+
+
+async def test_a_very_short_video_labels_its_stills_apart(tmp_path: Path) -> None:
+    """Under 2 seconds the labels carry tenths."""
+    fake = world()
+    add_video(fake, 418, files.timed(list(range(24)), Fraction(30)), duration=0.8)
+    _, text, images, _ = await view(fake, tmp_path, 418)
+    assert len(images) == 4
+    kind = "a picture of the video: JPEG, 64×48"
+    for label in ("0:00.1", "0:00.3", "0:00.5", "0:00.7"):
+        assert f"  Still at {label} of 0:00.8, {kind}" in text.split("\n"), text
+
+
+@pytest.mark.parametrize(
+    ("length", "labels"),
+    [
+        (0.3, ["0:00.03", "0:00.11", "0:00.18", "0:00.26"]),
+        (1.99999, ["0:00.2", "0:00.7", "0:01.2", "0:01.7"]),
+    ],
+)
+async def test_different_stills_have_different_labels(
+    tmp_path: Path, length: float, labels: list[str]
+) -> None:
+    fake = world()
+    frames = max(int(length * 30), 9)
+    add_video(fake, 418, files.timed(list(range(frames)), Fraction(30)), duration=length)
+    _, text, _, _ = await view(fake, tmp_path, 418)
+    for label in labels:
+        assert f"  Still at {label} of " in text, text
+
+
+@pytest.mark.parametrize("seconds", [0.99999, 1.99999])
+def test_a_tenth_does_not_drop_its_second(seconds: float) -> None:
+    clock = formatting._still_clock(1.999999, (seconds,))
+    assert clock(seconds) == f"0:0{round(seconds)}.0"

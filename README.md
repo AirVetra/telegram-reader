@@ -761,7 +761,7 @@ and stories are not opened.
 
 - **Pictures:** `view_picture`, asked for this one message, gives 4 stills spread over the
   video, or up to 6 at the `times` you name. Something shown between two stills is not seen.
-- **Words:** `voice_text` turns the sound into text on your computer, up to 5 minutes. When a
+- **Words:** `voice_text` turns the sound into text on your computer (see "Voice text"). When a
   video has several sound tracks, Claude asks which one to read. `search_in_voice` does not
   search videos.
 - **Limits:** 20 MB for each video, about 2 minutes 40 seconds at 1 Mbit/s. A larger one is not
@@ -837,7 +837,8 @@ them as text. Telegram sends only the first part of a long post of this kind;
 
 When a link stands behind words, the answer has a "Hidden link:" line with the words
 and the address. The reader masks parts of an address that look like a key or a token,
-but it cannot recognize every secret.
+but it cannot recognize every secret. For example, in `mail:hunter@example.org` a password of
+letters stays readable, because it looks the same as `mail:anna@host`.
 
 For a link to an excluded chat, the reader shows "a hidden chat" in place of the
 address. This covers every active @name of the chat, the Telegram web apps, `tg:` links,
@@ -917,10 +918,9 @@ the answer.
 `voice_text` gives the words of 1 to 3 voice messages, videos or audio files. A speech
 model on your computer makes the text, so you do not need Telegram Premium, and the
 audio does not go to a speech service. The audio is held in memory only. The text goes
-to your AI app, like every message the reader shows. Limits: 5 minutes and 20 MB for
-each message, and 90 seconds for one call. A longer message is refused. If the sound is
-longer than Telegram states, only the first 5 minutes are read, and the answer says:
-"Only the first 5 minutes of this message were read."
+to your AI app, like every message the reader shows. Limits: 60 minutes and 20 MB for
+each message, read in parts of at most 10 minutes (see "Long recordings"), and 90 seconds
+for one call.
 
 The reader refuses excluded and closed chats, excluded topics, protected messages, and
 messages that can be played once or have a timer. In a check on a real account on macOS,
@@ -935,10 +935,24 @@ those of voice messages. Music gives no useful text. For any other message the a
 **Several sound tracks:** some call recorders store each side of a call on its own sound
 track. For such a file the reader first lists the tracks, and Claude asks you which one to
 read: the first, the second, or all (the `track` input of `voice_text`). With "all", each text stands under its track number.
-The limit of 5 minutes holds for each track, and the 90 seconds for the whole call. At most
+The 10 minutes of one call hold for each track, and the 90 seconds for the whole call. At most
 8 tracks are listed or read with "all"; you can ask for any other track by its number. An
 mp4 or m4a file with several tracks of uncompressed sound is read only when it is short:
 about 20 seconds for two tracks at 48 kHz. The reader does not tell who speaks.
+
+#### Long recordings
+
+From version 1.19.1, a voice message, video or audio file can have up to 60 minutes and 20 MB.
+Before, the limit was 5 minutes.
+
+- One call reads at most 10 minutes of a message. A shorter message comes back whole, unless
+  the 90 seconds of the call end first, as they can on a slow computer.
+- When there is more, the last line says which part was read and how to go on, for example
+  "Read from 0:00 to 9:59 of 42:10. To read on, call voice_text with only message 57 and start
+  "9:59".". Claude then calls again with `start`.
+- A part ends in a pause. Where there is none, the next part repeats the last 2 seconds.
+- When the sound that could be read ends well before the length the file states, the answer
+  says where it ends.
 
 #### The speech model
 
@@ -947,7 +961,7 @@ recognition program by NVIDIA. It is a set of files of about 672 MB, free, store
 computer. It only turns speech into text. It is not a chat model and cannot answer you.
 
 - **When it runs:** only while a recording is being read. During that time it uses up
-  to about 1.6 GB of memory, for each app that reads a recording at that moment.
+  to about 1.8 GB of memory, for each app that reads a recording at that moment.
 - **How fast it is:** a short message takes a few seconds. 5 minutes of sound take about
   7 seconds on a Mac with an M4 Pro, and 30 to 44 seconds on 4-core Windows and Linux
   computers.
@@ -1053,8 +1067,8 @@ Older messages were not searched yet. To go on, ask again with older_than 4201.
   It is not the exact second of a word. `voice_text` gives the full text of one message.
 - **Limits of one call:** about 35 seconds for download and listening (the waits that
   Telegram asks for do not count), at most 30 messages listened to, 50 MB downloaded (one
-  message at most 20 MB and 5 minutes), at most 10 messages with a hit, at most 3,000
-  messages looked at, under 40,000 characters. When older messages are left, the last line
+  message at most 20 MB and 10 minutes; `voice_text` reads a longer one), at most 10 messages
+  with a hit, at most 3,000 messages looked at, under 40,000 characters. When older messages are left, the last line
   gives the value for `older_than`, and with `since_hours` also the `since` value that keeps
   the period the same in all parts. The first message always has 60
   seconds. If that is not enough, the answer says up to which second it was heard, or that it

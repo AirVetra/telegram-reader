@@ -129,7 +129,13 @@ def poisoned(base: int) -> list[MessageInfo]:
         said(base + 2, forward=f"forwarded from {H_CHANNEL.name}", forward_source=H_CHANNEL),
         said(base + 3, links=tuple(Link(a, "here", True) for a in forms), reply_to=base + 1),
         said(base + 4, quote=Quote("a quoted line", True, H_CHANNEL, ())),
-        said(base + 5, quote=Quote("see @zqcanary_person and t.me/zqcanary_channel")),
+        said(
+            base + 5,
+            quote=Quote(
+                "see @zqcanary_person and t.me/zqcanary_channel",
+                links=tuple(Link(a, "@zqcanary_group", True) for a in forms),
+            ),
+        ),
         said(
             base + 6,
             preview=Preview(forms[0], "Zqcanary Channel", "from Zqcanary Channel"),
@@ -298,6 +304,7 @@ def _facts(fake: FakeTelegram) -> None:
         "Join @zqcanary_channel, t.me/zqcanary_person, tg://resolve?domain=zqcanary_group "
         "or https://t.me/c/8111222444/2"
     )
+    about += " @zqcanary_grouphttps://example.org https://example.org@zqcanary_channel"
     # A bare name or number is replaced for a hidden linked chat only (README), so only the
     # description of a chat with a linked chat holds them.
     linked = about + ". Linked: Zqcanary Group 8111222555"

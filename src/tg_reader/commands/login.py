@@ -236,8 +236,11 @@ async def _sign_in(
     if keys is None:
         while True:
             raw_id = (await _in_worker(term.ask, errors.PROMPT_API_ID)).strip()
-            if raw_id.isdecimal() and int(raw_id) > 0:
-                api_id = int(raw_id)
+            try:
+                api_id = int(raw_id) if raw_id.isdecimal() else 0
+            except ValueError:  # more digits than Python turns into a number
+                api_id = 0
+            if api_id > 0:
                 break
         api_hash = (await _in_worker(term.ask_hidden, errors.PROMPT_API_HASH)).strip()
     else:

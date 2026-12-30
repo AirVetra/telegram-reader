@@ -27,6 +27,7 @@ class Spoken:
     tracks: list["Spoken"] = field(default_factory=list)  # spec 049: one for each sound track
     stated: tuple[voice.Track, ...] = ()  # what the file states about them
     pieces: tuple[tuple[float, str], ...] = ()  # spec 057: (end second, text); else one
+    resume: float = 0.0  # with `cut`: where the next part starts, from this one's start
 
 
 class Clock:
@@ -47,6 +48,7 @@ class FakeEngine:
     closed: int = 0
     looks: list[int | None] = field(default_factory=list)
     videos: list[bool] = field(default_factory=list)  # spec 078: read as a video
+    starts: list[int] = field(default_factory=list)  # the second each reading started at
 
     def problem(self) -> str | None:
         return self.broken
@@ -61,9 +63,16 @@ class FakeSession:
         self.engine = engine
 
     async def read(
-        self, audio: bytes, remaining: float, track: int | None = None, *, video: bool = False
+        self,
+        audio: bytes,
+        remaining: float,
+        track: int | None = None,
+        *,
+        video: bool = False,
+        start: int = 0,
     ) -> voice.Heard | voice.Tracks:
         engine = self.engine
+        engine.starts.append(start)
         engine.heard.append(audio)
         engine.looks.append(track)
         engine.videos.append(video)
@@ -88,7 +97,15 @@ class FakeSession:
         pieces = script.pieces or ((script.total, script.text),)
         text = "\n".join(t for _, t in script.pieces) if script.pieces else script.text
         return voice.Heard(
-            text, script.total, script.total, True, script.cut, script.gaps, looked, pieces
+            text,
+            script.total,
+            script.total,
+            True,
+            script.cut,
+            script.gaps,
+            looked,
+            pieces,
+            script.resume,
         )
 
     async def close(self) -> None:

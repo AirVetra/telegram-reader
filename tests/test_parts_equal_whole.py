@@ -9,6 +9,8 @@ no row in `CASES` or `COVERED` fails.
 import ast
 import dataclasses
 import datetime
+import io
+import json
 import random
 import re
 from collections.abc import Callable
@@ -21,9 +23,10 @@ from default_access_world import lists
 from fakes import FakeFile, FakeTelegram, FakeTopic
 from recurring_world import build_fake, make_server, said, text_of_call
 
-from tg_reader import secrets_store
+from tg_reader import secrets_store, voice, voice_child
 from tg_reader.access import FolderRule
 from tg_reader.secrets_store import Credentials
+from tg_reader.server import build_server
 from tg_reader.telegram.models import (
     AttachmentFacts,
     ChatInfo,
@@ -52,7 +55,7 @@ NEXT = {
     "continue_from": r'continue_from "([^"]+)"',
     "after_chat": r"after_chat (-?\d+)",
     "older_than": r"older_than (\d+)",
-    "start": r"with start ([\d,]+) to read|start ([\d,]+) to read",
+    "start": r'with start ([\d,]+) to read|start ([\d,]+) to read|and start "(\d+:\d\d)"',
 }
 SINCE_OF_DIGEST = r"after_chat -?\d+ and since (\S+?) for"
 MAX_PARTS = 200
@@ -75,6 +78,7 @@ class World:
     excluded: str = ""
     move: Callable[[], None] = lambda: None  # happens between two calls
     moved: frozenset[Any] = frozenset()  # may be left out, when an answer says so
+    engine: Any = None  # the speech engine; else the one of `make_server`
 
 
 @dataclass(frozen=True)
@@ -388,6 +392,89 @@ def _text_file(rng: random.Random) -> World:
     return World(fake, marks, BY_TOPIC)
 
 
+class _Words:
+    """A recording of words with a pause after each, as samples: what the real loop of the
+    speech process gets, so that its own rules end the parts. A word is heard in the piece
+    that holds its middle."""
+
+    gaps = False
+
+    def __init__(self, count: int) -> None:
+        self.words = [(n * 4 * voice.RATE, (n * 4 + 3) * voice.RATE) for n in range(count)]
+        self.sound = range(count * 4 * voice.RATE)
+
+    def decode(self, data: bytes, index: int = 0, *, video: bool = False, start: int = 0) -> range:
+        return self.sound[start * voice.RATE :][: voice.window(start)[1] * voice.RATE + 1]
+
+    def pauses(self, samples: range) -> list[tuple[int, int]]:
+        first, last = samples.start, samples.stop
+        return [
+            (max(a, first) - first, min(b, last) - first)
+            for a, b in self.words
+            if a < last and b > first
+        ]
+
+    def recognize(self, piece: range) -> str:
+        return " ".join(
+            f"item{n:04}" for n, (a, b) in enumerate(self.words) if (a + b) // 2 in piece
+        )
+
+
+class _Loop:
+    """The engine that runs `voice_child.serve` in this process."""
+
+    def __init__(self, parts: _Words) -> None:
+        self.parts = parts
+
+    def problem(self) -> str | None:
+        return None
+
+    def session(self) -> "_Loop":
+        return self
+
+    async def close(self) -> None:
+        return None
+
+    async def read(
+        self, audio: bytes, remaining: float, track: int | None = None, *, start: int = 0
+    ) -> voice.Heard:
+        out = io.StringIO()
+        header = f"{len(audio)} from={start}\n" if start else f"{len(audio)}\n"
+        voice_child.serve(io.BytesIO(header.encode() + audio), out, self.parts)
+        total, *pieces, end = [json.loads(line) for line in out.getvalue().splitlines()]
+        cut = total.get("cut", False)
+        read = end["read"] if cut else total["total"]
+        return voice.Heard(
+            "\n".join(p["piece"] for p in pieces),
+            read,
+            read,
+            True,
+            cut,
+            pieces=tuple((p["done"], p["piece"]) for p in pieces),
+            resume=end.get("resume", 0.0),
+        )
+
+
+def _voice_message(rng: random.Random) -> World:
+    """A voice message of 20 to 50 minutes: several parts of one call each."""
+    count = rng.randrange(300, 750)
+    fake = _fake(SAVED)
+    message = dataclasses.replace(said(5), media_label="[voice message]", text="")
+    fake.messages[SAVED.chat_id] = [message]
+    key = (SAVED.chat_id, 5)
+    fake.facts[key] = AttachmentFacts(
+        message, False, None, 5, False, False,
+        speech="voice", duration=count * 4, speech_size=5,
+    )  # fmt: skip
+    fake.files[key] = FakeFile(b"audio")
+    words = [f"item{n:04}" for n in range(count)]
+    return World(fake, words, engine=_Loop(_Words(count)))
+
+
+def _voice_words(text: str) -> list[str]:
+    return [w for line in text.splitlines() if line.startswith("    ") for w in _body_words(line)]
+
+
 def _reactions(rng: random.Random) -> World:
     chats = _chats(rng, rng.randrange(30, 60), ChatKind.SUPERGROUP)
     chats = [
@@ -464,6 +551,10 @@ CASES: dict[str, Case] = {
         _text_of_the_file, split=True,
     ),
     "new_reactions": Case("new_reactions", {}, "continue_from", _reactions, _reaction_chats),
+    "voice_text": Case(
+        "voice_text", {"chat": SAVED.chat_id, "messages": [5]}, "start", _voice_message,
+        _voice_words,
+    ),
 }  # fmt: skip
 
 # Their parts are already tested with equal times, moves and excluded items at the edges.
@@ -504,7 +595,8 @@ def _goes_on(case: Case, text: str) -> dict[str, Any] | None:
         return None
     value = next(g for g in found.groups() if g is not None)
     more: dict[str, Any] = {case.goes_on: value}
-    if case.goes_on in ("before_message", "after_message", "after_chat", "older_than", "start"):
+    numbered = ("before_message", "after_message", "after_chat", "older_than", "start")
+    if case.goes_on in numbered and ":" not in value:
         more[case.goes_on] = int(value.replace(",", ""))
     since = re.search(SINCE_OF_DIGEST, text)
     if since:
@@ -525,9 +617,17 @@ async def test_saved_by_tag_with_equal_times(tmp_path: Path, seed: int) -> None:
     await _check(tmp_path, "saved_by_tag", case, seed)
 
 
+async def _no_sleep(_: float) -> None:
+    return None
+
+
 async def _check(tmp_path: Path, tool: str, case: Case, seed: int) -> None:
     world = case.world(random.Random(f"{tool}-{seed}"))  # noqa: S311 - the same data each run
-    server = make_server(world.fake, lists(tmp_path, excluded=world.excluded))
+    path = lists(tmp_path, excluded=world.excluded)
+    if world.engine is None:
+        server = make_server(world.fake, path)
+    else:
+        server = build_server(lambda _creds: world.fake, _no_sleep, path, voice_engine=world.engine)
     args = dict(case.args)
     seen: list[Any] = []
     said_new = False

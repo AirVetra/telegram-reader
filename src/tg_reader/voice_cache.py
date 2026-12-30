@@ -34,7 +34,7 @@ def sleep_clock() -> float:
 @dataclass(frozen=True)
 class Transcript:
     """What the engine made of a whole message: (end second, text) of each piece, the length in
-    seconds, and whether only the first 5 minutes were heard or a part was damaged."""
+    seconds, and whether only the first 10 minutes were heard or a part was damaged."""
 
     pieces: tuple[tuple[float, str], ...]
     total: float
