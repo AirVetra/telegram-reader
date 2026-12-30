@@ -11,6 +11,23 @@ deletes, forwards, or marks messages as read, and it never sends, changes or del
 scheduled message. This is an unofficial client: it
 is not made by Telegram and is not affiliated with Telegram.
 
+## What you can ask
+
+- **"What is new in my Telegram?"** One screen: people who wait for your answer, mentions in
+  groups, and new posts from your channels.
+- **"Who waits for me, and what do they want?"** The one-to-one chats where the other person
+  wrote last, with their messages.
+- **"Find the contract with the termination clause in this chat."** Searches inside PDF, Word,
+  Excel, PowerPoint and plain text files.
+- **"Where did Anna talk about the budget in a voice message?"** A speech model on your computer
+  turns voice messages into text, so you do not need Telegram Premium.
+- **"What does this video show, and what do they say?"** Stills and spoken words of a video, up
+  to 20 MB.
+- **"Who reacted to my messages?"** New reactions, with names where Telegram gives them.
+
+The messages, files and pictures that you ask about go to your AI app and its provider. See
+"Tools" for all 39 tools and "Limits" for what the reader cannot do.
+
 ## Privacy
 
 You control an exclusion list. Excluded chats and people are omitted from results,
