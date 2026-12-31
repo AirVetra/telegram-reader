@@ -152,6 +152,14 @@ class _FolderName:
     name: str  # NFC
 
 
+def _number(digits: str) -> int | None:
+    """`None` for more digits than Python turns into a number."""
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
 def _parse_entry_line(line: str, line_no: int) -> _Number | _FolderName | str:
     """One trimmed line that is not blank and not a comment, in the list grammar.
 
@@ -165,7 +173,9 @@ def _parse_entry_line(line: str, line_no: int) -> _Number | _FolderName | str:
     entry = _ENTRY.fullmatch(line)
     if entry is None:
         return errors.EXCLUSION_NO_CHAT_NUMBER
-    chat_id = int(entry.group(1))
+    chat_id = _number(entry.group(1))
+    if chat_id is None:
+        return errors.EXCLUSION_NO_CHAT_NUMBER
     if chat_id == 0:
         return errors.EXCLUSION_ZERO
     return _Number(chat_id, (entry.group(2) or "").strip() or None)
@@ -179,15 +189,17 @@ def _parse_topic_line(line: str) -> tuple[int, int] | str:
     words = line[len(_TOPIC_KEYWORD) :].split(maxsplit=2)
     if not words or _WHOLE.fullmatch(words[0]) is None:
         return errors.EXCLUSION_NO_CHAT_NUMBER
-    chat_id = int(words[0])
+    chat_id = _number(words[0])
+    if chat_id is None:
+        return errors.EXCLUSION_NO_CHAT_NUMBER
     if chat_id == 0:
         return errors.EXCLUSION_ZERO
     if chat_id > 0:
         return errors.EXCLUSION_NOT_A_GROUP
     if len(words) < 2 or _TOPIC_NUMBER.fullmatch(words[1]) is None:
         return errors.EXCLUSION_NO_TOPIC_NUMBER
-    topic = int(words[1])
-    if not 1 <= topic <= MAX_TOPIC_NUMBER:
+    topic = _number(words[1])
+    if topic is None or not 1 <= topic <= MAX_TOPIC_NUMBER:
         return errors.EXCLUSION_NO_TOPIC_NUMBER
     return chat_id, topic
 

@@ -5,6 +5,7 @@ A linked chat that the owner excluded or has not opened is never named, neither 
 line nor in the free text of the description.
 """
 
+import itertools
 import re
 import unicodedata
 from collections.abc import Iterator
@@ -62,6 +63,11 @@ _USERNAME = re.compile(r"[a-z][a-z0-9_]{3,}")
 _AT_NAMES = tuple(re.compile(rf"(?<![A-Za-z0-9])[@＠]{run}") for run in _RUNS)
 _DOMAIN_TAIL = re.compile(r"\.[^\W\d_]")  # "@name.ru"
 _WEB_ADDRESS = re.compile(r"https?://[^/?#]*([^?#]*)", re.IGNORECASE)
+_WEB_WORD = re.compile(r"https?://\S+", re.IGNORECASE)
+# Unicode categories of the numeric signs that are no digit: circled numbers, Roman numerals.
+_NUMBER_SIGNS = ("No", "Nl")
+# An "@name" glued to the end of an address of another site.
+_STUCK_NAMES = tuple(re.compile(rf"(?<=[^/\\])[@＠]{run}") for run in _RUNS)
 # A Telegram host before a name, also written with spaces around the "/".
 _HOST = r"(?<![A-Za-z0-9])(?:https?://)?(?:t\.me|telegram\.(?:me|dog)|telesco\.pe)\s*/\s*"
 # Spaces and unseen signs together: one sign between two spaces still shows as a gap.
@@ -170,7 +176,19 @@ def names_unknown_chat(text: str, chats: list[ChatInfo]) -> bool:
     written = (_plain_name(m[1]) for p in patterns for m in _every(p, about))
     if any(name and name not in names for name in written):
         return True
+    if any(name and name not in names for name in map(_plain_name, _glued(about))):
+        return True
     return any(_names_unknown(word, names, numbers) for word in about.split())
+
+
+def _glued(about: str) -> Iterator[str]:
+    """The names that stand as `_STUCK_NAMES` in an address of another site."""
+    for word in _WEB_WORD.finditer(about):
+        if links._is_telegram(word[0]):
+            continue
+        for found in (m for p in _STUCK_NAMES for m in _every(p, word[0])):
+            if not (found[0][-1] != "_" and _DOMAIN_TAIL.match(word[0], found.end())):
+                yield found[0][1:]
 
 
 def _names_unknown(word: str, names: set[str], numbers: set[int]) -> bool:
@@ -243,6 +261,7 @@ def _name_spans(about: str, hidden: set[str]) -> Iterator[tuple[tuple[int, int],
     """Where an "@name" or a Telegram address of a hidden username stands. The second value is
     the start of an "@name", which is not one inside the path of another site; else `None`."""
     at_names = [*_AT_NAMES]
+    stuck: list[re.Pattern[str]] = []  # "@name" glued to the end of an address of another site
     hosts_and_names = [*_HOSTS_AND_NAMES]
     # A pattern costs time to build, so only for the names whose letters are there in this order.
     # "\u0130" and "\u0131" are an "i" for a pattern that ignores case.
@@ -252,6 +271,15 @@ def _name_spans(about: str, hidden: set[str]) -> Iterator[tuple[tuple[int, int],
         hosts_and_names += (
             re.compile(rf"{host}[@＠]?{_spelled(name)}", re.IGNORECASE) for host in _HOSTS
         )
+        # An address that begins directly after the "@name" makes one run of the two.
+        hosts_and_names.append(
+            re.compile(
+                rf"(?<![A-Za-z0-9])[@＠](?:{_UNSEEN})*({_signed(name)})"
+                rf"(?=(?:{_UNSEEN})*https?://)",
+                re.IGNORECASE,
+            )
+        )
+        stuck.append(re.compile(rf"(?<=[^/\\])[@＠]{_spelled(name)}", re.IGNORECASE))
     for found in (m for p in at_names for m in _every(p, about)):
         if _plain_name(found[1]) in hidden and not (
             found[1][-1] != "_" and _DOMAIN_TAIL.match(about, found.end())
@@ -261,6 +289,12 @@ def _name_spans(about: str, hidden: set[str]) -> Iterator[tuple[tuple[int, int],
         for found in _every(p, about):
             if _plain_name(found[1]) in hidden:
                 yield found.span(), None
+    for word in _WEB_WORD.finditer(about) if stuck else ():
+        if links._is_telegram(word[0]):
+            continue
+        for found in (m for p in stuck for m in _every(p, word[0])):
+            if not (found[1][-1] != "_" and _DOMAIN_TAIL.match(word[0], found.end())):
+                yield (word.start() + found.start(), word.start() + found.end()), None
 
 
 def _joins(piece: str, char: str) -> bool:
@@ -269,9 +303,23 @@ def _joins(piece: str, char: str) -> bool:
     return unicodedata.normalize("NFKC", piece + char) != alone
 
 
-def _composed(text: str) -> tuple[str, list[int], list[int]]:
+def _parted(text: str, end: int) -> int:
+    """Where the next separate accent stands when only unseen signs part it from `end`, else
+    `end`."""
+    over = end
+    while over < len(text) and links._UNSEEN.match(text[over]):
+        over += 1
+    return over if over < len(text) and unicodedata.combining(text[over]) else end
+
+
+def _composed(
+    text: str, keep_numbers: bool = False, over_unseen: bool = False
+) -> tuple[str, list[int], list[int]]:
     """`text` in NFKC (accent signs joined to their letters, full width made plain), and for
-    each of its characters where the piece of `text` that gave it starts and ends."""
+    each of its characters where the piece of `text` that gave it starts and ends.
+    `keep_numbers`: a circled number or a like sign stays, so that it does not turn into a
+    digit of the word beside it. `over_unseen`: unseen signs between a letter and its accent
+    are left out."""
     folded: list[str] = []
     starts: list[int] = []
     ends: list[int] = []
@@ -279,11 +327,23 @@ def _composed(text: str) -> tuple[str, list[int], list[int]]:
     while start < len(text):
         end = start + 1
         # A piece is normalised once, not once per mark: a long run of marks stays cheap.
-        while end < len(text) and (
-            unicodedata.combining(text[end]) or _joins(text[start:end], text[end])
-        ):
-            end += 1
-        piece = unicodedata.normalize("NFKC", text[start:end])
+        # A piece that begins with an unseen sign has no letter: looking on from every such
+        # sign would take time with the square of their number.
+        joins_over = over_unseen and not links._UNSEEN.match(text[start])
+        while end < len(text):
+            if unicodedata.combining(text[end]):
+                end += 1
+            elif joins_over and (accent := _parted(text, end)) > end:
+                end = accent + 1
+            elif _joins(text[start:end], text[end]):
+                end += 1
+            else:
+                break
+        piece = text[start:end]
+        if over_unseen and any(map(unicodedata.combining, piece)):
+            piece = piece[0] + links._UNSEEN.sub("", piece[1:])
+        if not (keep_numbers and unicodedata.category(text[start]) in _NUMBER_SIGNS):
+            piece = unicodedata.normalize("NFKC", piece)
         folded.append(piece)
         starts += [start] * len(piece)
         ends += [end] * len(piece)
@@ -291,24 +351,42 @@ def _composed(text: str) -> tuple[str, list[int], list[int]]:
     return "".join(folded), starts, ends
 
 
+def _parts_an_accent(text: str) -> bool:
+    """True when an unseen sign stands directly before a separate accent."""
+    return any(
+        unicodedata.combining(char) and links._UNSEEN.match(before)
+        for before, char in zip(text, text[1:], strict=False)
+    )
+
+
 def _composed_places(
     about: str, hidden: set[str], linked_hidden: ChatInfo | None, web_paths: list[range]
 ) -> list[tuple[int, int]]:
     """The places that only a composed, plain width reading of the text and of the hidden
-    linked chat's name finds, as places of `about`. The text around them does not change."""
-    name = None if linked_hidden is None else unicodedata.normalize("NFKC", linked_hidden.name)
-    plain_name = linked_hidden is None or name == linked_hidden.name
-    if plain_name and unicodedata.is_normalized("NFKC", about):
+    linked chat's name finds, as places of `about`. The text around them does not change.
+    Text and name are always composed in the same way; the places of all ways count."""
+    name = None if linked_hidden is None else linked_hidden.name
+    plain_name = name is None or unicodedata.normalize("NFKC", name) == name
+    parted = _parts_an_accent(about) or (name is not None and _parts_an_accent(name))
+    if plain_name and not parted and unicodedata.is_normalized("NFKC", about):
         return []
-    folded, starts, ends = _composed(about)
-    found = [
-        span
-        for span, start in _name_spans(folded, hidden)
-        if start is None or not any(starts[start] in path for path in web_paths)
-    ]
-    if linked_hidden is not None and name is not None:
-        found += _linked_places(folded, replace(linked_hidden, name=name))
-    return [(starts[first], ends[last - 1]) for first, last in found]
+    numbers = any(unicodedata.category(char) in _NUMBER_SIGNS for char in about)
+    places: list[tuple[int, int]] = []
+    for keep_numbers, over_unseen in itertools.product(
+        (False, True) if numbers else (False,),
+        (False, True) if parted else (False,),
+    ):
+        folded, starts, ends = _composed(about, keep_numbers, over_unseen)
+        found = [
+            span
+            for span, start in _name_spans(folded, hidden)
+            if start is None or not any(starts[start] in path for path in web_paths)
+        ]
+        if linked_hidden is not None and name is not None:
+            composed = _composed(name, keep_numbers, over_unseen)[0]
+            found += _linked_places(folded, replace(linked_hidden, name=composed))
+        places += ((starts[first], ends[last - 1]) for first, last in found)
+    return places
 
 
 def hidden_usernames(access: Access, by_number: dict[int, ChatInfo]) -> frozenset[str]:
@@ -402,7 +480,8 @@ def _one_word(left: str, right: str) -> bool:
     scripts = _script(left), _script(right)
     if any(script in _NO_SPACES for script in scripts):
         return False
-    return left.isnumeric() or right.isnumeric() or scripts[0] == scripts[1]
+    # A circled number or a like sign is numeric and no digit: it does not join a word.
+    return left.isdecimal() or right.isdecimal() or scripts[0] == scripts[1]
 
 
 def _name_places(about: str, name: str) -> list[tuple[int, int]]:
@@ -417,7 +496,12 @@ def _name_places(about: str, name: str) -> list[tuple[int, int]]:
         signs = [at for at, char in enumerate(run[0], run.start()) if not _EDGE_SIGN.match(char)]
         if signs:
             inner.update(range(signs[0] + 1, signs[-1] + 1))
-    addresses = [found.span() for found in _TELEGRAM_ADDRESS.finditer(about)]
+    # A name that is a whole Telegram address itself has no other rule that finds it.
+    addresses = (
+        []
+        if _TELEGRAM_ADDRESS.fullmatch(re.sub(_UNSEEN, "", name))
+        else [found.span() for found in _TELEGRAM_ADDRESS.finditer(about)]
+    )
     pattern = re.compile(r"\s*".join(map(re.escape, name.split())), re.IGNORECASE)
     matches = list(_every(pattern, about))
     # A second reading, only where the text or the name holds an unseen sign: else the first

@@ -1112,3 +1112,44 @@ async def test_after_a_wait_or_a_loss_nothing_is_asked_again_and_the_mark_stays(
     assert errors.STOPPED_MAY_COUNT not in text
     if not mode:  # the look in review mode adds no line, as before
         assert f"Stopped early: {why}" in text
+
+
+# --- Telegram refuses the question itself --------------------------------------------------
+
+
+def refusing(fake: Weak) -> Weak:
+    """The first question is answered; every later one is refused."""
+
+    def later() -> None:
+        if questions(fake) >= 2:
+            raise TgError("Rpc")
+
+    fake.on_posts_quota = later
+    return fake
+
+
+@pytest.mark.parametrize("mode", ["", "mode: review\n"], ids=["any mode", "review mode"])
+@pytest.mark.parametrize("limit", [20, 5], ids=["later page", "full answer"])
+async def test_a_refused_question_is_sent_once(tmp_path: Path, mode: str, limit: int) -> None:
+    fake = refusing(Weak(many(60), cap=5))
+
+    result = await search(serve(fake, lists(tmp_path, opened=mode)), limit=limit)
+
+    text = text_of(result)
+    assert not result.is_error
+    assert numbers(text) == open_numbers(5)
+    assert MAY_COUNT in text.splitlines()
+    assert next_mark(text) is None
+    assert (questions(fake), len(requests(fake)), firsts(fake)) == (2, 1, 1)
+
+
+async def test_a_refused_question_of_a_next_part_is_still_the_error_of_telegram() -> None:
+    fake = a_full_part(Weak(many(60)), FREE)
+    mark = next_mark(text_of(await search(serve(fake), limit=15)))
+    fake.calls.clear()
+    fake.errors["posts_quota"] = TgError("SomethingNew")
+
+    result = await search(serve(fake), limit=15, next_part=mark)
+
+    assert "SomethingNew" in error_of(result)
+    assert names(fake) == ["posts_quota"]

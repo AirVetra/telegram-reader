@@ -93,14 +93,14 @@ while True:
         continue
     if word == b"wordy":
         say(total=65.0)
-        for _ in range(20):
+        for _ in range(60):
             say(piece="y" * 10000, done=60.0)
         say(end=True)
         continue
     if word == b"cut":
-        say(total=305.0, cut=True)
-        say(piece="hello", done=305.0)
-        say(end=True)
+        say(total=600.0, cut=True)
+        say(piece="hello", done=593.0)
+        say(end=True, read=593.0, resume=593.0)
         continue
     say(total=65.0)
     say(piece="hello", done=30.0)
@@ -213,7 +213,7 @@ async def test_the_kept_text_is_bounded(tmp_path: Path) -> None:
     session = voice_child.ChildSession(tmp_path)
     heard = await session.read(b"wordy", 30)
     await session.close()
-    assert voice.MAX_TEXT < len(heard.text) <= 2 * voice.MAX_TEXT
+    assert voice.MAX_ONE_TEXT < len(heard.text) <= voice.MAX_KEPT_TEXT
 
 
 async def test_a_cut_sound_is_reported(tmp_path: Path) -> None:
@@ -222,6 +222,7 @@ async def test_a_cut_sound_is_reported(tmp_path: Path) -> None:
     short = await session.read(b"ok", 30)
     await session.close()
     assert heard.cut and not short.cut
+    assert (heard.total, heard.resume) == (593.0, 593.0)
 
 
 async def test_an_unreadable_sound_keeps_the_child(pids: list[int], tmp_path: Path) -> None:
@@ -317,7 +318,9 @@ def test_the_loop_says_when_sound_was_dropped(extra: int, cut: bool) -> None:
     parts = Parts(cap + extra, [(0, cap)])
     lines = run_loop(parts, b"one")
     assert lines[0].get("cut", False) is cut
-    assert lines[0]["total"] == voice.DECODE_SECONDS and sum(parts.pieces) == cap
+    part = voice.PART_SECONDS if cut else voice.DECODE_SECONDS
+    assert lines[0]["total"] == part
+    assert sum(parts.pieces) == part * voice.RATE
 
 
 @pytest.mark.parametrize(

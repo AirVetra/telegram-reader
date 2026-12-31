@@ -18,7 +18,7 @@ from default_access_world import CREDS, call, lists
 from fakes import FakeTelegram, FakeTopic
 from recurring_world import make_server, said, text_of_call
 
-from tg_reader import access, chat_facts, errors, message_extras, secrets_store, service
+from tg_reader import access, chat_facts, errors, links, message_extras, secrets_store, service
 from tg_reader.access import FolderRule
 from tg_reader.telegram.models import ChatInfo, ChatKind
 
@@ -61,6 +61,9 @@ SPELLINGS: dict[str, Callable[[str], str]] = {
     "decomposed accents": lambda w: unicodedata.normalize("NFD", w),
     "full width": _full_width,
     **{name: _inside(sign) for name, sign in UNSEEN.items()},
+    "unseen before an accent": lambda w: "".join(
+        "\u200b" + c if unicodedata.combining(c) else c for c in unicodedata.normalize("NFD", w)
+    ),
 }
 LOOK_ALIKE: dict[str, Callable[[str], str]] = {
     "cyrillic look-alikes": lambda w: w.translate(str.maketrans("aceop", "асеор")),
@@ -128,6 +131,174 @@ def test_a_description_hides_the_full_name_of_a_hidden_linked_chat(spelling: str
     cleaned = chat_facts.clean_about(rules, by_number, f"Also in {written} now", SECRET)
 
     assert "secret plans" not in _bare(cleaned), ascii(cleaned)
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize("before", ["\u2460", "\u2474", "\u00b2", "\u216b"])
+def test_a_number_sign_before_the_full_name_does_not_keep_it(spelling: str, before: str) -> None:
+    rules, by_number = _rules()
+    written = SPELLINGS[spelling](TITLE)
+
+    cleaned = chat_facts.clean_about(rules, by_number, f"Top {before}{written} now", SECRET)
+
+    assert "secret plans" not in _bare(cleaned), ascii(cleaned)
+
+
+@pytest.mark.parametrize("spelling", SPELLINGS)
+@pytest.mark.parametrize(
+    "form",
+    [
+        "@{}https://example.org/x",
+        "@{}http://example.org",
+        "https://example.org@{}",
+        "https://example.org/x@{}",
+        "https://example.org/?q=1@{}",
+    ],
+)
+def test_a_username_glued_to_another_address_is_hidden(spelling: str, form: str) -> None:
+    rules, by_number = _rules()
+    text = f"Join {form.format(SPELLINGS[spelling](USERNAME))} now"
+
+    for linked in (None, SECRET):
+        cleaned = chat_facts.clean_about(rules, by_number, text, linked)
+
+        assert USERNAME not in _bare(cleaned), ascii(cleaned)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Write anna@secret_plans_test today",
+        "Write anna@secret_plans_test.org today",
+        "See https://example.org/@secret_plans_test today",
+        "See https://example.org/a@secret_plans_test.org today",
+        "See @secret_plans_testing https://example.org today",
+        "See @secret_plans_testhttps today",
+        "See https://example.org/x@garden_club_test today",
+    ],
+)
+def test_a_text_that_names_no_hidden_chat_stays(text: str) -> None:
+    rules, by_number = _rules()
+
+    assert chat_facts.clean_about(rules, by_number, text, None) == text
+
+
+@pytest.mark.parametrize("name", ["t.me/other_plans_test", "https://t.me/other_plans_test"])
+def test_a_full_name_that_is_a_telegram_address_is_hidden(name: str) -> None:
+    rules, _ = _rules()
+    chat = dataclasses.replace(SECRET, name=name)
+
+    for text in (f"Also {name} now", f"Also {name.upper()} now", f"Also ({name}) now"):
+        cleaned = chat_facts.clean_about(rules, {chat.chat_id: chat}, text, chat)
+
+        assert "other_plans" not in cleaned.casefold(), ascii(cleaned)
+
+
+@pytest.mark.parametrize("stored", ["NFC", "NFD"])
+def test_a_stored_name_with_an_unseen_sign_before_an_accent_is_hidden(stored: str) -> None:
+    rules, _ = _rules()
+    chat = dataclasses.replace(SECRET, name=SPELLINGS["unseen before an accent"](TITLE))
+    text = f"Also in {unicodedata.normalize(stored, TITLE)} now"
+
+    cleaned = chat_facts.clean_about(rules, {chat.chat_id: chat}, text, chat)
+
+    assert cleaned == f"Also in {errors.HIDDEN_CHAT} now", ascii(cleaned)
+
+
+# More cases: invisible signs before an accent, numbers, time.
+ZW, ACCENT = "\u200b", "\u0301"
+
+
+def _linked(name: str, text: str) -> str:
+    rules, _ = _rules()
+    chat = dataclasses.replace(SECRET, name=name)
+    return chat_facts.clean_about(rules, {chat.chat_id: chat}, text, chat)
+
+
+@pytest.mark.parametrize(
+    ("name", "written"),
+    [
+        ("Caf\u00e9 Plans", f"Cafe{ACCENT} Plans{ZW}{ACCENT}"),
+        ("Secret Plans", _full_width("Secret") + " " + _full_width("Plans") + ZW + ACCENT),
+        ("Secret Plans", f"\uff45{ZW}{ACCENT}" + " " + _full_width("Secret Plans")),
+    ],
+    ids=["after the name", "after a full-width name", "before a full-width name"],
+)
+def test_an_unseen_sign_before_an_accent_beside_the_name(name: str, written: str) -> None:
+    cleaned = _linked(name, f"x {written} y")
+
+    assert errors.HIDDEN_CHAT in cleaned and "plans" not in _bare(cleaned), ascii(cleaned)
+
+
+@pytest.mark.parametrize("number", ["\u2461", "\u216b"])
+def test_a_name_with_a_number_sign_after_another_one(number: str) -> None:
+    name = f"Caf\u00e9 {number} Plans"
+
+    cleaned = _linked(name, f"Top \u2460Cafe{ACCENT} {number} Plans now")
+
+    assert cleaned == f"Top \u2460{errors.HIDDEN_CHAT} now", ascii(cleaned)
+
+
+@pytest.mark.parametrize(
+    "name", [f"t.me/other{ZW}_plans_test", f"https://t{ZW}.me/other_plans_test"]
+)
+def test_a_stored_address_name_with_an_unseen_sign_is_hidden(name: str) -> None:
+    written = name.replace(ZW, "")
+
+    cleaned = _linked(name, f"Also {written} now")
+
+    assert "other_plans" not in cleaned, ascii(cleaned)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://example.org@new_chat_test",
+        "https://example.org/x@new_chat_test",
+        "https://example.org/?q=1\uff20new_chat_test",
+    ],
+)
+def test_a_glued_username_of_an_unknown_chat_asks_for_a_new_list(text: str) -> None:
+    assert chat_facts.names_unknown_chat(text, [])
+    known = dataclasses.replace(OPEN, username="new_chat_test")
+    assert not chat_facts.names_unknown_chat(text, [known])
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [ZW, ZW + ACCENT, ACCENT + ZW, "a" + ZW * 50],
+    ids=["signs", "sign-accent", "accent-sign", "letters and signs"],
+)
+def test_the_work_on_unseen_signs_grows_with_the_text(
+    unit: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Counted, not timed: the signs looked at and the characters composed."""
+    work = 0
+    unseen, normalize = links._UNSEEN, unicodedata.normalize
+
+    class Counted:
+        def match(self, text: str) -> object:
+            nonlocal work
+            work += 1
+            return unseen.match(text)
+
+        def sub(self, new: str, text: str) -> str:
+            return unseen.sub(new, text)
+
+    def counted(form: str, text: str) -> str:
+        nonlocal work
+        work += len(text)
+        return normalize(form, text)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(links, "_UNSEEN", Counted())
+    monkeypatch.setattr(unicodedata, "normalize", counted)
+    done = []
+    for size in (500, 2000):
+        work = 0
+        chat_facts._composed("a" + unit * size, over_unseen=True)
+        done.append(work)
+
+    assert done[1] < done[0] * 6, done
 
 
 # The text around a hidden name stays as it is written, also when it has such signs itself.

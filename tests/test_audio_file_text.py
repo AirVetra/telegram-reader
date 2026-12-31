@@ -111,7 +111,7 @@ async def test_the_words_of_an_audio_file(fake: Any, engine: FakeEngine, tmp_pat
     [
         ({"protected": True}, errors.VOICE_PROTECTED),
         ({"timer": True}, errors.VOICE_TIMER),
-        ({"duration": 301}, errors.VOICE_TOO_LONG),
+        ({"duration": 3601}, errors.VOICE_TOO_LONG),
         ({"size": 20 * MB + 1}, errors.VOICE_TOO_LARGE),
         ({"speech": None}, errors.NOT_SPEECH),
     ],
@@ -127,10 +127,11 @@ async def test_a_refused_audio_file_is_not_fetched(
 async def test_an_audio_file_of_unknown_length_is_read_and_a_cut_is_said(
     fake: Any, engine: FakeEngine, tmp_path: Path
 ) -> None:
-    engine.spoken[b"audio-60"] = Spoken("A very long talk", total=305, cut=True)
+    engine.spoken[b"audio-60"] = Spoken("A very long talk", total=600, cut=True, resume=598)
     add_speech(fake, 60, b"audio-60", speech="audio", duration=None, size=None)
     _, text = await ask(fake, engine, tmp_path, 60)
-    assert "A very long talk" in text and errors.VOICE_CUT in text
+    assert "A very long talk" in text
+    assert "the recording goes on after that" in text and 'start "9:58"' in text
 
 
 async def test_an_audio_file_of_an_excluded_chat_is_not_asked_for(

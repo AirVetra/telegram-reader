@@ -107,7 +107,7 @@ async def test_voice_and_round_are_read_as_before(
     "facts, said",
     [
         ({"size": attachments.MAX_FILE_BYTES + 1}, errors.VOICE_TOO_LARGE),
-        ({"duration": 301}, errors.VOICE_TOO_LONG),
+        ({"duration": 3601}, errors.VOICE_TOO_LONG),
         ({"protected": True}, errors.VOICE_PROTECTED),
         ({"timer": True}, errors.VOICE_TIMER),
         ({"silent": True}, errors.VIDEO_NO_SOUND),

@@ -112,6 +112,34 @@ def test_a_video_without_sound_is_unreadable(parts: voice_child.SherpaParts) -> 
         parts.decode(out.getvalue())
 
 
+@pytest.mark.parametrize(
+    ("container", "codec"),
+    [("ogg", "libopus"), ("mp4", "aac"), ("mp3", "libmp3lame")],
+    ids=["voice", "m4a", "mp3"],
+)
+def test_a_later_part_is_the_same_sound_as_in_the_whole(
+    parts: voice_child.SherpaParts, container: str, codec: str
+) -> None:
+    """A tone that rises, so that each second sounds different."""
+    rate, seconds = 16_000, 40
+    at = np.arange(seconds * rate) / rate
+    data = encode(
+        (0.3 * np.sin(2 * np.pi * (200 * at + 10 * at**2))).astype(np.float32),
+        rate,
+        container,
+        codec,
+    )
+    whole = parts.decode(data)
+    later = parts.decode(data, start=25)
+    assert np.array_equal(later, whole[25 * voice.RATE :])
+    assert not parts.gaps
+
+
+def test_a_part_after_the_end_is_empty(parts: voice_child.SherpaParts) -> None:
+    data = encode(tone(2.0), 48_000, "ogg", "libopus")
+    assert len(parts.decode(data, start=600)) == 0
+
+
 MODEL = os.environ.get("TG_VOICE_TEST_MODEL")
 
 

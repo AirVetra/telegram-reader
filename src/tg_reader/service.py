@@ -64,6 +64,7 @@ from tg_reader.errors import (
     ChannelPoll,
     ChatNotFound,
     CommentsHidden,
+    FloodWait,
     FoldersUnreadable,
     InvalidInput,
     LongWait,
@@ -3988,9 +3989,10 @@ _SIGN_IN_ERRORS = (SignInInvalid, SignInNotRecognised, SignInRefused, ApiKeysRej
 class _MayCountAsSearch(Exception):  # handled here only, so not an error of the product
     """A request of a word search that was not sent: Telegram does not call it free."""
 
-    def __init__(self, quota: PostsQuota | None) -> None:
+    def __init__(self, quota: PostsQuota | None, refused: TgError | None = None) -> None:
         super().__init__()
         self.quota = quota
+        self.refused = refused  # Telegram refused the question itself
 
 
 async def _later_word_page(
@@ -4008,7 +4010,12 @@ async def _later_word_page(
     """
     quota = None
     if peer_ids(cursor.peer) is None:
-        quota = await ctx.client.posts_quota(words)
+        try:
+            quota = await ctx.client.posts_quota(words)
+        except (FloodWait, Offline, SessionEnded, *_SIGN_IN_ERRORS):
+            raise
+        except TgError as exc:  # it is not asked a second time
+            raise _MayCountAsSearch(None, exc) from exc
         if quota is None or not quota.free:
             raise _MayCountAsSearch(quota)
         called_free.append(cursor)
@@ -4215,6 +4222,8 @@ async def search_public_posts(
             except _MayCountAsSearch as exc:
                 quota = exc.quota
                 if pages == 0:  # a next part from a mark
+                    if exc.refused is not None:
+                        raise exc.refused from exc
                     if quota is None:
                         raise InvalidInput(errors.POSTS_QUOTA_UNCLEAR) from exc
                     text = errors.position_would_count(quota.remains, quota.total_daily)
@@ -5359,8 +5368,8 @@ class TrackText:
     number: int
     text: str | None = None
     notice: str | None = None
-    cut: bool = False
     gaps: bool = False
+    go_on: str | None = None
 
 
 @dataclass(frozen=True)
@@ -5373,8 +5382,8 @@ class VoiceItem:
     message: MessageInfo
     text: str | None = None
     notice: str | None = None
-    cut: bool = False  # only the first 5 minutes of the sound were read
     gaps: bool = False  # a damaged part of the sound was left out
+    go_on: str | None = None  # the last line: which part was read and how to get the rest
     asked: voice.Tracks | None = None
     track: tuple[int, int] | None = None
     tracks: tuple[TrackText, ...] = ()
@@ -5389,24 +5398,112 @@ class VoiceResult:
     missing: tuple[int, ...]
 
 
+def _fitting(heard: voice.Heard, limit: int) -> tuple[str, float | None]:
+    """The text in at most `limit` characters, cut between two pieces, and the second of the
+    part up to which it goes; `None` when all of it fits."""
+    text = voice.clean(heard.text)
+    if len(text) <= limit:
+        return text, None
+    taken: list[str] = []
+    end, size = 0.0, -1
+    for until, raw in heard.pieces:
+        piece = voice.clean(raw)
+        size += len(piece) + 1 if piece else 0
+        if size > limit:
+            if not taken:  # one piece alone is longer: only an engine gone wrong does that
+                return voice.shorten(piece, limit), until
+            break
+        if piece:
+            taken.append(piece)
+        end = until
+    return "\n".join(taken), end
+
+
+def _late(start: int, track: int | str | None) -> str:
+    """The line for a message with no time left. After a `start`, a plain repeat would give
+    the first part again, so the line names what to repeat."""
+    if not start:
+        return errors.NOT_READ_TIME
+    return errors.not_read_again(voice.clock_words(start), track)
+
+
+def _late_track(start: int) -> str:
+    if not start:
+        return errors.TRACK_NOT_READ_TIME
+    return errors.track_not_read_again(voice.clock_words(start))
+
+
 def _voice_item(
     message: MessageInfo,
     heard: voice.Heard,
     *,
-    limit: int = voice.MAX_TEXT,
+    limit: int,
+    start: int = 0,
+    stated: float | None = None,
+    track: int | None = None,
     ask_for: str = "message",
 ) -> VoiceItem:
-    text = voice.shorten(voice.clean(heard.text), limit)
-    if heard.complete:
-        notice = None if text else errors.NO_WORDS
-        return VoiceItem(message, text or None, notice, heard.cut, heard.gaps)
-    if not heard.done:
-        late = errors.NOT_READ_TIME if ask_for == "message" else errors.TRACK_NOT_READ_TIME
+    text, full_at = _fitting(heard, limit)
+    if not heard.complete and full_at is None and int(start + heard.done) <= start:
+        late = _late(start, track) if ask_for == "message" else _late_track(start)
         return VoiceItem(message, notice=late)
-    stopped = errors.stopped_after(
-        voice.clock_words(heard.done), voice.clock_words(heard.total), ask_for
+    why = None
+    if full_at is not None:
+        why, until, resume = errors.TEXT_FULL, start + full_at, start + full_at
+    elif not heard.complete:
+        why, until, resume = errors.TIME_OUT, start + heard.done, start + heard.done
+    else:
+        until, resume = start + heard.total, start + heard.resume
+    if why is not None and int(resume) - voice.PART_OVERLAP > start:
+        resume -= voice.PART_OVERLAP
+    whole = None  # the length of the recording, if it is known
+    if not heard.cut:
+        whole = start + heard.total
+    elif stated is not None and stated > start + voice.window(start)[1]:  # else it is false
+        whole = stated
+    # The sound that was read can end far before the stated length: damage, or the pauses a
+    # recorder left out. Then the end of what was read is not said to be the end.
+    short = (
+        not heard.cut
+        and heard.total > 0
+        and stated is not None
+        and stated - (start + heard.total) > voice.PART_SLACK
     )
-    return VoiceItem(message, text or None, stopped, gaps=heard.gaps)  # not to its end: no cut
+    notice = go_on = None
+    if start and heard.complete and not heard.total:
+        far = stated is not None and stated - start > voice.PART_SLACK
+        notice = errors.no_sound_at(
+            voice.clock_words(start), voice.clock_words(stated) if far and stated else None
+        )
+    elif why is not None or heard.cut:
+        following = max(int(resume), start + 1)
+        go_on = errors.part_read(
+            voice.clock_words(start),
+            voice.clock_words(until),
+            None if whole is None else voice.clock_words(whole),
+            why,
+            voice.clock_words(following) if following < voice.MAX_SECONDS else None,
+            message.id,
+            track,
+        )
+        if not text:
+            notice = errors.NO_WORDS_PART
+    else:
+        if start and not short:
+            go_on = errors.read_to_end(voice.clock_words(start), voice.clock_words(until))
+        if not text:
+            notice = errors.NO_WORDS_PART if start else errors.NO_WORDS
+    if short:
+        assert stated is not None  # noqa: S101 - part of `short`
+        ends = voice.clock_words(start + heard.total)
+        if go_on is None and start and why is None:
+            go_on = errors.read_to_short_end(
+                voice.clock_words(start), ends, voice.clock_words(stated)
+            )
+        else:
+            said = errors.short_sound(ends, voice.clock_words(stated))
+            go_on = said if go_on is None else f"{go_on} {said}"
+    return VoiceItem(message, text or None, notice, heard.gaps, go_on)
 
 
 def _engine_notice(failure: Exception) -> str:
@@ -5423,6 +5520,14 @@ def _engine_notice(failure: Exception) -> str:
 _ENGINE_FAILURES = (voice.Unreadable, voice.EngineStopped, voice.TooMuchMemory, voice.NoLimits)
 
 
+def _how(video: bool, start: int) -> dict[str, Any]:
+    """The words of `Session.read` that are only given when they say something."""
+    how: dict[str, Any] = {"video": True} if video else {}
+    if start:
+        how["start"] = start
+    return how
+
+
 async def _all_tracks(
     message: MessageInfo,
     session: voice.Session,
@@ -5430,6 +5535,8 @@ async def _all_tracks(
     count: int,
     remaining: Callable[[], float],
     video: bool,
+    start: int,
+    stated: float | None,
 ) -> VoiceItem:
     """The text of each sound track, one reading each. The file is sent to the engine anew
     for every track; the time of the call is shared."""
@@ -5438,21 +5545,26 @@ async def _all_tracks(
     texts: list[TrackText] = []
     for number in range(1, read + 1):
         if remaining() <= 0:
-            texts.append(TrackText(number, notice=errors.TRACK_NOT_READ_TIME))
+            texts.append(TrackText(number, notice=_late_track(start)))
             continue
         try:
-            if video:
-                heard = await session.read(audio, remaining(), number, video=True)
-            else:
-                heard = await session.read(audio, remaining(), number)
+            heard = await session.read(audio, remaining(), number, **_how(video, start))
         except _ENGINE_FAILURES as failure:
             texts.append(TrackText(number, notice=_engine_notice(failure)))
             continue
         if isinstance(heard, voice.Tracks):  # not the same count as a moment ago
             texts.append(TrackText(number, notice=errors.no_such_track(number, heard.count)))
             continue
-        one = _voice_item(message, heard, limit=limit, ask_for="track")
-        texts.append(TrackText(number, one.text, one.notice, one.cut, one.gaps))
+        one = _voice_item(
+            message,
+            heard,
+            limit=limit,
+            start=start,
+            stated=stated,
+            track=number,
+            ask_for="track",
+        )
+        texts.append(TrackText(number, one.text, one.notice, one.gaps, one.go_on))
     return VoiceItem(message, tracks=tuple(texts), count=count)
 
 
@@ -5465,26 +5577,34 @@ async def _read_sound(
     audio_file: bool,
     track: int | str | None,
     video: bool = False,
+    start: int = 0,
+    stated: float | None = None,
+    limit: int = voice.MAX_TEXT,
 ) -> VoiceItem:
     """One fetched message. Only an audio file and a video are looked at for several sound
     tracks (a screen recorder can write the microphone and the computer on their own)."""
     look = None
     if audio_file or video:
         look = track if isinstance(track, int) else voice.ASK
-    if video:
-        heard = await session.read(audio, remaining(), look, video=True)
-    else:
-        heard = await session.read(audio, remaining(), look)
+    heard = await session.read(audio, remaining(), look, **_how(video, start))
     if isinstance(heard, voice.Heard):
-        item = _voice_item(message, heard)
-        if isinstance(look, int) and look and heard.tracks > 1:
+        several = bool(look) and heard.tracks > 1
+        item = _voice_item(
+            message,
+            heard,
+            limit=limit,
+            start=start,
+            stated=stated,
+            track=look if several else None,
+        )
+        if isinstance(look, int) and several:
             return replace(item, track=(look, heard.tracks))
         return item
     if isinstance(track, int):
         return VoiceItem(message, notice=errors.no_such_track(track, heard.count))
     if track is None:
         return VoiceItem(message, asked=heard)
-    return await _all_tracks(message, session, audio, heard.count, remaining, video)
+    return await _all_tracks(message, session, audio, heard.count, remaining, video, start, stated)
 
 
 def validate_voice_request(
@@ -5510,6 +5630,22 @@ def validate_voice_request(
     return query, chosen
 
 
+def validate_voice_start(start: str | int | float | None, query: AttachmentQuery) -> int:
+    """The second to read from: "m:ss" below `voice.MAX_SECONDS`, with one message number."""
+    if start is None:
+        return 0
+    found = (
+        re.fullmatch(r"(\d{1,2}):([0-5]\d)", start.strip(), re.ASCII)
+        if (isinstance(start, str))
+        else None
+    )
+    if found is None or int(found[1]) * 60 + int(found[2]) >= voice.MAX_SECONDS:
+        raise InvalidInput(errors.VOICE_START_WRONG)
+    if len(query.numbers) != 1:
+        raise InvalidInput(errors.VOICE_START_ONE_MESSAGE)
+    return int(found[1]) * 60 + int(found[2])
+
+
 async def voice_text(
     chat: str | int,
     messages: list[int | float] | None,
@@ -5523,6 +5659,7 @@ async def voice_text(
     clock: Callable[[], float] = time.monotonic,
     budget: float = voice.VOICE_BUDGET,
     track: int | float | str | None = None,
+    start: str | int | float | None = None,
 ) -> VoiceResult:
     """The words of 1 to 3 voice messages, round videos or audio files of a chat that is not
     excluded and not closed (spec 044, functional 2.2 to 2.4; spec 047). Order: the numbers,
@@ -5533,6 +5670,8 @@ async def voice_text(
     held in memory only, each until it was read. `budget` covers fetches and recognition
     together, and a recording with no time left is answered as not read."""
     query, chosen = validate_voice_request(messages, track)
+    first = validate_voice_start(start, query)
+    limit = voice.MAX_ONE_TEXT if len(query.numbers) == 1 else voice.MAX_TEXT
     missing: list[int] = []
     found: list[AttachmentFacts] = []
     outcomes: dict[int, VoiceItem] = {}  # by place in `found`
@@ -5551,7 +5690,7 @@ async def voice_text(
         facts = found[place]
         assert session is not None  # noqa: S101 - made before the first fetch
         if remaining() <= 0:
-            outcomes[place] = VoiceItem(facts.message, notice=errors.NOT_READ_TIME)
+            outcomes[place] = VoiceItem(facts.message, notice=_late(first, chosen))
             return
         try:
             outcomes[place] = await _read_sound(
@@ -5562,9 +5701,12 @@ async def voice_text(
                 audio_file=facts.speech == "audio",
                 video=facts.speech == "video",
                 track=chosen,
+                start=first,
+                stated=facts.duration,
+                limit=limit,
             )
         except TimeoutError:
-            outcomes[place] = VoiceItem(facts.message, notice=errors.NOT_READ_TIME)
+            outcomes[place] = VoiceItem(facts.message, notice=_late(first, chosen))
         except _ENGINE_FAILURES as failure:
             outcomes[place] = VoiceItem(facts.message, notice=_engine_notice(failure))
 
@@ -5609,7 +5751,7 @@ async def voice_text(
                 if started is None:
                     started, waited_at_start = clock(), waiter.waited
                 if remaining() <= 0:
-                    outcomes[place] = VoiceItem(facts.message, notice=errors.NOT_READ_TIME)
+                    outcomes[place] = VoiceItem(facts.message, notice=_late(first, chosen))
                     continue
 
                 async def attempt(number: int = facts.message.id) -> bytes | None:
@@ -5621,7 +5763,7 @@ async def voice_text(
                 try:
                     data = await reading.during(_reader_call(chat, waiter, attempt))
                 except TimeoutError:
-                    notice = errors.NOT_READ_TIME
+                    notice = _late(first, chosen)
                 except (SignInInvalid, LongWait):
                     raise
                 except TgError:

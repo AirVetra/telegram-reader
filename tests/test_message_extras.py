@@ -23,6 +23,7 @@ from tg_reader.telegram.models import (
     ChatKind,
     GlobalPage,
     Hit,
+    Link,
     Preview,
     Quote,
 )
@@ -710,3 +711,69 @@ async def test_ordinary_words_are_not_changed(tmp_path: Path, words: str) -> Non
 def test_the_made_lines_are_not_in_the_text_form_of_a_message() -> None:
     (kept,) = hidden_step([rich_message()], extras=True)
     assert kept.extra_lines and OPEN_QUOTE not in repr(kept)
+
+
+# --- Hidden links inside a quote ----------------------------------------------------------
+
+
+def quoted(*links: Link, **extra: Any) -> Quote:
+    return Quote("read the list and the form", links=links, **extra)
+
+
+async def test_a_hidden_link_in_a_quote_is_listed(tmp_path: Path) -> None:
+    quote = quoted(Link("https://example.org/list?token=abc123", "the list", hidden=True))
+    text = await read(tmp_path, quote=quote)
+    assert (
+        "  Quote: read the list and the form\n"
+        "  Hidden link: https://example.org/list?token=… (under: the list)"
+    ) in text
+    assert "abc123" not in text
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://t.me/night_club_test/5",
+        "tg://resolve?domain=night_club_test",
+        "https://example.org/go?to=https%3A%2F%2Ft.me%2Fnight_club_test",
+    ],
+)
+async def test_a_hidden_chat_in_a_quote_link_is_not_shown(tmp_path: Path, address: str) -> None:
+    quote = quoted(Link(address, "see @night_club_test", hidden=True))
+    text = await read(tmp_path, quote=quote)
+    assert "night_club" not in text
+    assert f"Hidden link: {errors.HIDDEN_CHAT}" in text
+
+
+async def test_secrets_of_a_quote_link_are_masked(tmp_path: Path) -> None:
+    quote = quoted(
+        Link("https://anna:pw123@example.org/a", "anna:pw456@host", hidden=True),
+        Link("https://example.org/go?to=https%3A%2F%2Ft.me%2F%2BAbCdEfInvite", "b", hidden=True),
+    )
+    text = await read(tmp_path, quote=quote)
+    for secret in ("pw123", "pw456", "AbCdEfInvite"):
+        assert secret not in text
+    assert text.count("Hidden link:") == 2
+
+
+async def test_a_quote_that_is_left_out_lists_no_link(tmp_path: Path) -> None:
+    link = Link("https://example.org/roses-list", "a sentence", hidden=True)
+    quote = replace(elsewhere(numbered(SECRET)), links=(link,))
+    text = await read(tmp_path, quote=quote)
+    assert "roses-list" not in text and "Hidden link" not in text
+
+
+def test_reader_takes_the_hidden_links_of_a_quote() -> None:
+    header = types.MessageReplyHeader(
+        quote=True,
+        quote_text="\U0001f600 the list at example.org",
+        reply_to_msg_id=4,
+        quote_entities=[
+            types.MessageEntityTextUrl(offset=7, length=4, url="https://example.org/a"),
+            types.MessageEntityTextUrl(offset=15, length=11, url="http://example.org/"),
+            types.MessageEntityBold(offset=0, length=2),
+        ],
+    )
+    quote = quote_of(raw(reply_to=header), False, str)
+    assert quote is not None
+    assert quote.links == (Link("https://example.org/a", "list", hidden=True),)

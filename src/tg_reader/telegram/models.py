@@ -321,6 +321,7 @@ class Quote:
     elsewhere: bool = False
     source: "ChatInfo | None" = None
     writers: "tuple[ChatInfo, ...]" = ()
+    links: "tuple[Link, ...]" = ()  # hidden under words of the quoted text
 
 
 @dataclass(frozen=True, slots=True)

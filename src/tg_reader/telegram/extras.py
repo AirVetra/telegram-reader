@@ -7,7 +7,8 @@ Telethon objects are told apart by class name, as in `rich`: only the reader imp
 from collections.abc import Callable
 from typing import Any
 
-from tg_reader.telegram.models import Button, ChatInfo, ChatKind, Preview, Quote
+from tg_reader.links import is_visible
+from tg_reader.telegram.models import Button, ChatInfo, ChatKind, Link, Preview, Quote
 
 _ADDRESS_BUTTONS = frozenset(
     {"InlineButtonTypeUrl", "InlineButtonTypeUrlAuth", "InlineButtonTypeWebView"}
@@ -22,6 +23,24 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+def utf16_slice(text: str, offset: int, length: int) -> str:
+    """Telegram counts entity offsets in UTF-16 code units."""
+    units = text.encode("utf-16-le")
+    return units[2 * offset : 2 * (offset + length)].decode("utf-16-le", errors="replace")
+
+
+def _quote_links(header: Any) -> tuple[Link, ...]:
+    """The addresses hidden under words of the quoted text. A visible one is in the text."""
+    found = []
+    for entity in getattr(header, "quote_entities", None) or ():
+        if _kind(entity) != "MessageEntityTextUrl":
+            continue
+        words = utf16_slice(header.quote_text, entity.offset, entity.length)
+        if not is_visible(words, entity.url):
+            found.append(Link(entity.url, words, hidden=True))
+    return tuple(found)
+
+
 def quote_of(msg: Any, elsewhere: bool, chat_of: Callable[[Any], ChatInfo]) -> Quote | None:
     """The quoted part of a reply. `elsewhere`: the header points to another chat; `chat_of`
     gives a peer's number and kind."""
@@ -31,7 +50,7 @@ def quote_of(msg: Any, elsewhere: bool, chat_of: Callable[[Any], ChatInfo]) -> Q
     assert header is not None  # noqa: S101 - its class name is checked
     elsewhere = elsewhere or header.reply_to_msg_id is None
     if not elsewhere:
-        return Quote(header.quote_text)
+        return Quote(header.quote_text, links=_quote_links(header))
     origin = header.reply_from
     peers = (
         getattr(origin, name, None) for name in ("from_id", "saved_from_peer", "saved_from_id")
@@ -42,6 +61,7 @@ def quote_of(msg: Any, elsewhere: bool, chat_of: Callable[[Any], ChatInfo]) -> Q
         elsewhere=True,
         source=None if source is None else chat_of(source),
         writers=tuple(chat_of(peer) for peer in peers if peer is not None),
+        links=_quote_links(header),
     )
 
 

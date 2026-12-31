@@ -15,7 +15,15 @@ from functools import cached_property
 from tg_reader import chat_facts, errors, links, service
 from tg_reader.access import Access
 from tg_reader.names import SHORTENED, display_name, without_surrogates
-from tg_reader.telegram.models import Button, ChatInfo, ChatKind, MessageInfo, Preview, Quote
+from tg_reader.telegram.models import (
+    Button,
+    ChatInfo,
+    ChatKind,
+    Link,
+    MessageInfo,
+    Preview,
+    Quote,
+)
 
 MAX_QUOTE = 200
 MAX_TITLE = 100
@@ -169,6 +177,19 @@ def _quote_lines(lookup: Lookup, chat_id: int, quote: Quote | None) -> Iterator[
         return  # the header does not surely say which topic the quoted message is in
     if text := _line(lookup, quote.text, MAX_QUOTE):
         yield f"Quote from another chat: {text}" if quote.elsewhere else f"Quote: {text}"
+    yield from links.link_lines([_quote_link(lookup, link) for link in quote.links])
+
+
+def _quote_link(lookup: Lookup, link: Link) -> Link:
+    """A hidden link of a quote under the rules of a link of the message text; its words and
+    address are cleaned as the other values of a quote are."""
+    return replace(
+        link,
+        checked=True,
+        chat_hidden=service._address_hidden(lookup.access, lookup.by_number, link.address),
+        words=_line(lookup, link.words, links.MAX_WORDS),
+        address=_masked(links.mask(without_surrogates(link.address))),
+    )
 
 
 def _telegram_parts(address: str) -> list[str] | None:

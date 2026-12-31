@@ -2,8 +2,10 @@ import unicodedata
 from pathlib import Path
 
 import pytest
+from default_access_world import ANNA, CREDS, call, lists, message, serve
+from fakes import FakeTelegram
 
-from tg_reader import access, errors
+from tg_reader import access, errors, secrets_store
 from tg_reader.access import Access, ExclusionList, FolderRule, ListProblem, Readable
 from tg_reader.telegram.models import ChatInfo, ChatKind
 
@@ -100,6 +102,17 @@ def test_folder_name_is_nfc_normalised(tmp_path: Path) -> None:
         ("Folder: Work\n", 1, errors.EXCLUSION_NO_CHAT_NUMBER),
         ("folder:\n", 1, errors.EXCLUSION_NO_FOLDER_NAME),
         ("1\nfolder:   \n", 2, errors.EXCLUSION_NO_FOLDER_NAME),
+        # More digits than Python turns into a number.
+        pytest.param("1\n" + "9" * 6000 + "\n", 2, errors.EXCLUSION_NO_CHAT_NUMBER, id="long"),
+        pytest.param(
+            "topic: -" + "9" * 6000 + " 5\n", 1, errors.EXCLUSION_NO_CHAT_NUMBER, id="long-group"
+        ),
+        pytest.param(
+            "topic: -100 " + "9" * 6000 + "\n",
+            1,
+            errors.EXCLUSION_NO_TOPIC_NUMBER,
+            id="long-topic",
+        ),
     ],
 )
 def test_mistake_names_the_line_and_closes_everything(
@@ -458,3 +471,19 @@ def test_folder_rule_lists_only_the_listed_numbers() -> None:
     rule = FolderRule("F", included_ids=frozenset({1}), contacts=True)
     assert rule.lists(chat(1, P)) is True
     assert rule.lists(chat(2, P, True)) is False
+
+
+async def test_a_very_long_number_gives_the_text_about_the_list_and_no_chat(
+    tmp_path: Path,
+) -> None:
+    path = lists(tmp_path, excluded="9" * 6000 + "\n")
+    fake = FakeTelegram()
+    fake.dialogs = [ANNA]
+    fake.messages[ANNA.chat_id] = [message(ANNA)]
+    secrets_store.save(CREDS)
+
+    failed, text = await call(serve(fake, path), "list_chats")
+
+    assert failed
+    assert errors.EXCLUSION_NO_CHAT_NUMBER in text
+    assert ANNA.name not in text

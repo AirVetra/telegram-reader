@@ -74,7 +74,8 @@ MAX_LISTENED = 30  # messages downloaded and listened to in one call
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
 MAX_HIT_MESSAGES = 10
 TOO_SLOW = "it took too long"
-KEPT_TEXT = 2 * voice.MAX_TEXT  # characters of one message the engine side keeps
+TOO_LONG_HERE = "longer than 10 minutes; voice_text reads it in parts"
+KEPT_TEXT = voice.MAX_KEPT_TEXT  # characters of one message the engine side keeps
 MAX_SEARCH_PAGES = MAX_SCANNED // PAGE_SIZE
 MADE_HERE = "Voice text was made on this computer and may contain errors."
 
@@ -129,7 +130,7 @@ class VoiceSearchResult:
     seconds: float = 0.0
     not_searched: tuple[Skipped, ...] = ()
     silent: int = 0  # messages with no words
-    cut: tuple[int, ...] = ()  # only the first 5 minutes were searched
+    cut: tuple[int, ...] = ()  # only the first 10 minutes were searched
     gaps: tuple[int, ...] = ()  # a damaged part was not heard
     older_than: int | None = None
     limited: bool = False  # a period, a sender or a topic
@@ -297,6 +298,9 @@ class _Run:
         if notice is not None:
             self.not_searched.append(Skipped(message.id, _NOTICE_REASONS[notice]))
             return True
+        if facts.duration is not None and facts.duration > voice.PART_SECONDS:
+            self.not_searched.append(Skipped(message.id, TOO_LONG_HERE))
+            return True
         if len(self.hits) >= MAX_HIT_MESSAGES:
             self.older_than = message.id + 1
             return False
@@ -416,7 +420,7 @@ class _Run:
         complete: bool = True,
     ) -> None:
         """Search the text of one message; `heard`: the seconds of sound it was made of. A
-        message stopped part way is not said to have no words or to be cut at 5 minutes."""
+        message stopped part way is not said to have no words or to be cut at 10 minutes."""
         self.searched += 1
         if sum(len(text) + 1 for _, text in pieces) >= KEPT_TEXT:
             self.capped.append(message.id)
@@ -634,11 +638,15 @@ def _closing_lines(result: VoiceSearchResult, older_than: int | None) -> list[st
         more = len(result.not_searched) - MAX_NAMED
         lines.append(f"Not searched: {named}{f', and {more} more' if more > 0 else ''}.")
     lines.extend(
-        f"Message {number} was searched only up to {voice.clock_words(done)}."
+        f"Message {number} was searched only up to {voice.clock_words(done)}; "
+        "voice_text reads all of it."
         for number, done in result.partial
     )
     if result.cut:
-        lines.append(f"Only the first 5 minutes of {_numbers(result.cut)} were searched.")
+        lines.append(
+            f"Only the first 10 minutes of {_numbers(result.cut)} were searched; "
+            "voice_text reads the rest in parts."
+        )
     if result.gaps:
         lines.append(f"Some of the sound of {_numbers(result.gaps)} could not be read.")
     if result.capped:

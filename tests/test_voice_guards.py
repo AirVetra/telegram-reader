@@ -73,7 +73,7 @@ def test_the_readme_explains_the_model_and_names_the_licences() -> None:
     for words in (
         "#### The speech model",
         "a speech recognition program by NVIDIA",
-        "1.6 GB of memory",
+        "1.8 GB of memory",
         "a few seconds",
         "25 European languages",
         "can contain errors",
@@ -96,6 +96,4 @@ def test_the_readme_explains_the_model_and_names_the_licences() -> None:
 def test_the_no_file_limit_is_claimed_for_macos_and_linux_only() -> None:
     assert "On macOS and Linux the helper process cannot write files" in readme_section()
     assert "On Windows no limit does that" in readme_section()
-    assert "Only the first 5 minutes of this message were read." in (REPO / "README.md").read_text(
-        encoding="utf-8"
-    )
+    assert "nothing past 60 minutes is read" in (REPO / "README.md").read_text(encoding="utf-8")
