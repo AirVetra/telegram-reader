@@ -6,6 +6,8 @@ such chat read them. Nothing is marked as read. The chat list's count only choos
 never printed, because it can count messages of excluded topics.
 """
 
+from __future__ import annotations
+
 import datetime
 import functools
 import struct
@@ -13,6 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tg_reader import errors, marks, service
 from tg_reader.access import Readable
@@ -43,8 +46,10 @@ from tg_reader.telegram.models import (
     ReactionEntry,
     UnreadReactionsPage,
 )
-from tg_reader.telegram.reader import TelegramPort
 from tg_reader.waits import FloodWaiter
+
+if TYPE_CHECKING:
+    from tg_reader.telegram.reader import TelegramPort
 
 MAX_CHATS = 10  # chats one call asks about
 MAX_MESSAGES = 20  # messages of one chat

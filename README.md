@@ -98,9 +98,12 @@ The reader runs on these systems:
 
 The Claude desktop app was checked on Windows 11 with version 1.5.0.
 Not checked yet: Windows 10, KWallet, and the Claude desktop app on
-Linux. A server without a desktop, Windows Subsystem for Linux (WSL) and a
-container are not supported. Without one of these secret stores, `login` refuses
-and stores nothing.
+Linux. Windows Subsystem for Linux (WSL) is not supported. Without one of these
+secret stores, `login` refuses and stores nothing.
+
+A container, a NAS or another Linux computer without a desktop has no such store.
+[Telegram Reader in a container or on a NAS](https://github.com/AirVetra/telegram-reader/blob/main/docs/container.md)
+says how to run GNOME Keyring there. The protection is weaker than on a desktop.
 
 The commands in this file are for macOS. For the other systems, read
 [Windows](https://github.com/AirVetra/telegram-reader/blob/main/docs/windows.md) or

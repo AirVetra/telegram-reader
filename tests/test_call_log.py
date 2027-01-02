@@ -483,6 +483,32 @@ def test_state_ok_before_the_first_line_and_after_one(tmp_path: Path) -> None:
     assert call_log_module.state(folder) == "ok"
 
 
+def test_state_ok_when_the_folder_and_its_parents_can_be_made(tmp_path: Path) -> None:
+    """A new home folder: neither `.local` nor `.local/state` exists yet."""
+    folder = tmp_path / "home" / ".local" / "state" / "tg-reader"
+    (tmp_path / "home").mkdir()
+    assert call_log_module.state(folder) == "ok"
+    assert not (tmp_path / "home" / ".local").exists()  # the question makes nothing
+    make(folder).write(line())
+    assert call_log_module.state(folder) == "ok"
+
+
+def test_state_not_writable_when_a_file_is_in_the_way(tmp_path: Path) -> None:
+    (tmp_path / "home").write_text("a file")
+    assert call_log_module.state(tmp_path / "home" / "state" / "log") == "not writable"
+
+
+@unix_only
+@not_root
+def test_state_not_writable_below_a_read_only_folder(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir(mode=0o500)
+    try:
+        assert call_log_module.state(home / "state" / "log") == "not writable"
+    finally:
+        home.chmod(0o700)
+
+
 def test_state_not_writable_by_marker(tmp_path: Path) -> None:
     """Row n, first mutation: `state` ignores `calls.failed` (the file and the folder are fine)."""
     folder = tmp_path / "log"

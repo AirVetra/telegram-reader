@@ -59,14 +59,17 @@ def default_folder() -> Path:
 def state(folder: Path) -> Literal["ok", "not writable"]:
     """What `tg-reader status` says about the log (technical spec 2.7). Never opens `calls.log`:
     the marker `calls.failed` is the main signal, then what `os.access` says about the file, the
-    folder or, when there is no folder yet, its parent. Also "ok" before the first line."""
+    folder or, when there is no folder yet, the nearest folder above it that exists (a write
+    makes the ones between). Also "ok" before the first line."""
     if os.path.lexists(folder / FAILED_NAME):
         return "not writable"
     path = folder / LOG_NAME
     if os.path.lexists(path):
         return "ok" if os.access(path, os.W_OK) else "not writable"
-    place = folder if os.path.lexists(folder) else folder.parent
-    return "ok" if os.access(place, os.W_OK | os.X_OK) else "not writable"
+    place = folder
+    while not os.path.lexists(place) and place != place.parent:
+        place = place.parent
+    return "ok" if os.path.isdir(place) and os.access(place, os.W_OK | os.X_OK) else "not writable"
 
 
 def _replace(tmp: Path, path: Path) -> None:

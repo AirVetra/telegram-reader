@@ -293,3 +293,87 @@ def test_qr_sign_in_with_stored_keys_asks_nothing_and_prints_using_once(
         "api_hash": "kept-hash",
         "session": "fake-session",
     }
+
+
+def sized(term: Terminal, columns: int, lines: int) -> Terminal:
+    term.size = lambda: (columns, lines)
+    return term
+
+
+@pytest.mark.parametrize(("columns", "lines"), [(36, 40), (80, 19)], ids=["narrow", "low"])
+def test_a_small_window_gets_the_needed_size_and_no_picture(
+    capsys: pytest.CaptureFixture[str], columns: int, lines: int
+) -> None:
+    fake = FakeTelegram()
+    fake.qr_url = "tg://login?token=" + "syntheticA" * 4 + "abc"  # 37 columns, 19 lines
+    term = sized(scripted(["1", "h"], []), columns, lines)
+
+    assert login.run(term, factory_for(fake)) == 1
+
+    out = capsys.readouterr().out
+    assert "█" not in out and "▀" not in out
+    assert out.count("\n") == 1
+    assert keyring.get_password(*KEY) is None
+    assert ("log_out", ()) in fake.calls
+
+
+def test_the_needed_size_is_named(capsys: pytest.CaptureFixture[str]) -> None:
+    fake = FakeTelegram()
+    fake.qr_url = "tg://login?token=" + "syntheticA" * 4 + "abc"
+    term = sized(scripted(["1", "h"], []), 30, 10)
+    assert login.run(term, factory_for(fake)) == 1
+    assert capsys.readouterr().out == errors.qr_window_too_small(37, 20) + "\n"
+
+
+@pytest.mark.parametrize("size", [(37, 20), None], ids=["just enough", "unknown"])
+def test_the_code_is_drawn_when_it_fits_or_the_size_is_unknown(
+    capsys: pytest.CaptureFixture[str], size: tuple[int, int] | None
+) -> None:
+    fake = FakeTelegram()
+    fake.qr_url = "tg://login?token=" + "syntheticA" * 4 + "abc"
+    term = scripted(["1", "h"], [])
+    term.size = lambda: size
+    assert login.run(term, factory_for(fake)) == 0
+    assert "▀" in capsys.readouterr().out
+
+
+def test_a_window_made_small_before_the_renewal_gets_the_line_and_no_broken_picture(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = FakeTelegram()
+    fake.qr_results = [QrExpired("QrExpired"), fake.me]
+    sizes = [(80, 40), (20, 10)]
+    term = scripted(["1", "h"], [])
+    term.size = lambda: sizes.pop(0)
+
+    assert login.run(term, factory_for(fake)) == 1
+
+    out = capsys.readouterr().out
+    after = out.split("\x1b[J")[1]  # what follows the erase of the first code
+    assert "▀" not in after
+    assert after.count("\n") == 1
+    assert keyring.get_password(*KEY) is None
+
+
+def test_a_terminal_without_escape_codes_gets_none(capsys: pytest.CaptureFixture[str]) -> None:
+    fake = FakeTelegram()
+    fake.qr_results = [QrExpired("QrExpired"), fake.me]
+    term = scripted(["1", "h"], [])
+    term.env = {"TERM": "dumb"}
+    assert login.run(term, factory_for(fake)) == 0
+    assert "\x1b" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("env", "colour", "moves"),
+    [
+        ({"TERM": "xterm-256color"}, True, True),
+        ({}, True, True),  # Windows sets no TERM
+        ({"NO_COLOR": "1"}, False, True),
+        ({"NO_COLOR": ""}, True, True),
+        ({"TERM": "dumb"}, False, False),
+    ],
+)
+def test_what_the_terminal_can_show(env: dict[str, str], colour: bool, moves: bool) -> None:
+    term = Terminal(env=env)
+    assert (term.colour(), term.moves_cursor()) == (colour, moves)

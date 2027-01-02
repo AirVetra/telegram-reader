@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 
 from tg_reader import connection_lock, errors, platforms, safe_log, secrets_store, voice_model
-from tg_reader.commands import calls, dialogs, login, logout, serve, status, uninstall
+from tg_reader.commands import calls, serve
 from tg_reader.terminal import Terminal
 
 EXIT_OK = 0
@@ -21,27 +21,40 @@ type Handler = Callable[[], int]
 _MAY_PROMPT = frozenset({"login", "logout", "status", "dialogs", "uninstall"})
 
 
+# `serve` imports only its own command: the others bring the QR code and picture packages in.
 def _login() -> int:
+    from tg_reader.commands import login
+
     return login.run()
 
 
 def _login_code() -> int:
+    from tg_reader.commands import login
+
     return login.run(use_code=True)
 
 
 def _logout() -> int:
+    from tg_reader.commands import logout
+
     return logout.run()
 
 
 def _logout_all() -> int:
+    from tg_reader.commands import logout
+
     return logout.run(remove_keys=True)
 
 
 def _dialogs() -> int:
+    from tg_reader.commands import dialogs
+
     return dialogs.run()
 
 
 def _status() -> int:
+    from tg_reader.commands import status
+
     return status.run()
 
 
@@ -51,10 +64,14 @@ def _serve() -> int:
 
 
 def _uninstall() -> int:
+    from tg_reader.commands import uninstall
+
     return uninstall.run()
 
 
 def _uninstall_dry_run() -> int:
+    from tg_reader.commands import uninstall
+
     return uninstall.run(dry_run=True)
 
 

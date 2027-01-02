@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from tg_reader.errors import NotInTerminal, message_for
@@ -52,3 +54,25 @@ def test_owner_mode_needs_both_terminals_and_no_claudecode(
 ) -> None:
     terminal = Terminal(stdin_is_tty=lambda: stdin, stdout_is_tty=lambda: stdout)
     assert terminal.is_owner_mode(env) is expected
+
+
+def test_the_real_window_counts_before_the_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("LINES", "60")
+    monkeypatch.setattr(os, "get_terminal_size", lambda *_: os.terminal_size((55, 21)))
+    assert Terminal().size() == (55, 21)
+
+
+@pytest.mark.parametrize("answer", [OSError(), os.terminal_size((0, 0))], ids=["none", "zero"])
+def test_the_variables_count_when_the_window_does_not_say(
+    monkeypatch: pytest.MonkeyPatch, answer: OSError | os.terminal_size
+) -> None:
+    def ask(*_: object) -> os.terminal_size:
+        if isinstance(answer, OSError):
+            raise answer
+        return answer
+
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("LINES", "60")
+    monkeypatch.setattr(os, "get_terminal_size", ask)
+    assert Terminal().size() == (200, 60)
