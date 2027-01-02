@@ -67,6 +67,18 @@ QR_INSTRUCTION = (
     "Scan this QR code with the Telegram app on your phone: Settings → Devices → "
     "Link Desktop Device. Never show this QR code to anyone else."
 )
+QR_WITHOUT_COLOUR = (
+    "This window shows no colours. If the phone cannot read the code, run tg-reader login --code."
+)
+
+
+def qr_window_too_small(columns: int, lines: int) -> str:
+    return (
+        f"The window is too small for the QR code, which needs {columns} columns and {lines} "
+        "lines. Make the window larger or the text smaller, then run the sign-in command again."
+    )
+
+
 QR_TIMEOUT = "The QR code was not scanned in time. Sign-in stopped. Run the sign-in command again."
 KEYCHAIN_SAVE_FAILED = f"Could not save the sign-in to the {_STORE}. Nothing was kept."
 USING_STORED_KEYS = f"Using the app keys stored in the {_STORE}."
@@ -419,6 +431,13 @@ then restart the app.
 3. The program: uv tool uninstall telegram-reader, or pip uninstall telegram-reader. With uvx \
 there is nothing to uninstall.
 4. The package cache of uv: uv cache clean telegram-reader (uv cache dir shows where it is)."""
+
+
+# The load that follows the start of `serve` failed (`late_modules`). No detail of the error.
+LOAD_FAILED = (
+    "Telegram Reader could not load part of its code, so it cannot use Telegram now. "
+    "Restart the app. If this happens again, reinstall Telegram Reader."
+)
 
 
 def unexpected_error(described: str) -> str:

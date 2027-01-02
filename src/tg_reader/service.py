@@ -4,7 +4,12 @@ Commands and the MCP server call these functions. They raise our error types and
 nothing, except flood-wait notices from the `FloodWaiter` (the caller picks where they go).
 `call_context` builds and disconnects the client for one MCP tool call. A caller handles
 `ApiKeysRejected` with `reject_stored_keys`.
+
+`telegram.reader` brings Telethon in, so it is imported only inside the functions that need it:
+the server answers `initialize` without it (tests/test_start_imports.py).
 """
+
+from __future__ import annotations
 
 import asyncio
 import contextlib
@@ -28,7 +33,7 @@ from collections.abc import (
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import anyio
 
@@ -132,8 +137,10 @@ from tg_reader.telegram.models import (
     message_link,
     topic_of,
 )
-from tg_reader.telegram.reader import TelegramPort, channel_peer, empty_peer, peer_ids
 from tg_reader.waits import FloodWaiter, Sleep
+
+if TYPE_CHECKING:
+    from tg_reader.telegram.reader import TelegramPort
 
 _log = logging.getLogger(__name__)
 
@@ -259,7 +266,7 @@ class Context:
     # Review mode with no list mistake: what the record says (spec 015), else `None`.
     record: known_chats.Record | known_chats.RecordProblem | None = None
     # Review mode on a cached pass: the one fresh pass this call may make (tech spec 2.6).
-    refresher: "_Refresher | None" = field(default=None, compare=False)
+    refresher: _Refresher | None = field(default=None, compare=False)
     # Spec 024: the owner's folders, set only with `read_folders=True` (never cached).
     rules: tuple[FolderRule, ...] = ()
     lookup: GroupLookup = field(default_factory=GroupLookup, compare=False)  # spec 055
@@ -1270,8 +1277,8 @@ async def label_topics(
 
 
 async def _labelled_shown(
-    ctx: Context, waiter: FloodWaiter, shown: tuple["Shown", ...]
-) -> tuple["Shown", ...]:
+    ctx: Context, waiter: FloodWaiter, shown: tuple[Shown, ...]
+) -> tuple[Shown, ...]:
     """Topic labels for search in all chats: names for the first 10 forum groups only."""
     forums = list(dict.fromkeys(i.readable.chat.chat_id for i in shown if i.readable.chat.forum))
     named = set(forums[:MAX_NAMED_FORUMS])
@@ -1905,7 +1912,7 @@ class SearchResult:
     words: str | None
     limited: bool = False
     has_sender: bool = False
-    groups: "tuple[Group, ...] | None" = None  # spec 029: `None` = no window asked
+    groups: tuple[Group, ...] | None = None  # spec 029: `None` = no window asked
     content: Content | None = None  # spec 042
     higher_limit: bool = False  # spec 042: a higher `limit` would show more
     fixed_since: datetime.datetime | None = None  # the start, when `since_hours` was given
@@ -2216,7 +2223,7 @@ class SearchAllResult:
     limited: bool = False
     has_sender: bool = False
     not_searched: tuple[int, ...] = ()  # chat numbers, in search order (spec 014)
-    groups: "tuple[Group, ...] | None" = None  # spec 029: `None` = no window asked
+    groups: tuple[Group, ...] | None = None  # spec 029: `None` = no window asked
     content: Content | None = None  # spec 042
     not_looked_at: datetime.datetime | None = None  # spec 042, as in `MessagePage`
     not_shown_at: datetime.datetime | None = None  # spec 042, as in `MessagePage`
@@ -3943,6 +3950,8 @@ def _validate_post_words(words: str, limit: int, next_part: str | None) -> tuple
 
 
 def _cursor_from_mark(data: marks.MarkData) -> PostsCursor | None:
+    from tg_reader.telegram.reader import channel_peer, empty_peer
+
     if data.peer_channel_id is None:
         if data.rate == 0 and data.offset_id == 0:
             return None
@@ -3956,6 +3965,8 @@ def _mark_from_resume(tag: str, resume: PostsResume, words: bool = False) -> mar
     cursor = resume.start
     if cursor is None:
         return marks.MarkData(tag, 0, 0, resume.skip, words=words)
+    from tg_reader.telegram.reader import peer_ids
+
     ids = peer_ids(cursor.peer)
     if ids is not None:
         return marks.MarkData(tag, cursor.rate, cursor.offset_id, resume.skip, *ids, words=words)
@@ -4008,6 +4019,8 @@ async def _later_word_page(
     Telegram says that the search is free. Returns the page and the answer of that question.
     `called_free` takes each such position that Telegram called free.
     """
+    from tg_reader.telegram.reader import peer_ids
+
     quota = None
     if peer_ids(cursor.peer) is None:
         try:
@@ -4061,6 +4074,8 @@ async def _part_may_count(
     free search. After a long wait or a lost connection the part stays: the person can go on
     later, and that call asks the question itself.
     """
+    from tg_reader.telegram.reader import peer_ids
+
     if peer_ids(cursor.peer) is not None or cursor in called_free:
         return False, None
     try:

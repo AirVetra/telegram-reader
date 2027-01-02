@@ -17,7 +17,7 @@ import re
 import time
 from collections.abc import Callable, Container
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -40,6 +40,7 @@ from tg_reader import (
     errors,
     file_search,
     formatting,
+    late_modules,
     link_input,
     morning,
     morning_offer,
@@ -68,8 +69,10 @@ from tg_reader.instructions import SERVER_INSTRUCTIONS
 from tg_reader.names import without_surrogates
 from tg_reader.numeric_inputs import refuse_booleans
 from tg_reader.service import ClientFactory
-from tg_reader.telegram.reader import connect_client
 from tg_reader.waits import FloodWaiter, Sleep
+
+if TYPE_CHECKING:
+    from tg_reader.telegram.reader import TelegramPort
 
 SERVER_NAME = "telegram-reader"
 _CHAT = "Chat number, @name of a public chat, or a t.me link (required)."
@@ -228,12 +231,27 @@ def _with_link(function: Callable[..., Any]) -> Callable[..., Any]:
     return with_link
 
 
+# These need no module that loads after the start, so they also answer when that load failed.
+_WITHOUT_TELEGRAM = frozenset({"status", "voice_model_status", "voice_model_download"})
+# The load begins after `initialized`, which the client sends when it has the answer to
+# `initialize`; `tools/list` is for a client that sends no such notification.
+_LOAD_AFTER = frozenset({"notifications/initialized", "tools/list"})
+
+
 class _LoggedServer(MCPServer):
     """The one writer of the call log (technical spec 2.5): `call_tool` writes exactly one line
     per call to a registered tool, in a `finally`. Tool bodies only fill the note."""
 
     _call_log: CallLog
     _now: Callable[[], datetime.datetime]
+    _late: late_modules.LateModules
+
+    async def _load_after(self, ctx: Any, call_next: Any) -> Any:
+        """Middleware around every message of the client."""
+        result = await call_next(ctx)
+        if ctx.method in _LOAD_AFTER:
+            self._late.start()
+        return result
 
     def add_tool(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         """Every tool is registered here, so no numeric input misses the check."""
@@ -270,6 +288,9 @@ class _LoggedServer(MCPServer):
             if unknown:
                 outcome, refused_input = Outcome.REFUSED, True
                 return _error(errors.unknown_inputs(unknown, valid))
+            # Before the tool runs, so before it takes a lock.
+            if name not in _WITHOUT_TELEGRAM and not await self._late.loaded():
+                return _error(errors.LOAD_FAILED)
             result = await super().call_tool(name, arguments, context)
             if isinstance(result, CallToolResult) and result.is_error:
                 outcome = call_log_module.outcome_for(note.error)
@@ -291,8 +312,16 @@ class _LoggedServer(MCPServer):
             self._call_log.write(Line(self._now(), name, chat, count, outcome))  # type: ignore[arg-type]
 
 
+def _connect(creds: secrets_store.Credentials) -> "TelegramPort":
+    """`telegram.reader.connect_client`, imported at the first tool call that reaches Telegram:
+    Telethon is not needed to answer `initialize`."""
+    from tg_reader.telegram.reader import connect_client
+
+    return connect_client(creds)
+
+
 def build_server(
-    client_factory: ClientFactory = connect_client,
+    client_factory: ClientFactory = _connect,
     sleep: Sleep = asyncio.sleep,
     exclusion_path: Path | None = None,
     clock: Callable[[], float] = time.monotonic,
@@ -302,10 +331,13 @@ def build_server(
     voice_engine: voice.Engine | None = None,
     downloader: voice_model.Downloader | None = None,
     kept_clock: Callable[[], float] = voice_cache.sleep_clock,
+    late: late_modules.LateModules | None = None,
 ) -> MCPServer:
     safe_log.install()  # spec 054: the SDK and Telethon log error texts too
     server = _LoggedServer(SERVER_NAME, instructions=SERVER_INSTRUCTIONS, version=__version__)
     server._now = now or datetime.datetime.now
+    server._late = late or late_modules.LateModules()
+    server.middleware.append(server._load_after)
     lock = asyncio.Lock()  # one Telegram client at a time
     cache = service.ChatListCache(clock)  # the dialog pass, 60 s; per server, not global
     engine = voice_engine or voice_model.LocalEngine()

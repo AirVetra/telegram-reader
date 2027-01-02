@@ -36,7 +36,7 @@ from tg_reader.errors import (
     message_for,
 )
 from tg_reader.masking import mask_phone
-from tg_reader.qr_display import render
+from tg_reader.qr_display import render, size_of
 from tg_reader.secrets_store import Credentials
 from tg_reader.telegram.models import Me
 from tg_reader.telegram.reader import TelegramPort, connect_client
@@ -310,7 +310,7 @@ async def _qr_sign_in(term: Terminal, state: _State, api_id: int, api_hash: str)
     try:
         await client.connect()
         may_have_session = True
-        me = await _scan_qr(client, state)
+        me = await _scan_qr(term, client, state)
         if me is None:  # a two-step password is needed
             me = await _ask_password(term, client, waiter)
         # From the save on, this connection uses the stored sign-in, so it takes the lock
@@ -332,7 +332,7 @@ async def _qr_sign_in(term: Terminal, state: _State, api_id: int, api_hash: str)
         await stored_lock.aclose()
 
 
-async def _scan_qr(client: TelegramPort, state: _State) -> Me | None:
+async def _scan_qr(term: Terminal, client: TelegramPort, state: _State) -> Me | None:
     """Show the QR code and wait for the scan, renewing it, for 120 s in total.
 
     `None` means the scan worked and a two-step password is needed. The `tg://login` URL
@@ -342,19 +342,38 @@ async def _scan_qr(client: TelegramPort, state: _State) -> Me | None:
     drawn_lines = 0
     while state.clock() < deadline:
         token = await state.waiter.call(client.qr_start)
-        art = render(token.url)
-        if drawn_lines:
-            print(f"\x1b[{drawn_lines}A\x1b[J", end="")  # erase the expired code
-        else:
-            print(errors.QR_INSTRUCTION)
-        print(art, flush=True)
-        drawn_lines = art.count("\n") + 1
+        drawn_lines = _show_qr(term, token.url, drawn_lines)
         wait = min(token.expires_in_seconds, deadline - state.clock())
         try:
             return await state.waiter.call(partial(client.qr_wait, wait))
         except QrExpired:
             continue
     raise QrTimeout("QrTimeout")
+
+
+def _show_qr(term: Terminal, url: str, drawn_lines: int) -> int:
+    """Print the code in place of the expired one, which took `drawn_lines` lines (0: none),
+    and return the lines of the new one.
+
+    A window that is too small gets one line with the needed size and no picture, which would
+    wrap or lose its top. The cursor takes one more line below the code.
+    """
+    if drawn_lines and term.moves_cursor():
+        print(f"\x1b[{drawn_lines}A\x1b[J", end="")  # erase the expired code
+    art = render(url, colour=term.colour())
+    columns, lines = size_of(art)
+    window = term.size()
+    if window is not None and (window[0] < columns or window[1] < lines + 1):
+        print(errors.qr_window_too_small(columns, lines + 1))
+        raise _Stopped
+    if not drawn_lines:
+        print(errors.QR_INSTRUCTION)
+        if not term.colour():
+            print(errors.QR_WITHOUT_COLOUR)
+    elif not term.moves_cursor():
+        print()
+    print(art, flush=True)
+    return lines
 
 
 async def _ask_code(

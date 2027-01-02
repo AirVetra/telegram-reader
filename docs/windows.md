@@ -230,4 +230,4 @@ The deletion of files was checked on Windows 11 on 27 December 2026 with test fi
 
 ## Servers, WSL and containers
 
-A server without a desktop, Windows Subsystem for Linux (WSL) and a container are not supported. They usually have no Secret Service keyring, and without one `login` refuses and stores nothing. If you work in WSL, install the reader on Windows itself.
+A Debian or Ubuntu container, a NAS or another server without a desktop has no keyring of its own, and without one `login` refuses and stores nothing. [Telegram Reader in a container or on a NAS](container.md) says how to run GNOME Keyring there, and which protection is weaker than on a desktop. Windows Subsystem for Linux (WSL) is not supported. If you work in WSL, install the reader on Windows itself.
